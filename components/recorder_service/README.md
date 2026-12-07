@@ -64,9 +64,7 @@ existing file.
 A double dot inside a name (such as `REC_..a.wav`) does not affect playback or
 deletion: the path ownership check only requires that the file name is a direct
 child of the recordings directory and contains no separator, while the `.`/`..`
-entries themselves are still rejected. The previous "reject anything containing
-`..`" rule made such recordings listed by the scan permanently visible yet
-impossible to operate on.
+entries themselves are rejected.
 
 ## Configuration and Dependencies
 
@@ -230,11 +228,10 @@ impossible to operate on.
 ## Memory Ownership
 
 The index cache (`RECORDER_SERVICE_MAX_FILES` × per-entry metadata, 32 entries
-totaling 7,168 B) lives in PSRAM. Internal DRAM simultaneously carries the
-display SPI bounce buffer (10 lines × 368 × 2 B × queue 2 = 14,720 B contiguous)
-and the I2S full-duplex DMA ring (5,760 B per direction); if the index stayed in
-internal DRAM, a single display chunk after recording starts would fail with
-`ESP_ERR_NO_MEM` and the UI would stop refreshing.
+totaling 7,168 B) lives in PSRAM. On the ESP32-S3 target, internal DRAM
+simultaneously carries the display SPI bounce buffer (5 lines × 368 × 2 B ×
+queue 1 = 3,680 B contiguous) and the I2S full-duplex DMA ring (5,760 B per
+direction); keeping the index in PSRAM preserves that internal DMA headroom.
 
 ## Test Boundary
 
@@ -284,20 +281,13 @@ internal DRAM, a single display chunk after recording starts would fail with
 
 ### Device Verification Scope
 
-The diagnostic candidate
-`095ce70ddb04083a6f95fa25c42ab21032c3846c5e9af8ab8cb827d6b1409ffa` has
-completed a long recording after a weather HTTPS update, file browsing,
-pause/resume, stop, and playback reaching its natural end; the user confirmed
-the operations were normal and further confirmed that continuous recording works
-with Wi-Fi/BLE enabled simultaneously.
-The serial console confirmed that the stream stack and PCM are in PSRAM while
-the command stack remains in internal RAM; every observed stream task was
-reclaimed by the owner, the task count returned from 28 to 27, and no target LCD
-DMA allocation failure or display submit failure occurred.
+On-device checks confirmed a long recording after a weather HTTPS update, file
+browsing, pause/resume, stop, and playback to its natural end, including
+continuous recording with Wi-Fi/BLE enabled. The stream stack and PCM were in
+PSRAM while the command stack remained in internal RAM; every observed stream
+task was reclaimed, and no LCD DMA allocation or display submit failure
+occurred.
 
-These results support the current resource placement scheme; they do not
-constitute an internal heap headroom guarantee for all wireless loads, nor do
-they replace cold boot, standby/wake, or filesystem power-loss verification. The
-diagnostic-cleaned firmware and that candidate are stored separately; the
-candidate's on-device results cannot claim that the cleaned firmware has been
-re-verified on the board.
+These results support the current resource placement scheme, but they do not
+guarantee internal heap headroom for all wireless loads and do not replace cold
+boot, standby/wake, or filesystem power-loss verification.

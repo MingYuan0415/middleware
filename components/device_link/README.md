@@ -10,6 +10,8 @@ The immutable contract pin is `device-link-contract.lock`.
 
 ## Host tests
 
+Run from this component directory:
+
 ```sh
 cmake -S tests/host -B /tmp/mt-device-link -G Ninja \
   -DDEVICE_LINK_SANITIZER=none

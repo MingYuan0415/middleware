@@ -30,8 +30,7 @@ MicroTech 的 QQ 音乐账号、曲库、封面、歌词与流媒体播放服务
   `play_pause()`、`next()`、`prev()`、`set_mode()`、`stop()` 与
   `music_service_get_player_status()`。歌曲没有可用播放 URL 时，服务会尝试
   下一条队列项（单曲循环也会前进），最多尝试整个队列；全部不可用时报告
-  `NO_PERMISSION`。`seek()` 为保留接口，范围跳转实现前返回
-  `ESP_ERR_NOT_SUPPORTED`。
+  `NO_PERMISSION`。`seek()` 为保留接口，返回 `ESP_ERR_NOT_SUPPORTED`。
 - 队列：`music_service_queue_acquire()` / `release()` 暴露当前播放位置附近
   有界物化窗口；快照携带来源歌单引用、逻辑 `total`、窗口 `offset` 与窗口
   `count`。`music_service_queue_view_acquire()` 按页物化完整逻辑队列视图；
@@ -60,7 +59,7 @@ worker 在首次播放时懒创建，使用 PSRAM 栈，并通过 `audio_service
 - 微信扫码通过 QQ 音乐 Web OAuth 流程实现。
 - QQ 账号扫码通过 `ptlogin2.qq.com`、Graph OAuth 授权和
   `QQConnectLogin.LoginServer/QQLogin` 完成。
-- 二维码可能是 JPEG 或 PNG，两种格式都会解码为 RGB565；当前版本不实现
+- 二维码可能是 JPEG 或 PNG，两种格式都会解码为 RGB565；不支持
   QQ 音乐 App 的 MQTT 登录。
 - 凭证保存在 NVS 的 `music_cred` Blob；删除凭证是工厂重置流程的一部分。
 - 从 NVS 加载的凭证只作为待验证候选。网络与时间就绪后，服务先发布

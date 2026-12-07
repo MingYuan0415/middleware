@@ -10,7 +10,8 @@ it also manages RTC calendar alarms and alarm interrupt events.
 Public header `include/time_service.h`:
 
 - `time_service_register_rtc_ops()`: registers board-level RTC operations before
-  initialization (read, write, alarm, and interrupt polling; all optional).
+  initialization. `is_available`, `read`, and `write` are optional; the five
+  alarm operations are either all absent or all provided.
 - `time_service_init()` / `deinit()` / `suspend()` / `resume()`: lifecycle and
   standby; RTC/SNTP control operations are rejected while suspended.
 - `time_service_get_utc()` / `get_local()` / `set_local()`: read UTC or local

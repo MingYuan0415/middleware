@@ -34,6 +34,8 @@ set/get/erase 失败、写入与擦除的提交失败、损坏与截断标记、
 的宿主测试另行注入标记之后物理广播启动失败的情况，并验证从预先获取的租约
 自动重试。
 
+从 middleware 仓库根目录运行：
+
 ```sh
 cmake -S components/factory_reset_service/tests/host \
     -B /tmp/mt-factory-reset -G Ninja \

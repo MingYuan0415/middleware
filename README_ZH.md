@@ -2,13 +2,13 @@
 
 # MicroTech Middleware
 
-本仓库提供 MicroTech 固件的通用 ESP-IDF 服务组件。组件以单例服务为主，覆盖日志、事件分发、NVS、时间/RTC alarm、Wi-Fi、天气、电源采样与 IRQ、IMU、音频、可移除 SD 存储和系统轻睡眠；要求 ESP-IDF 5.0 或更高版本。
+本仓库提供 MicroTech 固件的通用 ESP-IDF 服务组件。组件以单例服务为主，覆盖日志、事件分发、NVS、时间/RTC alarm、Wi-Fi、天气、电源采样与 IRQ、IMU、音频、可移除 SD 存储和系统轻睡眠。各组件在 `idf_component.yml` 中声明自己的最低 ESP-IDF 版本；本项目使用 ESP-IDF 6.1.x 构建。
 
 ## 组件
 
-| 组件 | 职责与当前状态 | 直接组件依赖 |
+| 组件 | 职责与当前状态 | 关键依赖 |
 | --- | --- | --- |
-| `mt_log` | 按文件 `DBG_LVL`（未定义时用 Kconfig 全局上限 `MT_LOG_DEFAULT_LEVEL`）在编译期封装 ESP-IDF 日志级别，并提供统一 `exit` 错误处理宏 | 无 |
+| `mt_log` | 按文件 `DBG_LVL`（未定义时用 Kconfig 全局上限 `MT_LOG_DEFAULT_LEVEL`）在编译期封装 ESP-IDF 日志级别 | 无 |
 | `event_bus` | 固定容量、线程安全的发布/订阅总线，支持发布者任务和 UI worker 两种分发上下文 | `mt_log`（私有） |
 | `nv_storage` | 管理默认 NVS 分区，提供标量 K-V API 和固定池 Blob 注册/校验/默认值回退 | `freertos`、`nvs_flash`、`mt_log`（私有） |
 | `power_service` | 通过板级操作表采样 PMU，并以独立周期消费 latched IRQ；缓存快照并发布状态/IRQ 事件 | `event_bus`；`mt_log`、`esp_timer`（私有） |
@@ -19,12 +19,13 @@
 | `timer_service` | 以单调时间维护倒计时、秒表和专注阶段，提供线程安全 snapshot、完成回调与命令状态机 | `esp_common`、`freertos` |
 | `recorder_service` | 独占录音音频会话和 SD WAV 文件；专属 worker 执行录音、播放、删除和 finalize；扫描持 ACCESS，录音/播放持 SESSION，容量、代次及内容修订均来自 SD owner，UI 只读缓存 | `audio_service`、`sd_storage_service`；`esp_timer`、`mt_log`（私有） |
 | `system_pm` | 串行执行外设休眠钩子、ESP32 轻睡眠与唤醒恢复，并管理 CPU 最高频率锁 | `mt_log` 和 ESP-IDF PM/GPIO/硬件支持组件（私有） |
-| `time_service` | 维护 `CST-8` 本地时区、RTC/日历 alarm 桥接、时钟可信度和系统级异步 SNTP 同步 | `event_bus`、`nv_storage`、网络栈等（私有） |
-| `connectivity_manager` | 生产 Wi-Fi 策略唯一所有者；管理多个已保存网络与一次扫描优先的有界连接周期、前台抢占和待机协调。射频按需初始化，原自动连接开关已删除。无已保存网络时开关仍可上电、按用户请求扫描；五分钟内未完成连接则自动关闭射频 | `event_bus`；`nv_storage`、`wifi_service`（私有） |
+| `time_service` | 维护配置的本地时区（产品默认 `CST-8`）、RTC/日历 alarm 桥接、时钟可信度和系统级异步 SNTP 同步 | `event_bus`、`nv_storage`、网络栈等（私有） |
+| `connectivity_manager` | 生产 Wi-Fi 策略唯一所有者；管理多个已保存网络与一次扫描优先的有界连接周期、前台抢占和待机协调。射频按需初始化，没有自动连接开关。无已保存网络时开关仍可上电、按用户请求扫描；五分钟内未完成连接则自动关闭射频 | `event_bus`；`nv_storage`、`wifi_service`（私有） |
 | `wifi_service` | 单射频异步执行层；串行处理扫描、连接、断开和射频挂起，不持久化 STA 凭据 | `event_bus`；ESP-IDF Wi-Fi/网络组件（私有） |
-| `ble_runtime` | NimBLE host、静态 GATT、GAP/ADV、Device Link v1 transport、不可变异步身份和 TX/deadline 调度的唯一底层 owner | `bt`、`device_link`；`freertos`、`mt_log`（私有） |
-| `device_link_service` | 串行拥有绑定窗口、Numeric Comparison 确认、应用状态和 factory-reset startup gate | `ble_runtime`、`device_link`、`event_bus` |
+| `ble_runtime` | NimBLE host、静态 GATT、GAP/ADV、Device Link v1 transport、不可变异步身份和 TX/deadline 调度的唯一底层 owner | `bt`、`device_link`；`nvs_flash`、`nv_storage`、`freertos`、`mt_log`（私有）；P4 使用 `esp_hosted` |
+| `device_link_service` | 串行拥有绑定窗口、Numeric Comparison 确认、应用状态和 factory-reset startup gate | `ble_runtime`、`device_link`、`connectivity_manager`、`wifi_service`、`event_bus`、`nv_storage`；`nvs_flash`、`freertos`、`mt_log`（私有） |
 | `factory_reset_service` | 持有版本化恢复出厂 journal；marker 持久化后才重启，并在全部 reset domain 与广告前置条件收敛后清除 marker | `nv_storage`；`mt_log`（私有） |
+| `onboarding_service` | 通过 `nv_storage` 持久化首次引导状态（PENDING / DEFERRED / COMPLETED） | `nv_storage`、`nvs_flash` |
 | `weather_service` | 每个 IPv4 会话完成一次城市级定位（`/api/v1/location`），以服务端下发的 opaque `location_key` 作为位置作用域身份；顺序更新实时、预警、逐小时和逐日数据，并提供 PSRAM 不可变快照及 A/B 离线缓存 | `event_bus`；HTTP、cJSON、FreeRTOS、heap（私有） |
 | `music_service` | 负责 QQ 音乐扫码登录、个人/推荐/收藏歌单、歌曲 URL/歌词/封面获取，以及有界可编辑播放队列与通过 `audio_service` 独占租约播放 MP3/AAC/FLAC 流；发布不可变快照与小体积播放状态 | `event_bus`；HTTP、cJSON、esp_audio_codec、esp_new_jpeg、NVS、audio_service、time_service 与 FreeRTOS（私有） |
 | `chore_service` | 单一后台杂活 worker：任意任务可提交一次性或周期 job（固定槽位池、协作式取消、挂起后不追补），用于不便在 GUI worker 或调用上下文执行的短时有界工作；禁止 LVGL 调用与长阻塞 | `mt_log`、`esp_timer`、`freertos`、`heap`（私有） |
@@ -32,7 +33,7 @@
 
 ## 目录结构
 
-每个 `components/<name>/` 都是独立 ESP-IDF 组件：`include/` 是公开 API，`src/` 是内部实现，`CMakeLists.txt` 声明构建依赖，`idf_component.yml` 声明最低 IDF 版本。可调服务带有 `Kconfig`；当前独立宿主测试还覆盖 `ble_runtime`、`device_link_service`、`factory_reset_service`、`device_link` 和 `chore_service`，入口均位于各组件的 `tests/host/`。
+每个 `components/<name>/` 都是独立 ESP-IDF 组件：`include/` 是公开 API，`src/` 是内部实现，`CMakeLists.txt` 声明构建依赖，`idf_component.yml` 声明最低 IDF 版本。可调服务带有 `Kconfig`；存在独立宿主测试的组件，其入口位于该组件的 `tests/host/`。
 
 ## 集成与初始化
 
@@ -50,7 +51,7 @@ include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 idf_component_register(SRCS "app.c" REQUIRES connectivity_manager event_bus)
 ```
 
-构建依赖不会初始化运行时。应在单线程启动阶段初始化 `mt_log`、`nv_storage` 和 `event_bus`；在服务启动前分别调用 `power_service_register_power_ops()`、`imu_service_register_imu_ops()`、`time_service_register_rtc_ops()` 和 `sd_storage_service_register_mount_ops()`。Audio、SD、IMU、Power、Time、Connectivity 和 System PM 的 init 都接收类型化配置；`audio_service_init()` 直接取得已提交的 `bsp_audio_ops_t`，因此必须在 `bsp_init()` 成功后调用。启动 Wi-Fi 前先准备 ESP-NETIF 和默认事件循环，再调用 `connectivity_manager_init()`；manager 内部长期持有唯一的 `wifi_service` session。生产代码不得自行初始化或控制 `wifi_service`。相同配置重复初始化幂等，活动状态下不同配置返回 `ESP_ERR_INVALID_STATE`。停止发布者并等待已接纳工作完成后，再按逆序反初始化。`event_bus` 是进程生命周期单例，没有反初始化接口。
+构建依赖不会初始化运行时。应在单线程启动阶段初始化 `mt_log`、`nv_storage` 和 `event_bus`；在服务启动前分别调用 `power_service_register_power_ops()`、`imu_service_register_imu_ops()`、`time_service_register_rtc_ops()` 和 `sd_storage_service_register_mount_ops()`。Audio、SD、IMU、Power、Time、Connectivity 和 System PM 的 init 都接收类型化配置；`audio_service_init()` 直接取得已提交的 `bsp_audio_ops_t`，因此必须在 `bsp_init()` 成功后调用。启动 Wi-Fi 前先准备 ESP-NETIF 和默认事件循环，再调用 `connectivity_manager_init()`；manager 内部长期持有唯一的 `wifi_service` session。生产代码不得自行初始化或控制 `wifi_service`。相同配置重复初始化幂等，活动状态下不同配置返回 `ESP_ERR_INVALID_STATE`。停止发布者并等待已接纳工作完成后，再按逆序反初始化。`event_bus` 是进程生命周期单例；只有所有发布者与 UI dispatcher 停止后，其 deinit 才安全。
 
 ## 新增服务 API 与事件
 
@@ -59,8 +60,8 @@ idf_component_register(SRCS "app.c" REQUIRES connectivity_manager event_bus)
 - `sd_storage_service` 的 adapter 提供 mount/unmount/is_mounted；普通 `init/start(config)` 从不格式化。破坏性恢复只能由显式 `sd_storage_service_recover_and_mount(config)` 发起。
 - 介质故障按「确认」处理，而非一次失败即卸载：`sd_storage_service_usage_report_fault()` 先累计计数，只有连续两次上报之间没有任何成功的介质访问（容量查询、内容变更、格式化、重新挂载）才置 `faulted` 并推进代际。单次瞬时超时（抢占、接触不良、时钟变化）因此不会升级成「存储卡未挂载」，用户无需手动重新挂载。
 - `power_service` 的 `poll_irq` 返回已消费的 AXP2101 latched status。非零状态以 `POWER_SERVICE_MSG_SUB_TYPE_IRQ` 和 `power_service_irq_event_t` 发布；该边沿事件使用 flags `0`，不会被 `EVENT_BUS_PUBLISH_FLAG_UI_LATEST` 覆盖。遥测快照仍按独立周期更新。
-- `time_service` 的 RTC 表现在要求 alarm 功能要么全部不提供，要么完整提供 configure/disable/get_status/clear/poll_interrupt。`time_service_alarm_*` 管理重复 UTC 日历 alarm；worker 以固定 100 ms 周期轮询低有效 RTC_INT，并用 flags `0` 发布 `TIME_SERVICE_MSG_SUB_TYPE_RTC_ALARM` sequence 事件。
-- `connectivity_manager` 是 Wi-Fi profile 和扫描优先有界连接周期的唯一 owner；`wifi_service` 按需初始化。`connectivity_manager_request_sync_profile()` 以非零 client sync ID 接受凭据；相同 ID/相同凭据幂等，相同 ID/不同凭据冲突，新 profile 只有 IPv4 和 durable store 都成功后替换旧 profile。密码永不读回；存储结果不明确时保留旧 profile 并返回可恢复的 storage/internal 错误。Device Link 的 Wi-Fi adapter 是第一道防线：`OPEN` 要求空密码、`PERSONAL` 要求 1..64 非空密码、`UNSUPPORTED` 直接 `INVALID_ARGUMENT`；接纳错误按各方法冻结的 `allowed_statuses` 映射（manager 未运行/停机窗口一律 `UNAVAILABLE`，队列满仅 `start_scan`/`set_credentials` 映射 `RESOURCE_EXHAUSTED`，`start_scan`/`disconnect`/`reconnect_saved` 在有在途操作时同步返回 `BUSY`）。manager 终态若先于 Core v2 table 接纳到达，completion bridge 以容量 1、TTL 1 s 的 deferred 槽暂存并在接纳时合并，槽位不会泄漏为永久 PENDING。
+- `time_service` 的 RTC 表要求 alarm 功能要么全部不提供，要么完整提供 configure/disable/get_status/clear/poll_interrupt。`time_service_alarm_*` 管理重复 UTC 日历 alarm；worker 以固定 100 ms 周期轮询低有效 RTC_INT，并用 flags `0` 发布 `TIME_SERVICE_MSG_SUB_TYPE_RTC_ALARM` sequence 事件。
+- `connectivity_manager` 是 Wi-Fi profile 和扫描优先有界连接周期的唯一 owner；`wifi_service` 按需初始化。`connectivity_manager_request_sync_profile()` 以非零 client sync ID 接受凭据；相同 ID/相同凭据幂等，相同 ID/不同凭据冲突，新 profile 只有 IPv4 和 durable store 都成功后替换旧 profile。密码永不读回；存储结果不明确时保留旧 profile 并返回可恢复的 storage/internal 错误。Device Link 的 wire codec 在提交前执行 v1 凭据规则：`OPEN` 要求空密码、`PERSONAL` 要求 8..63 个可打印 ASCII 字节、`UNSUPPORTED` 直接 `INVALID_ARGUMENT`；manager 策略本身对直接 App 调用接受 1..64。接纳错误按各方法冻结的 `allowed_statuses` 映射（manager 未运行/停机窗口一律 `UNAVAILABLE`，队列满仅 `start_scan`/`set_credentials` 映射 `RESOURCE_EXHAUSTED`，`start_scan`/`disconnect`/`reconnect_saved` 在有在途操作时同步返回 `BUSY`）。manager 终态若先于 Core v2 table 接纳到达，completion bridge 以容量 1、TTL 1 s 的 deferred 槽暂存并在接纳时合并，槽位不会泄漏为永久 PENDING。
 - `device_link_service` worker 是 ACL、Numeric Comparison 确认、`command_rx`/`server_tx` 投递和清理义务的逻辑 owner。生产队列和 TX completion 通过 task notification 唤醒；worker 按最近绝对 deadline 等待并在每个循环出口 sweep。所有迟到事件以 `{generation, flow_id, token, kind, conn_handle}` 过滤。本地撤销入队不代表完成；worker 在 revoke journal 消失前保持广告暂停并按 100 ms 周期继续推进。
 - provisional/orphan/replacement cleanup 由 owner 按 100/200/400/800/1000 ms 退避保留，port 以固定 `4 + 1 overflow` 容量和物理目标合并避免队列满丢失。pending cleanup 拒绝新 ACL；live terminal cleanup 保留 session/control write fence 和 host-serialized terminate retry，公开 `link_state` 仍可读，广告仅在所有 cleanup 清空后恢复。peer-store 删除采用单次 explicit delete、逐类型 readback 和完整 host-run sticky error，持久化失败不能被同 run 的 RAM absence 冒充成功；deinit 通过双 host barrier 的 fixed-point drain 保留 revoke/cleanup 义务。
 - `ble_runtime` 的 TX scheduler 以固定 `queue_depth + 1` credit 覆盖 queued、in-flight 和待投递 completion，每个成功提交只产生一个终态。ADV START/STOP 失败保留 generation-scoped obligation，并按 100/200/400/800/1000 ms 退避；普通窗口取消使用不受 ADV 队列容量影响的通知唤醒。pairing gate 的 requested-open 与 cleanup/rejected/revoke/drain hold 独立，effective open 仅在 hold mask 为空时成立；被拒绝 ACL 在 CONNECT host callback 内先关 gate 再保留终止义务。
@@ -70,7 +71,7 @@ idf_component_register(SRCS "app.c" REQUIRES connectivity_manager event_bus)
 - `chore_service` 的 job 是短时有界回调：运行在单 worker 上，串行执行；`run` 须主动轮询取消令牌并及时返回，不得调用 LVGL、发起同步 HTTP 或无限等待。`submit` 成功后参数所有权转移给服务，`release` 在完成、取消或关闭后于 worker 上恰好执行一次；`cancel` 是协作式静默等待（返回即保证 `release` 已执行），拒绝 worker 自身调用。周期 job 从完成时刻固定延迟调度，挂起期间到期不追补，唤醒后最多立即补一次。`suspend`/`resume` 遵循仓库 PAUSE/RESUME 握手（超时回滚），整笔事务由独立生命周期锁串行，杜绝相反命令合并与 ack 互擦；停机会用 STOPPED 位唤醒在途挂起/恢复等待者，不会死锁。job 类 API 可在任意任务调用且与 `deinit` 并发安全：进程生命周期的接纳门先原子关闭、排空在途调用，新实例以新 epoch 重开接纳并沿用单调槽位代际，旧句柄永不指向新实例；仅 init 与并发 deinit 要求调用方串行化。休眠协调中该服务最先挂起、最后恢复。
 - `recorder_service` 的公开 start/pause/resume/stop/play/delete 只接纳命令并立即返回；实际文件系统和音频 I/O 在 Recorder 专属 worker 串行执行。不得把录音或播放主循环提交到 `chore_service`；Chore 仅用于短时、有明确上限的索引、容量和元数据任务。
 
-显示 TE 同步不属于 middleware 服务 API。BSP 通过 `bsp_display_port_t.te` 导出 GPIO13 上升沿、所选 SPI 频率（项目经验默认 40 MHz；80 MHz 为超规格实验）、4 data lines 和当前 16 bpp 物理参数；`layers/app_manager` 据此启用 TE sync，并补充 adapter 默认 13/1 ms、66% 刷新窗口。
+显示 TE 同步不属于 middleware 服务 API。BSP 通过 `bsp_display_port_t.te` 导出 GPIO13 上升沿、所选 SPI 频率（项目经验默认 40 MHz；80 MHz 为超规格实验）、4 data lines 和当前 16 bpp 物理参数；`layers/app_manager` 仅在 `te.enabled` 为 true 时启用 TE sync，并补充 adapter 默认 13/1 ms、66% 刷新窗口；当前 S3 profile 关闭 TE。
 
 ## 配置
 
@@ -96,7 +97,7 @@ Manager 偏好和内置 App 状态，data 挂载后由 `fs_storage_wipe_data()` 
 - `system_pm` 接受 1 至 4 个唯一 RTC GPIO 唤醒源，且有效电平必须一致。唤醒回调应只通知其他 worker；外设准备和恢复钩子运行在 PM worker 中，可以阻塞但必须遵守配置超时。
 - Light sleep 停止 APB/SPI 时钟，板级 SD 走 SPI 且不持有 PM lock，因此在途的卡传输会超时为 `0x107`，并被存储层判为介质故障而卸载。`recorder_service` 的录音/播放会话持有 SESSION 使用权，宿主 app 的 standby 准入必须在 prepare 之前和最后一次 commit 之前都用 `recorder_service_is_busy()` 拒绝，不能只在 PM tick 的 admission 检查一次。
 - `SYSTEM_PM_DEVELOPMENT_MODE=y` 不是让 USB Serial/JTAG 在 light sleep 中继续工作；ESP32-S3 硬件不支持这一点。该模式在 USB 主机连接时跳过 app standby（显示仍可熄灭），并启用 IDF 的自动睡眠连接保护；拔出 USB 后恢复正常 light sleep。
-- 当前板级 EXIO3/5/6 经过 TCA9554，只能由 time/power/IMU worker 轮询，不能成为 RTC GPIO 唤醒源。触摸唤醒尚未实现，GPIO21 未注册；实际 wake descriptor 仍只有 GPIO0 低电平。
+- ESP32-S3 板级的 EXIO3/5/6 经过 TCA9554，只能由 time/power/IMU worker 轮询，不能成为 RTC GPIO 唤醒源。触摸唤醒尚未实现，GPIO21 未注册；实际 wake descriptor 仍只有 GPIO0 低电平。
 
 ## 宿主测试
 

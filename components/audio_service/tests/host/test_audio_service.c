@@ -125,7 +125,8 @@ BaseType_t __wrap_xSemaphoreTake(SemaphoreHandle_t semaphore, TickType_t timeout
     if (s_thread_role == TEST_THREAD_CONTROL && semaphore == s_drained &&
             timeout != 0U)
     {
-        /* 在真实排空等待之前发布，而不是靠 SUSPENDING 状态猜测。 */
+        /* Publish before the real drain wait, rather than inferring from the
+         * SUSPENDING state. */
         _schedule_event(TEST_EVENT_DRAIN_WAIT);
     }
     if (s_thread_role == TEST_THREAD_ACQUIRE && semaphore == s_service_mutex)
@@ -715,7 +716,8 @@ static void _test_io_admission_and_release_reservation(bool read)
     audio_service_lease_t first = {0};
     assert(audio_service_acquire(AUDIO_SERVICE_SESSION_RECORD, &first) == ESP_OK);
 
-    /* 停在 I/O 线程真实第一次解锁之后，旧实现此时尚未 active_io++。 */
+    /* Stop after the I/O thread's real first unlock; the old implementation
+     * had not incremented active_io at this point. */
     _schedule_gate(true, true);
     audio_service_io_thread_t io = {.read = read, .lease = first};
     pthread_t io_thread;
@@ -759,7 +761,8 @@ static void _test_io_admission_and_release_reservation(bool read)
     }
     else
     {
-        /* 旧实现的确定性反例：先建立 B，再让 A 越过第二层准入。 */
+        /* Deterministic counterexample to the old implementation: establish B,
+         * then let A pass the second admission layer. */
         assert(audio_service_acquire(AUDIO_SERVICE_SESSION_PLAYBACK, &next) == ESP_OK);
     }
     _schedule_gate(true, false);
@@ -841,7 +844,8 @@ static void _test_zero_io_deinit_atomic_commit(void)
     pthread_t control_thread;
     assert(pthread_create(&control_thread, NULL, _run_control, &deinit) == 0);
     assert(audio_service_fakes_wait_for_stop(1000U));
-    /* 只拦 stop 后的解锁，不能误拦旧实现 stop 前的临时 reservation。 */
+    /* Intercept only the unlock after stop, not the old implementation's
+     * temporary reservation before stop. */
     _schedule_gate(false, true);
     audio_service_acquire_thread_t acquire = {.kind = AUDIO_SERVICE_SESSION_PLAYBACK};
     pthread_t acquire_thread;

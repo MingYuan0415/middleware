@@ -9,6 +9,8 @@ SMP 与 Wi-Fi 提交位于 `ble_runtime` 和 `device_link_service`。
 
 ## 宿主测试
 
+从本组件目录运行：
+
 ```sh
 cmake -S tests/host -B /tmp/mt-device-link -G Ninja \
   -DDEVICE_LINK_SANITIZER=none

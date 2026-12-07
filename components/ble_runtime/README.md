@@ -176,6 +176,8 @@ GAP, GATT, ATT, SM, store, and host-event source assumptions used here.
 
 ## Host Tests
 
+Run from this component directory:
+
 ```sh
 cmake -S tests/host -B /tmp/mt-ble-runtime -G Ninja \
     -DBLE_RUNTIME_SANITIZER=none

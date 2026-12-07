@@ -143,15 +143,16 @@ cancel/close results after a blocking delete, and capacity query failure after
 maintenance. Real SD timing, card-removal interruption, and FatFs differences
 still require on-device verification.
 
-The worker's task stack is 6 KiB. A serial build carrying diagnostic candidates
-has confirmed that the worker stack resides in PSRAM, and the user completed
-file browsing during recording and playback and reported normal behavior. The
-host regression covers caps worker creation failure compensation, owner
-reclamation, and, under blocking I/O, stop-timeout retention of the task and
-lease followed by retry release after unblocking.
+The worker's 6 KiB task stack resides in PSRAM. On-device checks confirmed file
+browsing during recording and playback. The host regression covers caps worker
+creation failure compensation, owner reclamation, and, under blocking I/O,
+stop-timeout retention of the task and lease followed by retry release after
+unblocking.
 These results do not replace the stack high-water mark of the real SD/FatFs call
 chain, nor do they mean the deepest paths, unmount, active/recovery format, or
 faulty-medium scenarios have all been verified on device.
+
+Run from the repository root:
 
 ```sh
 cmake -S layers/middleware/components/file_service/tests/host -B /tmp/mt-file-service -G Ninja

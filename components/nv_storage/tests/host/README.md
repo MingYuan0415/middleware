@@ -1,3 +1,5 @@
+**English** | [简体中文](README_ZH.md)
+
 # nv_storage Host Tests
 
 This suite compiles the module's current `src/nv_storage.c` and
@@ -24,9 +26,8 @@ ctest --test-dir /tmp/mt-nv-normal --output-on-failure
 
 ```
 
-`NV_STORAGE_SANITIZER=address` or `thread` is an additional profile for
-memory-ownership or concurrency changes. Select the profile matching the risk
-and use a separate build directory; both profiles are not required by default.
+`NV_STORAGE_SANITIZER=address` or `thread` selects the sanitizer profile; use a
+separate build directory for each.
 
 Under x86_64, CTest runs the TSan tests with `setarch -R` to disable ASLR for
 the test process, avoiding address-mapping conflicts during ThreadSanitizer

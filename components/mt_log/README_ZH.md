@@ -10,7 +10,7 @@
 
 - `LOG_E()` / `LOG_W()` / `LOG_I()` / `LOG_D()` / `LOG_V()`：按 `DBG_LVL` 与 `DBG_TAG` 映射到 ESP-IDF 日志宏；低于阈值的调用被裁剪为 `(void)0`。未定义 `DBG_LVL` 时回退到 `CONFIG_MT_LOG_DEFAULT_LEVEL`。
 - `DBG_ERROR` 到 `DBG_VERBOSE`：日志级别常量，取值 1..5，与 ESP-IDF `esp_log_level_t` 一致。
-- `mt_log_init()`：进程日志门面初始化，当前直接返回 `ESP_OK`。
+- `mt_log_init()`：进程日志门面初始化，直接返回 `ESP_OK`。
 
 ## 配置与依赖
 

@@ -16,8 +16,7 @@ Public header `include/mt_log.h`:
   falls back to `CONFIG_MT_LOG_DEFAULT_LEVEL`.
 - `DBG_ERROR` through `DBG_VERBOSE`: log level constants, valued 1..5,
   matching ESP-IDF `esp_log_level_t`.
-- `mt_log_init()`: process log facade initialization; currently returns
-  `ESP_OK` directly.
+- `mt_log_init()`: process log facade initialization; returns `ESP_OK` directly.
 
 ## Configuration and Dependencies
 

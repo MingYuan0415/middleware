@@ -8,7 +8,7 @@
 
 公共头 `include/time_service.h`：
 
-- `time_service_register_rtc_ops()`：初始化前注册板级 RTC 操作（读、写、闹钟、中断轮询，均可选）。
+- `time_service_register_rtc_ops()`：初始化前注册板级 RTC 操作。`is_available`、读、写为可选；五个闹钟操作必须全部缺失或全部提供。
 - `time_service_init()` / `deinit()` / `suspend()` / `resume()`：生命周期与待机；挂起期间拒绝 RTC/SNTP 控制操作。
 - `time_service_get_utc()` / `get_local()` / `set_local()`：读取 UTC 或本地时间，设置本地时间并尽力写回 RTC。
 - `time_service_get_quality()` / `get_last_rtc_error()`：时钟可信度与最近 RTC 结果。

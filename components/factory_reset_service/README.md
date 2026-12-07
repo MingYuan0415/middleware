@@ -45,6 +45,8 @@ restart callback, and recovery after power loss. Device Link host tests
 separately inject the post-marker physical advertising-start failure and verify
 automatic retry from the pre-acquired lease.
 
+Run from the middleware repository root:
+
 ```sh
 cmake -S components/factory_reset_service/tests/host \
     -B /tmp/mt-factory-reset -G Ninja \

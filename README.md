@@ -5,14 +5,15 @@
 This repository provides the general-purpose ESP-IDF service components of the
 MicroTech firmware. The components are mostly singleton services and cover
 logging, event dispatch, NVS, time/RTC alarm, Wi-Fi, weather, power sampling and
-IRQ, IMU, audio, removable SD storage, and system light sleep; ESP-IDF 5.0 or
-later is required.
+IRQ, IMU, audio, removable SD storage, and system light sleep. Each component
+declares its own minimum ESP-IDF version in `idf_component.yml`; this project
+builds with ESP-IDF 6.1.x.
 
 ## Components
 
-| Component | Responsibility and current state | Direct component dependencies |
+| Component | Responsibility and current state | Key dependencies |
 | --- | --- | --- |
-| `mt_log` | Wraps ESP-IDF log levels at compile time per file `DBG_LVL` (falling back to the Kconfig global cap `MT_LOG_DEFAULT_LEVEL` when undefined), and provides a unified `exit` error-handling macro | none |
+| `mt_log` | Wraps ESP-IDF log levels at compile time per file `DBG_LVL`, falling back to the Kconfig global cap `MT_LOG_DEFAULT_LEVEL` when undefined | none |
 | `event_bus` | Fixed-capacity, thread-safe publish/subscribe bus supporting two dispatch contexts, publisher task and UI worker | `mt_log` (private) |
 | `nv_storage` | Manages the default NVS partition, provides a scalar K-V API and fixed-pool Blob registration/validation/default fallback | `freertos`, `nvs_flash`, `mt_log` (private) |
 | `power_service` | Samples the PMU through the board-level ops table and consumes latched IRQs on an independent period; caches snapshots and publishes state/IRQ events | `event_bus`; `mt_log`, `esp_timer` (private) |
@@ -23,12 +24,13 @@ later is required.
 | `timer_service` | Maintains countdown, stopwatch, and focus phases on monotonic time; provides a thread-safe snapshot, completion callbacks, and a command state machine | `esp_common`, `freertos` |
 | `recorder_service` | Exclusive recording audio session and SD WAV files; dedicated worker performs recording, playback, deletion, and finalize; scanning holds ACCESS, recording/playback hold SESSION, capacity, generation, and content revision all come from the SD owner, and the UI only reads the cache | `audio_service`, `sd_storage_service`; `esp_timer`, `mt_log` (private) |
 | `system_pm` | Serially executes peripheral sleep hooks, ESP32 light sleep, and wake resume, and manages the CPU maximum frequency lock | `mt_log` and ESP-IDF PM/GPIO/hardware support components (private) |
-| `time_service` | Maintains the `CST-8` local time zone, RTC/calendar alarm bridging, clock trustworthiness, and system-level asynchronous SNTP sync | `event_bus`, `nv_storage`, network stack, etc. (private) |
-| `connectivity_manager` | Sole owner of the production Wi-Fi policy; keeps several saved networks, runs one scan-first bounded connection cycle, foreground preemption, and standby coordination. The radio is initialized lazily; the former auto-connect switch is removed. With no saved network the switch still powers the radio, scans once the user asks, and turns the radio off again when no connection completes within five minutes. | `event_bus`; `nv_storage`, `wifi_service` (private) |
+| `time_service` | Maintains the configured local time zone (product default `CST-8`), RTC/calendar alarm bridging, clock trustworthiness, and system-level asynchronous SNTP sync | `event_bus`, `nv_storage`, network stack, etc. (private) |
+| `connectivity_manager` | Sole owner of the production Wi-Fi policy; keeps several saved networks, runs one scan-first bounded connection cycle, foreground preemption, and standby coordination. The radio is initialized lazily and has no auto-connect switch. With no saved network the switch still powers the radio, scans once the user asks, and turns the radio off again when no connection completes within five minutes. | `event_bus`; `nv_storage`, `wifi_service` (private) |
 | `wifi_service` | Single-radio asynchronous execution layer; serially handles scan, connect, disconnect, and radio suspend, and does not persist STA credentials | `event_bus`; ESP-IDF Wi-Fi/network components (private) |
-| `ble_runtime` | Sole low-level owner of the NimBLE host, static GATT, GAP/ADV, Device Link v1 transport, immutable async identity, and TX/deadline scheduling | `bt`, `device_link`; `freertos`, `mt_log` (private) |
-| `device_link_service` | Serially owns the binding window, Numeric Comparison confirmation, app state, and the factory-reset startup gate | `ble_runtime`, `device_link`, `event_bus` |
+| `ble_runtime` | Sole low-level owner of the NimBLE host, static GATT, GAP/ADV, Device Link v1 transport, immutable async identity, and TX/deadline scheduling | `bt`, `device_link`; `nvs_flash`, `nv_storage`, `freertos`, `mt_log` (private); `esp_hosted` on P4 |
+| `device_link_service` | Serially owns the binding window, Numeric Comparison confirmation, app state, and the factory-reset startup gate | `ble_runtime`, `device_link`, `connectivity_manager`, `wifi_service`, `event_bus`, `nv_storage`; `nvs_flash`, `freertos`, `mt_log` (private) |
 | `factory_reset_service` | Holds the versioned factory-reset journal; reboots only after the marker is persisted, and clears the marker after all reset domains and the advertising precondition converge | `nv_storage`; `mt_log` (private) |
+| `onboarding_service` | Persists the first-boot onboarding state (PENDING / DEFERRED / COMPLETED) through `nv_storage` | `nv_storage`, `nvs_flash` |
 | `weather_service` | Completes one city-level location per IPv4 session (`/api/v1/location`), using the server-issued opaque `location_key` as the location scope identity; sequentially updates real-time, alert, hourly, and daily data, and provides PSRAM immutable snapshots and an A/B offline cache | `event_bus`; HTTP, cJSON, FreeRTOS, heap (private) |
 | `music_service` | Owns QQ Music QR login, personal/recommended/collected playlist catalog, song URL/lyrics/cover acquisition, a bounded editable playback queue, and MP3/AAC/FLAC streaming playback through the exclusive `audio_service` lease; publishes immutable snapshots and a small player status | `event_bus`; HTTP, cJSON, esp_audio_codec, esp_new_jpeg, NVS, audio_service, time_service and FreeRTOS (private) |
 | `chore_service` | Single background chore worker: any task may submit one-shot or periodic jobs (fixed slot pool, cooperative cancellation, no catch-up after suspend), used for short bounded work that is inconvenient to run on the GUI worker or in the calling context; LVGL calls and long blocking are forbidden | `mt_log`, `esp_timer`, `freertos`, `heap` (private) |
@@ -39,10 +41,8 @@ later is required.
 Each `components/<name>/` is an independent ESP-IDF component: `include/` is
 the public API, `src/` is the internal implementation, `CMakeLists.txt`
 declares the build dependencies, and `idf_component.yml` declares the minimum
-IDF version. Configurable services carry a `Kconfig`; standalone host tests
-currently also cover `ble_runtime`, `device_link_service`,
-`factory_reset_service`, `device_link`, and `chore_service`, with entry points
-all under each component's `tests/host/`.
+IDF version. Configurable services carry a `Kconfig`; each component's
+`tests/host/` holds its standalone host suite where one exists.
 
 ## Integration and Initialization
 
@@ -108,7 +108,7 @@ and the UI dispatcher have stopped.
   `power_service_irq_event_t`; this edge event uses flags `0` and is not
   overwritten by `EVENT_BUS_PUBLISH_FLAG_UI_LATEST`. Telemetry snapshots still
   update on their own period.
-- `time_service`'s RTC table now requires the alarm capability to be either
+- `time_service`'s RTC table requires the alarm capability to be either
   entirely absent or fully provided as configure/disable/get_status/clear/
   poll_interrupt. `time_service_alarm_*` manages repeating UTC calendar alarms;
   the worker polls the active-low RTC_INT on a fixed 100 ms period and publishes
@@ -120,15 +120,17 @@ and the UI dispatcher have stopped.
   and a new profile replaces the old one only after both IPv4 and the durable
   store succeed. The password is never read back; when the storage result is
   ambiguous the old profile is retained and a recoverable storage/internal error
-  is returned. Device Link's Wi-Fi adapter is the first line of defense: `OPEN`
-  requires an empty password, `PERSONAL` requires a non-empty 1..64 password,
-  and `UNSUPPORTED` goes straight to `INVALID_ARGUMENT`; admission errors map
-  by the `allowed_statuses` frozen per method (manager not running/shutdown
-  window always `UNAVAILABLE`, queue full maps to `RESOURCE_EXHAUSTED` only for
-  `start_scan`/`set_credentials`, and `start_scan`/`disconnect`/
-  `reconnect_saved` synchronously return `BUSY` while an operation is in
-  flight). If a manager terminal state arrives before Core v2 table admission,
-  the completion bridge parks it in a deferred slot with capacity 1 and TTL 1 s
+  is returned. The Device Link wire codec enforces the v1 credential profile
+  before submission: `OPEN` requires an empty password, `PERSONAL` requires
+  8..63 printable ASCII bytes, and `UNSUPPORTED` goes straight to
+  `INVALID_ARGUMENT`; the manager policy itself accepts 1..64 for direct app
+  callers. Admission errors map by the `allowed_statuses` frozen per method
+  (manager not running/shutdown window always `UNAVAILABLE`, queue full maps to
+  `RESOURCE_EXHAUSTED` only for `start_scan`/`set_credentials`, and
+  `start_scan`/`disconnect`/`reconnect_saved` synchronously return `BUSY` while
+  an operation is in flight). If a manager terminal state arrives before Core v2
+  table admission, the completion bridge parks it in a deferred slot with
+  capacity 1 and TTL 1 s
   and merges it on admission, so the slot never leaks as a permanent PENDING.
 - `device_link_service`'s worker is the logical owner of ACLs, Numeric
   Comparison confirmation, `command_rx`/`server_tx` delivery, and cleanup
@@ -209,8 +211,8 @@ Display TE sync is not part of the middleware service API. The BSP exports the
 GPIO13 rising edge, the selected SPI frequency (40 MHz by project experience;
 80 MHz is an out-of-spec experiment), 4 data lines, and the current 16 bpp
 physical parameters through `bsp_display_port_t.te`; `layers/app_manager`
-enables TE sync from these and adds the adapter defaults of 13/1 ms and a 66%
-refresh window.
+enables TE sync when `te.enabled` is true and adds the adapter defaults of
+13/1 ms and a 66% refresh window. The current S3 profile has TE disabled.
 
 ## Configuration
 
@@ -238,8 +240,7 @@ changing Kconfig run
 ## Concurrency and Resource Boundaries
 
 - `event_bus` APIs are task-context only and do not support ISR. At most 24
-  subscriptions, 24 pending UI callbacks, and 24 UI payloads; a matching UI
-  subscription allows payloads up to 256 bytes. Publisher callbacks run
+  subscriptions, 8 pending UI batches, and 320-byte UI payloads. Publisher callbacks run
   synchronously and UI callbacks run asynchronously; unsubscribing is not a
   silent barrier, and publishers must still be stopped and UI work drained
   before destroying `user_data`.
@@ -277,9 +278,9 @@ changing Kconfig run
   standby while a USB host is connected (the display may still turn off) and
   enables IDF's automatic sleep connection guard; normal light sleep resumes
   after USB is unplugged.
-- The current board's EXIO3/5/6 go through a TCA9554 and can only be polled by
-  the time/power/IMU workers; they cannot be RTC GPIO wake sources. Touch wake
-  is not implemented yet and GPIO21 is not registered; the actual wake
+- On the ESP32-S3 board, EXIO3/5/6 go through a TCA9554 and can only be polled
+  by the time/power/IMU workers; they cannot be RTC GPIO wake sources. Touch
+  wake is not implemented yet and GPIO21 is not registered; the actual wake
   descriptor is still only GPIO0 active-low.
 
 ## Host Tests

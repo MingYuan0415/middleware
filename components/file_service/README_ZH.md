@@ -94,11 +94,13 @@ errno。覆盖关闭/重开、排队取消、copy publication、挂起、初始�
 服务分配、阻塞删除后的取消/关闭真实结果以及维护后容量查询失败。真实 SD
 时序、拔卡中断及 FatFs 差异仍需设备验证。
 
-worker 的任务栈为 6 KiB。带诊断候选的串口已确认 worker 栈位于 PSRAM，
-用户完成录放期间文件浏览并反馈正常。宿主回归覆盖 caps worker 创建失败补偿、
-owner 回收，以及阻塞 I/O 下停止超时保留任务/lease、解除阻塞后重试释放。
+worker 的 6 KiB 任务栈位于 PSRAM。实机检查确认了录放期间的文件浏览。宿主回归
+覆盖 caps worker 创建失败补偿、owner 回收，以及阻塞 I/O 下停止超时保留任务/
+lease、解除阻塞后重试释放。
 这些结果不替代真实 SD/FatFs 调用链的栈高水位，也不代表最深路径、卸载、
 主动/恢复格式化或故障介质场景均已通过设备验证。
+
+从仓库根目录运行：
 
 ```sh
 cmake -S layers/middleware/components/file_service/tests/host -B /tmp/mt-file-service -G Ninja

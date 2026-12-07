@@ -145,6 +145,8 @@ Peer 清理会验证 OUR_SEC、PEER_SEC、CCCD 及适用隐私记录的移除。
 
 ## 宿主测试
 
+从本组件目录运行：
+
 ```sh
 cmake -S tests/host -B /tmp/mt-ble-runtime -G Ninja \
     -DBLE_RUNTIME_SANITIZER=none

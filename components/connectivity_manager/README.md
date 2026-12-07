@@ -23,9 +23,9 @@ when no profile is saved. Device Link CONNECT maps to it.
    with the next saved profile; transient association, DHCP, and link-loss
    failures consume its budget;
 5. the first successful IPv4 link becomes the selected profile;
-6. when no profile connects, or no saved profile is present, the manager stops
-   the radio and clears `wifi_enabled`. The switch therefore never remains on
-   while the radio is idle. A single cycle is bounded by
+6. when a started cycle ends without a connection, the manager stops the radio
+   and clears `wifi_enabled`. A completed connect cycle therefore does not leave
+   the radio idle. A single cycle is bounded by
    `CONNECTIVITY_MANAGER_CYCLE_MAX_MS` (360 s by default, including one bounded
    scan retry).
 
@@ -59,7 +59,7 @@ is powered transiently and stopped when the scan completes. The Settings page
 asks the user to turn Wi-Fi on first, but that guard is presentation, not a
 manager policy.
 
-The former automatic-connection switch is removed. `wifi_enabled` is the single
+There is no separate automatic-connection switch. `wifi_enabled` is the single
 policy bit: it is saved with the profile record and restored on boot, while a
 boot with no saved profile clamps it off. `radio_idle_timeout` records that the
 last off transition came from the no-profile window. The radio is not

@@ -33,8 +33,7 @@ audio I/O itself.
   `music_service_get_player_status()`. When a track has no playable URL, the
   service advances to the next queue entry (repeat-one also advances) up to the
   queue length; if every candidate is unavailable it reports `NO_PERMISSION`.
-  `seek()` is reserved and currently returns `ESP_ERR_NOT_SUPPORTED` until range
-  seeking is implemented.
+  `seek()` is reserved and returns `ESP_ERR_NOT_SUPPORTED`.
 - Queue: `music_service_queue_acquire()` / `release()` expose the bounded
   materialized window around the current playback position. The snapshot
   carries the source playlist reference, logical `total`, window `offset`,
@@ -71,7 +70,7 @@ clearing waits for the active HTTP transfer to finish.
 - QQ account QR login is implemented through `ptlogin2.qq.com`, the Graph
   OAuth authorization step, and `QQConnectLogin.LoginServer/QQLogin`.
 - QR payloads may be JPEG or PNG; both are decoded to RGB565. QQ Music App
-  MQTT login is not implemented in this version.
+  MQTT login is not supported.
 - Credentials are stored in the `music_cred` NVS blob and erasing them is part
   of the factory-reset sequence.
 - A credential loaded from NVS is only a validation candidate. After network
