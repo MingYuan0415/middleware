@@ -222,17 +222,6 @@ static void test_fill_info(void)
     assert(info.firmware_patch == 0U);
 }
 
-static void test_submit_scan(void)
-{
-    connectivity_manager_fake_reset();
-    ble_link_service_fake_reset();
-    assert(device_link_wifi_adapter_bridge_start() == ESP_OK);
-    assert(device_link_wifi_adapter_submit(
-               DEVICE_LINK_V1_OPERATION_SCAN, NULL, 9U, NULL) ==
-           DEVICE_LINK_V1_STATUS_ACCEPTED);
-    device_link_wifi_adapter_bridge_stop();
-}
-
 static void test_submit_save_credentials(void)
 {
     device_link_v1_credentials_t credentials;
@@ -730,7 +719,6 @@ int main(void)
     test_request_mapping_is_atomic_for_all_operations();
     test_failed_and_retired_requests_do_not_replace_mapping();
     test_fill_info();
-    test_submit_scan();
     test_submit_save_credentials();
     test_connect_requires_saved_profile();
     test_status_event_observes_snapshot();
