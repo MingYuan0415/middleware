@@ -7,4 +7,7 @@
  * 1 KiB suitable for a timer-only task. */
 #define BLE_NIMBLE_PORT_LINK_TIMER_STACK_BYTES 4096U
 
+_Static_assert(BLE_NIMBLE_PORT_LINK_TIMER_STACK_BYTES >= 4096U,
+               "Link timer stack must retain the audited Security cleanup floor");
+
 #endif /* __BLE_NIMBLE_PORT_TASK_CONFIG_H__ */
