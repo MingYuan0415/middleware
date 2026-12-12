@@ -107,6 +107,16 @@ static bool _run_lifecycle_test(void)
     TEST_CHECK(sample.sequence != 0U);
     TEST_CHECK(sample.sampled_at_us >= INT64_C(1000000));
 
+    imu_service_sample_t captured = raw_sample;
+    captured.interrupt_level_valid = true;
+    const bool delayed_level[] = {true};
+    host_imu_set_interrupt_levels(delayed_level, 1U);
+    host_imu_set_sample(&captured);
+    TEST_CHECK(imu_service_read_sample(&sample) == ESP_OK);
+    TEST_CHECK(sample.interrupt_level_valid && !sample.interrupt_active);
+    host_imu_set_sample(&raw_sample);
+    host_imu_set_interrupt_levels(interrupt_levels, 1U);
+
     const uint32_t availability_count = host_event_bus_count(
                                             IMU_SERVICE_MSG_SUB_TYPE_AVAILABILITY_CHANGED);
     host_imu_set_available(false);

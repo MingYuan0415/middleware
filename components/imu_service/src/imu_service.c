@@ -176,7 +176,7 @@ static esp_err_t _read_hardware(imu_service_sample_t *sample,
             sample->interrupt_active = true;
             sample->interrupt_level_valid = true;
         }
-        if (s_ops.poll_interrupt != NULL)
+        if (!sample->interrupt_level_valid && s_ops.poll_interrupt != NULL)
         {
             bool active = false;
             if (s_ops.poll_interrupt(&active) == ESP_OK)
