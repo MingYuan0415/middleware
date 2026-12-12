@@ -16,6 +16,8 @@ struct host_task
     pthread_mutex_t lock;
     pthread_cond_t changed;
     uint32_t notification;
+    bool replay_pending;
+    bool processing_replay;
     void (*entry)(void *);
     void *context;
 };
@@ -37,6 +39,9 @@ struct host_event_group
 
 static _Thread_local TaskHandle_t s_current_task;
 static atomic_uint s_notification_count;
+static atomic_uint s_last_notification;
+static atomic_uint s_replay_bits;
+static atomic_bool s_replay_processed;
 static pthread_mutex_t s_task_count_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t s_task_count_changed = PTHREAD_COND_INITIALIZER;
 static unsigned s_task_count;
@@ -194,6 +199,17 @@ exit:
     return result;
 }
 
+void host_freertos_replay_on_next_notify(void)
+{
+    atomic_store(&s_replay_processed, false);
+    atomic_store(&s_replay_bits, atomic_load(&s_last_notification));
+}
+
+bool host_freertos_replay_processed(void)
+{
+    return atomic_load(&s_replay_processed);
+}
+
 BaseType_t xTaskNotify(TaskHandle_t task, uint32_t value,
                        eNotifyAction action)
 {
@@ -202,7 +218,10 @@ BaseType_t xTaskNotify(TaskHandle_t task, uint32_t value,
         return pdFAIL;
     }
     (void)pthread_mutex_lock(&task->lock);
-    task->notification |= value;
+    atomic_store(&s_last_notification, value);
+    const uint32_t replay = atomic_exchange(&s_replay_bits, 0U);
+    task->replay_pending |= replay != 0U;
+    task->notification |= value | replay;
     (void)pthread_cond_signal(&task->changed);
     (void)pthread_mutex_unlock(&task->lock);
     atomic_fetch_add(&s_notification_count, 1U);
@@ -220,6 +239,11 @@ BaseType_t xTaskNotifyWait(uint32_t clear_on_entry, uint32_t clear_on_exit,
     }
 
     (void)pthread_mutex_lock(&task->lock);
+    if (task->processing_replay)
+    {
+        atomic_store(&s_replay_processed, true);
+        task->processing_replay = false;
+    }
     task->notification &= ~clear_on_entry;
     int wait_result = 0;
     struct timespec deadline = {0};
@@ -249,6 +273,8 @@ BaseType_t xTaskNotifyWait(uint32_t clear_on_entry, uint32_t clear_on_exit,
         {
             *value = task->notification;
         }
+        task->processing_replay = task->replay_pending;
+        task->replay_pending = false;
         task->notification &= ~clear_on_exit;
         result = pdTRUE;
     }

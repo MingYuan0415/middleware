@@ -14,6 +14,8 @@
 #define TEST_WAKE_GPIO 2
 #define TEST_WAKE_GPIO_SECOND 4
 
+static atomic_bool s_hold_prepare;
+static atomic_bool s_hold_complete;
 static atomic_uint s_prepare_calls;
 static atomic_uint s_complete_calls;
 static atomic_uint s_commit_calls;
@@ -59,6 +61,10 @@ static esp_err_t _prepare(uint32_t timeout_ms, void *context)
     assert(timeout_ms > 0U);
     assert(context == (void *)&s_prepare_calls);
     atomic_fetch_add(&s_prepare_calls, 1U);
+    while (atomic_load(&s_hold_prepare))
+    {
+        vTaskDelay(1U);
+    }
     return s_prepare_result;
 }
 
@@ -67,6 +73,10 @@ static esp_err_t _complete(uint32_t timeout_ms, void *context)
     assert(timeout_ms > 0U);
     assert(context == (void *)&s_prepare_calls);
     atomic_fetch_add(&s_complete_calls, 1U);
+    while (atomic_load(&s_hold_complete))
+    {
+        vTaskDelay(1U);
+    }
     return s_complete_result;
 }
 
@@ -89,7 +99,6 @@ static void _wake(const system_pm_wake_event_t *event, void *context)
 {
     assert(event != NULL);
     assert(context == (void *)&s_prepare_calls);
-    atomic_fetch_add(&s_wake_calls, 1U);
     atomic_store(&s_wake_reason, (int)event->reason);
     atomic_store(&s_wake_source_index, event->source_index);
     atomic_store(&s_wake_gpio, event->gpio_num);
@@ -97,6 +106,8 @@ static void _wake(const system_pm_wake_event_t *event, void *context)
     atomic_store(&s_wake_complete_result, (unsigned)event->complete_result);
     atomic_store(&s_wake_sleep_result, (unsigned)event->sleep_result);
     atomic_store(&s_wake_generation, s_commit_generation);
+    /* Publish the complete event and the worker's sleep/EXT1 observations. */
+    atomic_fetch_add_explicit(&s_wake_calls, 1U, memory_order_release);
 }
 
 static system_pm_config_t _config(void)
@@ -140,17 +151,16 @@ static bool _wait_for_count(atomic_uint *counter, unsigned expected)
     return atomic_load(counter) >= expected;
 }
 
-static bool _wait_for_sleeps(unsigned expected)
+static void _deinit_and_wait(void)
 {
-    for (unsigned waited = 0U; waited < TEST_TIMEOUT_MS; ++waited)
+    assert(system_pm_deinit() == ESP_OK);
+    /* STOPPED precedes vTaskDelete(NULL) and the host task count update. */
+    for (unsigned waited = 0U; waited < TEST_TIMEOUT_MS &&
+            host_dynamic_task_count() != 0U; ++waited)
     {
-        if (system_pm_fakes_sleep_count() >= expected)
-        {
-            return true;
-        }
         vTaskDelay(1U);
     }
-    return system_pm_fakes_sleep_count() >= expected;
+    assert(host_dynamic_task_count() == 0U);
 }
 
 static void _test_config_validation(void)
@@ -220,17 +230,16 @@ static void _test_init_idempotence_and_deinit(void)
     assert(system_pm_init(&config) == ESP_OK);
     config.task_priority = 6U;
     assert(system_pm_init(&config) == ESP_ERR_INVALID_STATE);
-    assert(system_pm_deinit() == ESP_OK);
+    _deinit_and_wait();
     assert(system_pm_fakes_delete_count() == 1U);
-    assert(host_dynamic_task_count() == 0U);
 
     /* Deinit is idempotent once the resources are gone. */
-    assert(system_pm_deinit() == ESP_OK);
+    _deinit_and_wait();
 
     /* A different config is admitted after a clean deinit. */
     config = _config();
     assert(system_pm_init(&config) == ESP_OK);
-    assert(system_pm_deinit() == ESP_OK);
+    _deinit_and_wait();
     assert(system_pm_fakes_live_locks() == 0U);
 }
 
@@ -251,15 +260,14 @@ static void _test_init_failures_roll_back(void)
     /* A recovered lock-create failure admits the next init. */
     assert(system_pm_init(&config) == ESP_OK);
     assert(host_dynamic_task_count() == 1U);
-    assert(system_pm_deinit() == ESP_OK);
-    assert(host_dynamic_task_count() == 0U);
+    _deinit_and_wait();
 
     /* A failed lock delete keeps the lifecycle closed until deinit retries. */
     system_pm_fakes_fail_lock_delete(ESP_FAIL);
     assert(system_pm_init(&config) == ESP_OK);
     assert(system_pm_deinit() == ESP_FAIL);
     assert(system_pm_init(&config) == ESP_ERR_INVALID_STATE);
-    assert(system_pm_deinit() == ESP_OK);
+    _deinit_and_wait();
     assert(system_pm_fakes_live_locks() == 0U);
 }
 
@@ -274,11 +282,14 @@ static void _test_standby_cycle(void)
     const system_pm_config_t config = _config();
 
     assert(system_pm_init(&config) == ESP_OK);
+    /* Hold the worker in prepare so rejection does not depend on scheduling. */
+    atomic_store(&s_hold_prepare, true);
     assert(system_pm_request_standby() == ESP_OK);
-    /* A second request while one is in flight is rejected. */
+    assert(_wait_for_count(&s_prepare_calls, 1U));
     assert(system_pm_request_standby() == ESP_ERR_INVALID_STATE);
-    assert(_wait_for_sleeps(1U));
+    atomic_store(&s_hold_prepare, false);
     assert(_wait_for_count(&s_wake_calls, 1U));
+    assert(system_pm_fakes_sleep_count() == 1U);
 
     assert(atomic_load(&s_prepare_calls) == 1U);
     assert(atomic_load(&s_complete_calls) == 1U);
@@ -300,11 +311,11 @@ static void _test_standby_cycle(void)
     assert(atomic_load(&s_wake_gpio) == TEST_WAKE_GPIO_SECOND);
 
     /* The worker returns to idle and accepts the next transaction. */
-    assert(_wait_for_count(&s_complete_calls, 1U));
     assert(system_pm_request_standby() == ESP_OK);
-    assert(_wait_for_sleeps(2U));
-    assert(_wait_for_count(&s_complete_calls, 2U));
-    assert(system_pm_deinit() == ESP_OK);
+    assert(_wait_for_count(&s_wake_calls, 2U));
+    assert(system_pm_fakes_sleep_count() == 2U);
+    assert(atomic_load(&s_complete_calls) == 2U);
+    _deinit_and_wait();
 }
 
 static void _test_high_level_wake_sources(void)
@@ -319,12 +330,13 @@ static void _test_high_level_wake_sources(void)
     config.wake_sources[1].active_level = SYSTEM_PM_WAKE_LEVEL_HIGH;
     assert(system_pm_init(&config) == ESP_OK);
     assert(system_pm_request_standby() == ESP_OK);
-    assert(_wait_for_sleeps(1U));
+    assert(_wait_for_count(&s_wake_calls, 1U));
+    assert(system_pm_fakes_sleep_count() == 1U);
     assert(system_pm_fakes_last_ext1_mode() == ESP_EXT1_WAKEUP_ANY_HIGH);
     assert(system_pm_fakes_last_ext1_mask() ==
            ((UINT64_C(1) << TEST_WAKE_GPIO) |
             (UINT64_C(1) << TEST_WAKE_GPIO_SECOND)));
-    assert(system_pm_deinit() == ESP_OK);
+    _deinit_and_wait();
 }
 
 static void _test_wake_reason_classification(void)
@@ -360,7 +372,7 @@ static void _test_wake_reason_classification(void)
     assert(atomic_load(&s_wake_reason) == SYSTEM_PM_WAKE_REASON_GPIO);
     assert(atomic_load(&s_wake_source_index) == SYSTEM_PM_WAKE_SOURCE_NONE);
 
-    assert(system_pm_deinit() == ESP_OK);
+    _deinit_and_wait();
 }
 
 static void _test_sleep_hook_failures(void)
@@ -425,7 +437,7 @@ static void _test_sleep_hook_failures(void)
     s_complete_result = ESP_OK;
     assert(system_pm_deinit() == ESP_ERR_INVALID_STATE);
     assert(system_pm_cancel_standby() == ESP_OK);
-    assert(system_pm_deinit() == ESP_OK);
+    _deinit_and_wait();
 }
 
 static void _test_cancel_queued_and_recovery(void)
@@ -456,9 +468,9 @@ static void _test_cancel_queued_and_recovery(void)
     assert(system_pm_cancel_standby() == ESP_OK);
     assert(atomic_load(&s_complete_calls) == 3U);
     assert(system_pm_request_standby() == ESP_OK);
-    assert(_wait_for_sleeps(2U));
     assert(_wait_for_count(&s_wake_calls, 2U));
-    assert(system_pm_deinit() == ESP_OK);
+    assert(system_pm_fakes_sleep_count() == 2U);
+    _deinit_and_wait();
 }
 
 static void _test_cpu_lock_refcount(void)
@@ -490,7 +502,7 @@ static void _test_cpu_lock_refcount(void)
     system_pm_fakes_fail_lock_release(ESP_FAIL);
     assert(system_pm_deinit() == ESP_FAIL);
     assert(system_pm_fakes_live_locks() == 1U);
-    assert(system_pm_deinit() == ESP_OK);
+    _deinit_and_wait();
     assert(system_pm_fakes_live_locks() == 0U);
     assert(system_pm_fakes_delete_count() == 1U);
     assert(system_pm_acquire_cpu_max_freq() == ESP_ERR_INVALID_STATE);
@@ -505,12 +517,15 @@ static void _test_deinit_rejects_committed_sleep(void)
     const system_pm_config_t config = _config();
 
     assert(system_pm_init(&config) == ESP_OK);
+    /* The committed transaction remains in SLEEPING until restore returns. */
+    atomic_store(&s_hold_complete, true);
     assert(system_pm_request_standby() == ESP_OK);
-    assert(_wait_for_sleeps(1U));
-    /* The request completes before deinit can observe SLEEPING in this host
-       fixture, so deinit must at least never hang and always clean up. */
-    assert(system_pm_deinit() == ESP_OK);
-    assert(host_dynamic_task_count() == 0U);
+    assert(_wait_for_count(&s_complete_calls, 1U));
+    assert(system_pm_fakes_sleep_count() == 1U);
+    assert(system_pm_deinit() == ESP_ERR_INVALID_STATE);
+    atomic_store(&s_hold_complete, false);
+    assert(_wait_for_count(&s_wake_calls, 1U));
+    _deinit_and_wait();
 }
 
 static void _test_worker_stop_tail(void)
@@ -525,16 +540,16 @@ static void _test_worker_stop_tail(void)
     {
         assert(system_pm_init(&config) == ESP_OK);
         assert(system_pm_request_standby() == ESP_OK);
-        assert(_wait_for_sleeps(cycle + 1U));
-        assert(system_pm_deinit() == ESP_OK);
-        assert(host_dynamic_task_count() == 0U);
+        assert(_wait_for_count(&s_wake_calls, cycle + 1U));
+        assert(system_pm_fakes_sleep_count() == cycle + 1U);
+        _deinit_and_wait();
         assert(system_pm_fakes_live_locks() == 0U);
     }
 }
 
 int main(void)
 {
-    assert(system_pm_deinit() == ESP_OK);
+    _deinit_and_wait();
     _test_config_validation();
     _test_init_idempotence_and_deinit();
     _test_init_failures_roll_back();
@@ -546,7 +561,7 @@ int main(void)
     _test_cpu_lock_refcount();
     _test_deinit_rejects_committed_sleep();
     _test_worker_stop_tail();
-    assert(system_pm_deinit() == ESP_OK);
+    _deinit_and_wait();
     printf("system_pm host tests passed\n");
     return 0;
 }

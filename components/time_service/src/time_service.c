@@ -34,6 +34,7 @@
 #define TIME_SERVICE_ALARM_POLL_MS       100U
 #define TIME_SERVICE_NETWORK_READY_BIT   UINT32_C(1)
 #define TIME_SERVICE_NETWORK_ADMITTED_BIT (UINT32_C(1) << 1)
+#define TIME_SERVICE_NETWORK_PENDING_BIT (UINT32_C(1) << 2)
 
 #ifdef TIME_SERVICE_TESTING
     #include "time_service_test_hook.h"
@@ -792,13 +793,21 @@ esp_err_t time_service_init(const time_service_config_t *config)
         goto cleanup;
     }
     _restore_alarm_monitor();
+
+    /* The worker takes this mutex before deciding whether to poll a restored
+     * alarm. Publish the entire running state before its first observation. */
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     result = _create_sync_worker();
+    if (result == ESP_OK)
+    {
+        _activate_time_service();
+    }
+    xSemaphoreGive(s_state_mutex);
     if (result != ESP_OK)
     {
         goto cleanup;
     }
 
-    _activate_time_service();
     LOG_I("initialized with quality=%d", (int)s_quality);
     return ESP_OK;
 
@@ -1440,12 +1449,13 @@ esp_err_t time_service_set_network_ready(bool ready)
         {
             return ESP_ERR_INVALID_STATE;
         }
-        desired = ready ? current | TIME_SERVICE_NETWORK_READY_BIT :
-                  current & ~TIME_SERVICE_NETWORK_READY_BIT;
-        if (desired == current)
+        if (((current & TIME_SERVICE_NETWORK_READY_BIT) != 0U) == ready)
         {
             return ESP_OK;
         }
+        const uint_fast32_t online = TIME_SERVICE_NETWORK_READY_BIT |
+                                     TIME_SERVICE_NETWORK_PENDING_BIT;
+        desired = ready ? current | online : current & ~online;
         if (atomic_compare_exchange_weak_explicit(
                     &s_network_state, &current, desired,
                     memory_order_acq_rel, memory_order_acquire))
@@ -1481,10 +1491,22 @@ static esp_err_t _request_sync(bool restart_existing)
     control_owned = true;
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     state_owned = true;
-    if (s_stopping || !_rtc_io_allowed() ||
-            (atomic_load_explicit(&s_network_state, memory_order_acquire) &
-             TIME_SERVICE_NETWORK_READY_BIT) == 0U)
+    if (s_stopping || !_rtc_io_allowed())
     {
+        goto exit;
+    }
+    /* Resume and online notifications can describe the same edge. Claim it
+     * once under the sync locks, even when a manual request gets here first. */
+    const uint_fast32_t network = atomic_fetch_and_explicit(
+                                      &s_network_state, ~TIME_SERVICE_NETWORK_PENDING_BIT,
+                                      memory_order_acq_rel);
+    if ((network & TIME_SERVICE_NETWORK_READY_BIT) == 0U)
+    {
+        goto exit;
+    }
+    if (!restart_existing && (network & TIME_SERVICE_NETWORK_PENDING_BIT) == 0U)
+    {
+        result = ESP_OK;
         goto exit;
     }
     if (s_ntp_initialized && !atomic_load(&s_callback_enabled))

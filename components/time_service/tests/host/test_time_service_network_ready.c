@@ -89,7 +89,17 @@ int main(void)
     assert(_wait_for_port_state(false, 4U, 4U));
     assert(time_service_set_network_ready(true) == ESP_OK);
     assert(_wait_for_port_state(true, 5U, 4U));
+    /* A resume notification may already have consumed the online edge when
+     * its own notification arrives together with the sync completion. */
+    host_freertos_replay_on_next_notify();
     _complete_sync(INT64_C(1704067380));
+    for (unsigned attempt = 0U; attempt < TEST_WAIT_ATTEMPTS &&
+            !host_freertos_replay_processed(); ++attempt)
+    {
+        _sleep_one_ms();
+    }
+    assert(host_freertos_replay_processed());
+    assert(host_time_port_start_count() == 5U);
     assert(_wait_for_port_state(false, 5U, 5U));
 
     assert(time_service_deinit() == ESP_OK);
