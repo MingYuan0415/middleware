@@ -27,6 +27,7 @@ typedef struct device_link_v1_engine
     uint32_t deadline_ms;
     uint8_t response_request_id;
     bool record_present;
+    bool deadline_armed;
     bool accepted_confirmed;
     bool terminal_emitted;
     bool terminal_omitted;

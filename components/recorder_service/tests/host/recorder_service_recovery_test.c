@@ -5,8 +5,10 @@
 #include <stdio.h>
 #include <time.h>
 #include "esp_timer.h"
+#include "sd_storage_service.h"
 #include "../../src/recorder_host_worker.h"
 
+static esp_err_t _storage_snapshot(sd_storage_service_snapshot_t *snapshot);
 static int _receive(QueueHandle_t queue, void *item, uint32_t timeout);
 static int _send(QueueHandle_t queue, const void *item, uint32_t timeout);
 static void _delay(uint32_t milliseconds);
@@ -15,7 +17,9 @@ static int64_t _time(void);
 #define xQueueSend _send
 #define vTaskDelay _delay
 #define esp_timer_get_time _time
+#define sd_storage_service_get_snapshot _storage_snapshot
 #include "../../src/recorder_service.c"
+#undef sd_storage_service_get_snapshot
 #undef xQueueReceive
 #undef xQueueSend
 #undef vTaskDelay
@@ -36,6 +40,13 @@ static unsigned s_sends;
 static unsigned s_fail_send;
 static unsigned s_receives;
 static _Thread_local int64_t s_clock_offset;
+static _Thread_local bool s_refreshing;
+
+static esp_err_t _storage_snapshot(sd_storage_service_snapshot_t *snapshot)
+{
+    if (s_refreshing) assert(recorder_service_is_busy());
+    return sd_storage_service_get_snapshot(snapshot);
+}
 
 static int64_t _time(void)
 {
@@ -66,6 +77,8 @@ static int _receive(QueueHandle_t queue, void *item, uint32_t timeout)
     pthread_mutex_unlock(&s_gate_mutex);
     const int result = xQueueReceive(queue, item, timeout);
     const recorder_command_t *command = item;
+    s_refreshing = result == pdTRUE && command->type == RECORDER_COMMAND_REFRESH_INDEX;
+    if (s_refreshing) assert(recorder_service_is_busy());
     if (result == pdTRUE && command->type == RECORDER_COMMAND_SHUTDOWN)
     {
         pthread_mutex_lock(&s_gate_mutex);
@@ -129,6 +142,7 @@ static void _init_ready(const recorder_service_config_t *config)
         assert(pthread_cond_timedwait(&s_gate_cond, &s_gate_mutex, &deadline) == 0);
     }
     pthread_mutex_unlock(&s_gate_mutex);
+    assert(!recorder_service_is_busy());
 }
 
 int main(void)

@@ -3317,12 +3317,19 @@ static void _manager_apply_pending_removal(manager_worker_t *worker,
                       CONNECTIVITY_MANAGER_FAILURE_INTERNAL :
                       CONNECTIVITY_MANAGER_FAILURE_STORAGE;
         }
-        _manager_secure_zero(&removed, sizeof(removed));
-        _manager_secure_zero(previous_order, sizeof(previous_order));
-        if (drops_link && result == ESP_OK && worker->profile_count > 0U)
+        else if (drops_link || worker->profile_count == 0U)
         {
             worker->status.manual_hold = true;
+            worker->radio_idle_window_armed = false;
+            _manager_clear_cycle_tracking(worker);
+            result = _manager_radio_stop(worker, CONNECTIVITY_MANAGER_RADIO_STOP_WAIT_MS);
+            if (result != ESP_OK)
+            {
+                failure = CONNECTIVITY_MANAGER_FAILURE_RADIO_UNAVAILABLE;
+            }
         }
+        _manager_secure_zero(&removed, sizeof(removed));
+        _manager_secure_zero(previous_order, sizeof(previous_order));
         _manager_set_saved_target(worker);
         _manager_publish_profiles(worker);
     }
@@ -3330,7 +3337,8 @@ static void _manager_apply_pending_removal(manager_worker_t *worker,
      * terminal still reports the removal result. */
     if (!removal_kept_link)
     {
-        worker->status.state = CONNECTIVITY_MANAGER_STATE_IDLE;
+        worker->status.state = failure == CONNECTIVITY_MANAGER_FAILURE_RADIO_UNAVAILABLE ?
+                               CONNECTIVITY_MANAGER_STATE_OFFLINE : CONNECTIVITY_MANAGER_STATE_IDLE;
         worker->status.ipv4_address = 0U;
     }
     worker->status.last_error = result;

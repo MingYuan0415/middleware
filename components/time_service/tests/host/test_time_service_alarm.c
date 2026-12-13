@@ -19,6 +19,7 @@ typedef struct alarm_fake_state
     bool enabled;
     bool pending;
     bool interrupt_active;
+    bool fail_next_status;
     uint32_t clear_count;
 } alarm_fake_state_t;
 
@@ -80,6 +81,12 @@ static esp_err_t _alarm_get_status(time_service_alarm_status_t *status)
 {
     assert(status != NULL);
     (void)pthread_mutex_lock(&s_alarm.lock);
+    if (s_alarm.fail_next_status)
+    {
+        s_alarm.fail_next_status = false;
+        (void)pthread_mutex_unlock(&s_alarm.lock);
+        return ESP_ERR_TIMEOUT;
+    }
     *status = (time_service_alarm_status_t)
     {
         .enabled = s_alarm.enabled,
@@ -207,6 +214,17 @@ int main(void)
     assert(time_service_alarm_get_status(&status) == ESP_OK);
     assert(!status.enabled && !status.pending && !status.interrupt_active);
 
+    assert(time_service_deinit() == ESP_OK);
+    assert(host_freertos_wait_for_tasks(1000U));
+
+    host_event_bus_reset();
+    assert(_alarm_configure(&config) == ESP_OK);
+    _alarm_trigger(true);
+    s_alarm.fail_next_status = true;
+    assert(time_service_register_rtc_ops(&ops) == ESP_OK);
+    assert(time_service_init(test_time_config()) == ESP_OK);
+    assert(host_event_bus_wait_for_count(1U, 1500U));
+    assert(host_event_bus_last_sequence() == 1U);
     assert(time_service_deinit() == ESP_OK);
     assert(host_freertos_wait_for_tasks(1000U));
     puts("time_service RTC alarm regression passed");

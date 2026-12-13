@@ -626,13 +626,13 @@ esp_err_t event_bus_publish_ex(event_bus_msg_id_t msg_id, uint32_t sub_type,
         _event_bus_lock();
         event_bus_core_commit_batch(&s_core, envelope_index,
                                     report.ui_result);
-        _event_bus_unlock();
         if (report.ui_result == ESP_OK)
         {
             report.ui_queued = true;
             report.ui_targets = (uint16_t)ui_count;
             _EVENT_BUS_STAT(&s_core, ui_batches);
         }
+        _event_bus_unlock();
     }
     else if (coalesced)
     {
@@ -654,7 +654,7 @@ esp_err_t event_bus_publish_ex(event_bus_msg_id_t msg_id, uint32_t sub_type,
         report.sync_result = report.ui_result;
         report.sync_delivered = 0;
     }
-    else
+    else if (sync_count != 0)
     {
         _event_bus_deliver_sync(msg_id, sub_type, payload, payload_size,
                                 publish_seq, &report.sync_delivered);

@@ -337,14 +337,13 @@ static esp_err_t _list(request_slot_t *slot, int *system_error)
     bool files_pass = slot->cursor.valid && slot->cursor.files_pass;
     long offset = slot->cursor.valid ? (long)slot->cursor.offset : 0L;
     if (offset > 0L) seekdir(directory, offset);
-    bool finished = false;
     bool has_more = false;
-    while (batch->count < FILE_SERVICE_BATCH_ENTRIES)
+    for (;;)
     {
         if (_cancelled(slot)) break;
         errno = 0;
-        const long position = telldir(directory);
-        if (position < 0L)
+        offset = telldir(directory);
+        if (offset < 0L)
         {
             *system_error = errno;
             error = _reason_error(_errno_reason(*system_error));
@@ -365,93 +364,40 @@ static esp_err_t _list(request_slot_t *slot, int *system_error)
             {
                 files_pass = true;
                 rewinddir(directory);
-                offset = 0L;
                 continue;
             }
-            finished = true;
             break;
         }
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
             continue;
         struct stat info;
         error = _child_stat(work->path, entry->d_name, &info, system_error);
+        if (error != ESP_OK && *system_error == ENOENT)
+        {
+            error = ESP_OK;
+            *system_error = 0;
+            continue;
+        }
         if (error != ESP_OK) break;
         const bool is_directory = S_ISDIR(info.st_mode);
         if (is_directory == files_pass) continue;
+        if (batch->count == FILE_SERVICE_BATCH_ENTRIES)
+        {
+            has_more = true;
+            break;
+        }
         file_service_entry_t *record = &batch->entries[batch->count++];
         strcpy(record->name, entry->d_name);
         record->kind = is_directory ? FILE_SERVICE_ENTRY_DIRECTORY : FILE_SERVICE_ENTRY_FILE;
         record->size_bytes = !is_directory && info.st_size > 0 ? (uint64_t)info.st_size : 0U;
         record->has_mtime = info.st_mtime > 0;
         record->modified_epoch_s = info.st_mtime > 0 ? (uint32_t)info.st_mtime : 0U;
-        errno = 0;
-        offset = telldir(directory);
-        if (offset < 0L)
-        {
-            *system_error = errno;
-            error = _reason_error(_errno_reason(*system_error));
-            break;
-        }
-    }
-    if (batch->count == FILE_SERVICE_BATCH_ENTRIES && error == ESP_OK &&
-            !finished)
-    {
-        for (;;)
-        {
-            if (_cancelled(slot)) break;
-            errno = 0;
-            const long position = telldir(directory);
-            if (position < 0L)
-            {
-                *system_error = errno;
-                error = _reason_error(_errno_reason(*system_error));
-                break;
-            }
-            errno = 0;
-            struct dirent *entry = readdir(directory);
-            if (entry == NULL)
-            {
-                const int saved = errno;
-                if (saved != 0)
-                {
-                    *system_error = saved;
-                    error = _reason_error(_errno_reason(saved));
-                    break;
-                }
-                if (!files_pass)
-                {
-                    files_pass = true;
-                    rewinddir(directory);
-                    offset = 0L;
-                    continue;
-                }
-                finished = true;
-                break;
-            }
-            if (strcmp(entry->d_name, ".") == 0 ||
-                    strcmp(entry->d_name, "..") == 0)
-            {
-                continue;
-            }
-            struct stat info;
-            error = _child_stat(work->path, entry->d_name, &info,
-                                system_error);
-            if (error != ESP_OK) break;
-            if (S_ISDIR(info.st_mode) == files_pass) continue;
-            offset = position;
-            has_more = true;
-            break;
-        }
     }
     const int close_status = closedir(directory);
     if (close_status != 0 && error == ESP_OK)
     {
         *system_error = errno;
         error = _reason_error(_errno_reason(*system_error));
-    }
-    if (batch->count < FILE_SERVICE_BATCH_ENTRIES && error == ESP_OK)
-    {
-        has_more = !finished;
     }
     batch->has_more = has_more;
     batch->generation = slot->generation;
@@ -787,8 +733,10 @@ static void _worker(void *argument)
     for (;;)
     {
         request_slot_t *slot = NULL;
-        if (xQueueReceive(s_files.queue, &slot, pdMS_TO_TICKS(50U)) == pdTRUE)
+        if (xQueueReceive(s_files.queue, &slot, portMAX_DELAY) == pdTRUE && slot != NULL)
+        {
             _execute(slot);
+        }
         _lock();
         const bool stop = s_files.stopping && s_files.pending == 0U;
         _unlock();
@@ -917,6 +865,8 @@ esp_err_t file_service_deinit(void)
         session->open = false;
         if (session->slot.active) session->slot.cancelled = true;
     }
+    request_slot_t *wake = NULL;
+    (void)xQueueSend(s_files.queue, &wake, 0U);
     _unlock();
     if (xSemaphoreTake(s_files.exited, pdMS_TO_TICKS(FILE_SERVICE_STOP_TIMEOUT_MS)) != pdTRUE)
         return ESP_ERR_TIMEOUT;

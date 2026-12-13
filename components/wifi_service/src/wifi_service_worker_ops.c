@@ -1085,6 +1085,14 @@ static void _wifi_service_begin_scan(wifi_worker_context_t *context,
     else
     {
         context->scan_active = true;
+        if (context->scan_id_known)
+        {
+            ++context->scan_id;
+            if (context->scan_id == 0U)
+            {
+                context->scan_id_wrapped = true;
+            }
+        }
         TickType_t scan_timeout = pdMS_TO_TICKS(WIFI_SERVICE_SCAN_TIMEOUT_MS);
         if (scan_timeout == 0U)
         {
@@ -1205,17 +1213,19 @@ static bool _wifi_service_disconnect_event_relevant(
 static void _wifi_service_process_scan_done(
     wifi_worker_context_t *context, const wifi_service_port_event_t *event)
 {
+    const bool skipped_zero = context->scan_id_wrapped &&
+                              event->scan_id == context->scan_id + 1U;
     if (context->scan_active &&
             context->operation_kind == WIFI_OPERATION_SCAN &&
-            (!context->scan_id_known ||
-             event->scan_id == context->next_scan_id))
+            (!context->scan_id_known || event->scan_id == context->scan_id || skipped_zero))
     {
+        context->scan_id_known = true;
+        context->scan_id = event->scan_id;
+        context->scan_id_wrapped = false;
         const wifi_terminal_claim_t claim =
             _wifi_service_context_claim_terminal(context);
         if (claim == WIFI_TERMINAL_CLAIMED)
         {
-            context->scan_id_known = true;
-            context->next_scan_id = (uint8_t)(event->scan_id + 1U);
             _wifi_service_finish_scan(context, event);
         }
         else

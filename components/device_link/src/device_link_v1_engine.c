@@ -74,7 +74,7 @@ static void _device_link_v1_engine_clear_record(device_link_v1_engine_t *engine)
     engine->suppress_indications = false;
     engine->pending_accepted = false;
     engine->pending_ack = false;
-    engine->deadline_ms = 0U;
+    engine->deadline_armed = false;
 }
 
 static device_link_v1_status_t _device_link_v1_engine_admit(
@@ -122,7 +122,7 @@ static device_link_v1_status_t _device_link_v1_engine_admit(
     engine->response_request_id = request_id;
     engine->pending_accepted = true;
     engine->pending_ack = false;
-    engine->deadline_ms = 0U;
+    engine->deadline_armed = false;
     if (operation == DEVICE_LINK_V1_OPERATION_SET_CREDENTIALS)
     {
         memcpy(engine->admitted_ssid, credentials->ssid,
@@ -339,7 +339,7 @@ bool device_link_v1_engine_complete(
         (terminal_failure == DEVICE_LINK_V1_WIFI_FAILURE_NONE) ?
         DEVICE_LINK_V1_OPERATION_SUCCEEDED :
         DEVICE_LINK_V1_OPERATION_FAILED;
-    engine->deadline_ms = 0U;
+    engine->deadline_armed = false;
     /* A deferred completion still owns its record, even if newer status won. */
     applied.generation = snapshot->generation;
     device_link_v1_engine_observe_snapshot(engine, &applied);
@@ -374,6 +374,7 @@ void device_link_v1_engine_arm_deadline(device_link_v1_engine_t *engine,
         return;
     }
     engine->deadline_ms = now_ms + timeout_ms;
+    engine->deadline_armed = true;
 }
 
 bool device_link_v1_engine_tick(device_link_v1_engine_t *engine,
@@ -382,7 +383,7 @@ bool device_link_v1_engine_tick(device_link_v1_engine_t *engine,
     if (!_device_link_v1_engine_ready(engine) ||
             !engine->record_present ||
             engine->record.phase != DEVICE_LINK_V1_OPERATION_ACTIVE ||
-            engine->deadline_ms == 0U ||
+            !engine->deadline_armed ||
             (int32_t)(now_ms - engine->deadline_ms) < 0)
     {
         return false;
@@ -399,7 +400,7 @@ uint32_t device_link_v1_engine_deadline_remaining_ms(
     if (!_device_link_v1_engine_ready(engine) ||
             !engine->record_present ||
             engine->record.phase != DEVICE_LINK_V1_OPERATION_ACTIVE ||
-            engine->deadline_ms == 0U)
+            !engine->deadline_armed)
     {
         return UINT32_MAX;
     }

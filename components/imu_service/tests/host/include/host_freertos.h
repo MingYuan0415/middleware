@@ -16,6 +16,7 @@ void host_freertos_fail_task_create(bool fail);
 void host_freertos_block_notifications(bool blocked);
 /** @brief Return the number of task notifications issued. */
 uint32_t host_freertos_notification_count(void);
+uint32_t host_freertos_last_wait_ticks(void);
 /** @brief Return the number of active fake mutexes. */
 uint32_t host_freertos_active_mutex_count(void);
 /** @brief Return the number of active fake event groups. */

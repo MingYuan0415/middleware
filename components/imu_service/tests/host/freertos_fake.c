@@ -38,6 +38,7 @@ typedef struct host_runtime
     uint32_t mutex_create_attempt;
     uint32_t fail_mutex_create_attempt;
     uint32_t notification_count;
+    TickType_t last_wait_ticks;
     uint32_t active_mutexes;
     uint32_t active_event_groups;
     uint32_t active_tasks;
@@ -206,6 +207,13 @@ BaseType_t xTaskNotify(TaskHandle_t task, uint32_t value,
     return pdPASS;
 }
 
+TickType_t xTaskGetTickCount(void)
+{
+    static _Thread_local TickType_t ticks = UINT32_MAX - 4U;
+    ticks += 3U;
+    return ticks;
+}
+
 BaseType_t xTaskNotifyWait(uint32_t clear_on_entry, uint32_t clear_on_exit,
                            uint32_t *value, TickType_t timeout_ticks)
 {
@@ -216,6 +224,9 @@ BaseType_t xTaskNotifyWait(uint32_t clear_on_entry, uint32_t clear_on_exit,
     }
 
     BaseType_t result = pdFALSE;
+    (void)pthread_mutex_lock(&s_runtime.lock);
+    s_runtime.last_wait_ticks = timeout_ticks;
+    (void)pthread_mutex_unlock(&s_runtime.lock);
     (void)pthread_mutex_lock(&task->lock);
     task->notification &= ~clear_on_entry;
     int wait_result = 0;
@@ -449,6 +460,7 @@ bool host_freertos_reset(void)
         s_runtime.mutex_create_attempt = 0U;
         s_runtime.fail_mutex_create_attempt = 0U;
         s_runtime.notification_count = 0U;
+        s_runtime.last_wait_ticks = 0U;
         s_runtime.fail_event_group_create = false;
         s_runtime.fail_task_create = false;
         s_runtime.notifications_blocked = false;
@@ -496,6 +508,14 @@ uint32_t host_freertos_notification_count(void)
     const uint32_t count = s_runtime.notification_count;
     (void)pthread_mutex_unlock(&s_runtime.lock);
     return count;
+}
+
+uint32_t host_freertos_last_wait_ticks(void)
+{
+    (void)pthread_mutex_lock(&s_runtime.lock);
+    const TickType_t ticks = s_runtime.last_wait_ticks;
+    (void)pthread_mutex_unlock(&s_runtime.lock);
+    return ticks;
 }
 
 uint32_t host_freertos_active_mutex_count(void)

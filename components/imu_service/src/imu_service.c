@@ -411,6 +411,7 @@ static void _imu_worker(void *argument)
             break;
         }
 
+        const TickType_t started = xTaskGetTickCount();
         if (_publish_pending_interrupt() != ESP_OK)
         {
             commands = 0U;
@@ -431,7 +432,8 @@ static void _imu_worker(void *argument)
         }
 
         commands = 0U;
-        xTaskNotifyWait(0U, UINT32_MAX, &commands, period);
+        const TickType_t elapsed = xTaskGetTickCount() - started;
+        xTaskNotifyWait(0U, UINT32_MAX, &commands, elapsed < period ? period - elapsed : 1U);
     }
 
     xEventGroupSetBits(s_worker_events, IMU_SERVICE_EVENT_STOPPED);

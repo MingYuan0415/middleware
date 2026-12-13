@@ -32,6 +32,7 @@
 #define TIME_SERVICE_NOTIFY_ALARM        (UINT32_C(1) << 5)
 #define TIME_SERVICE_LEGACY_TIMEOUT_MS  30000U
 #define TIME_SERVICE_ALARM_POLL_MS       100U
+#define TIME_SERVICE_ALARM_RESTORE_MS    1000U
 #define TIME_SERVICE_NETWORK_READY_BIT   UINT32_C(1)
 #define TIME_SERVICE_NETWORK_ADMITTED_BIT (UINT32_C(1) << 1)
 #define TIME_SERVICE_NETWORK_PENDING_BIT (UINT32_C(1) << 2)
@@ -93,6 +94,7 @@ static atomic_bool s_worker_event_tail_complete = true;
 static atomic_bool s_rtc_io_admitted = false;
 static time_service_sleep_state_t s_sleep_state = TIME_SERVICE_SLEEP_STOPPED;
 static bool s_alarm_monitor_enabled;
+static bool s_alarm_restore_pending;
 static bool s_alarm_event_pending;
 static time_service_alarm_event_t s_pending_alarm_event;
 static uint32_t s_alarm_sequence;
@@ -146,6 +148,7 @@ static void _set_alarm_monitor_enabled(bool enabled)
 {
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     s_alarm_monitor_enabled = enabled;
+    s_alarm_restore_pending = false;
     xSemaphoreGive(s_state_mutex);
     if (s_sync_worker != NULL)
     {
@@ -366,7 +369,7 @@ static esp_err_t _poll_rtc_alarm(void)
     }
 
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-    const bool monitor = s_alarm_monitor_enabled && !s_stopping;
+    const bool monitor = (s_alarm_monitor_enabled || s_alarm_restore_pending) && !s_stopping;
     xSemaphoreGive(s_state_mutex);
     if (!monitor || !_rtc_alarm_supported() || !_rtc_available())
     {
@@ -379,6 +382,16 @@ static esp_err_t _poll_rtc_alarm(void)
         xSemaphoreGive(s_update_mutex);
         return ESP_OK;
     }
+    time_service_alarm_status_t status = {0};
+    if (s_alarm_restore_pending)
+    {
+        result = s_rtc_ops.alarm_get_status(&status);
+        if (result == ESP_OK)
+        {
+            _set_alarm_monitor_enabled(status.enabled);
+        }
+        goto exit;
+    }
     bool interrupt_active = false;
     result = s_rtc_ops.alarm_poll_interrupt(&interrupt_active);
     if (result != ESP_OK || !interrupt_active)
@@ -386,7 +399,6 @@ static esp_err_t _poll_rtc_alarm(void)
         goto exit;
     }
 
-    time_service_alarm_status_t status = {0};
     result = s_rtc_ops.alarm_get_status(&status);
     if (result != ESP_OK)
     {
@@ -483,10 +495,16 @@ static void _sync_worker(void *context)
     {
         uint32_t pending = 0U;
         xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-        const bool alarm_monitor = s_alarm_monitor_enabled && !s_stopping;
+        TickType_t wait_ticks = portMAX_DELAY;
+        if (s_alarm_monitor_enabled || s_alarm_event_pending)
+        {
+            wait_ticks = pdMS_TO_TICKS(TIME_SERVICE_ALARM_POLL_MS);
+        }
+        else if (s_alarm_restore_pending)
+        {
+            wait_ticks = pdMS_TO_TICKS(TIME_SERVICE_ALARM_RESTORE_MS);
+        }
         xSemaphoreGive(s_state_mutex);
-        const TickType_t wait_ticks = alarm_monitor ?
-                                      pdMS_TO_TICKS(TIME_SERVICE_ALARM_POLL_MS) : portMAX_DELAY;
         xTaskNotifyWait(0U, UINT32_MAX, &pending, wait_ticks);
         notifications |= pending;
         if ((notifications & TIME_SERVICE_NOTIFY_STOP) != 0U)
@@ -604,6 +622,7 @@ static void _clear_rtc_registration(void)
 static void _reset_alarm_runtime(void)
 {
     s_alarm_monitor_enabled = false;
+    s_alarm_restore_pending = false;
     s_alarm_event_pending = false;
     memset(&s_pending_alarm_event, 0, sizeof(s_pending_alarm_event));
     s_alarm_sequence = 0U;
@@ -673,6 +692,7 @@ static void _restore_alarm_monitor(void)
     const esp_err_t result = s_rtc_ops.alarm_get_status(&status);
     if (result != ESP_OK)
     {
+        s_alarm_restore_pending = true;
         LOG_W("RTC alarm status restore failed: 0x%x", result);
         return;
     }

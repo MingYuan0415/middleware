@@ -540,16 +540,18 @@ static void _partial_write_keeps_playing(const recorder_service_target_t *target
     _io_entered(1U);
     /* Several timed-out writes in a row must not end playback. */
     s_write_partial_failures = 3U;
-    for (unsigned i = 0U; i < 3U; ++i)
+    for (unsigned attempt = 0U; attempt < 3U; ++attempt)
     {
         _io_release();
-        usleep(2000U);
+        _io_entered(attempt + 2U);
     }
-    s_write_partial_failures = 0U;
+    assert(s_write_partial_failures == 0U);
     assert(_snapshot().state == RECORDER_SERVICE_PLAYING);
     assert(_snapshot().last_error == ESP_OK);
-    _io_release();
+    assert(pthread_mutex_lock(&s_io_lock) == 0);
     s_write_through = true;
+    assert(pthread_cond_broadcast(&s_io_changed) == 0);
+    assert(pthread_mutex_unlock(&s_io_lock) == 0);
     WAIT_UNTIL(!_running());
     _reaped(owners);
     assert(_snapshot().state == RECORDER_SERVICE_IDLE);

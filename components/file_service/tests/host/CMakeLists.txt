@@ -50,7 +50,15 @@ target_link_libraries(file_service_test PRIVATE Threads::Threads)
 target_link_options(file_service_test PRIVATE
     -Wl,--wrap=xTaskCreatePinnedToCoreWithCaps
     -Wl,--wrap=opendir -Wl,--wrap=readdir -Wl,--wrap=lstat
-    -Wl,--wrap=rmdir -Wl,--wrap=unlink -Wl,--wrap=xQueueSend)
+    -Wl,--wrap=rmdir -Wl,--wrap=unlink -Wl,--wrap=xQueueSend
+    -Wl,--wrap=xQueueReceive)
 
-add_test(NAME file_service COMMAND file_service_test)
+find_program(FILE_SERVICE_SETARCH setarch)
+if(FILE_SERVICE_SANITIZER STREQUAL "thread" AND
+        FILE_SERVICE_SETARCH AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+    add_test(NAME file_service COMMAND
+        ${FILE_SERVICE_SETARCH} x86_64 -R $<TARGET_FILE:file_service_test>)
+else()
+    add_test(NAME file_service COMMAND file_service_test)
+endif()
 set_tests_properties(file_service PROPERTIES TIMEOUT 60)

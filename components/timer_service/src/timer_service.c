@@ -57,21 +57,20 @@ static void _timer_unlock(void)
 #endif
 }
 
-static uint32_t _timer_elapsed_ms(int64_t started_us, int64_t now_us)
+static uint64_t _timer_elapsed_ms(int64_t started_us, int64_t now_us)
 {
     if (now_us <= started_us)
     {
         return 0U;
     }
-    uint64_t elapsed = (uint64_t)(now_us - started_us) / 1000U;
-    return elapsed > UINT32_MAX ? UINT32_MAX : (uint32_t)elapsed;
+    return (uint64_t)(now_us - started_us) / 1000U;
 }
 
 static void _timer_update_locked(int64_t now_us)
 {
     if (s_timer.snapshot.countdown_state == TIMER_SERVICE_RUNNING)
     {
-        const uint32_t elapsed = _timer_elapsed_ms(s_timer.countdown_started_us,
+        const uint64_t elapsed = _timer_elapsed_ms(s_timer.countdown_started_us,
             now_us);
         if (elapsed >= s_timer.snapshot.countdown_remaining_ms)
         {
@@ -84,8 +83,8 @@ static void _timer_update_locked(int64_t now_us)
         }
         else
         {
-            s_timer.snapshot.countdown_remaining_ms -= elapsed;
-            s_timer.countdown_started_us = now_us;
+            s_timer.snapshot.countdown_remaining_ms -= (uint32_t)elapsed;
+            s_timer.countdown_started_us += (int64_t)elapsed * 1000;
         }
     }
 
@@ -100,12 +99,12 @@ static void _timer_update_locked(int64_t now_us)
     {
         uint64_t elapsed = _timer_elapsed_ms(s_timer.focus_started_us,
                                              now_us);
+        s_timer.focus_started_us += (int64_t)elapsed * 1000;
         const uint64_t work = s_timer.focus_work_ms;
         const uint64_t pause = s_timer.focus_break_ms;
-        uint32_t completed = s_timer.snapshot.focus_completed_cycles;
+        uint64_t completed = s_timer.snapshot.focus_completed_cycles;
         timer_service_focus_phase_t phase = s_timer.snapshot.focus_phase;
         uint64_t remaining = s_timer.snapshot.focus_remaining_ms;
-        const uint32_t completed_before = completed;
         if (remaining == 0U || work == 0U || pause == 0U)
         {
             elapsed = 0U;
@@ -145,11 +144,7 @@ static void _timer_update_locked(int64_t now_us)
                 const uint64_t cycle = work + pause;
                 if (elapsed >= cycle)
                 {
-                    const uint64_t cycles = elapsed / cycle;
-                    const uint32_t add = cycles > UINT32_MAX ? UINT32_MAX :
-                                         (uint32_t)cycles;
-                    completed = completed > UINT32_MAX - add ? UINT32_MAX :
-                                completed + add;
+                    completed += elapsed / cycle;
                     elapsed %= cycle;
                 }
                 if (elapsed < work)
@@ -165,7 +160,7 @@ static void _timer_update_locked(int64_t now_us)
                 }
             }
             s_timer.snapshot.generation++;
-            if (completed != completed_before)
+            if (completed != s_timer.snapshot.focus_completed_cycles)
             {
                 s_timer.completion_pending = true;
                 s_timer.completion_event.generation =
@@ -176,8 +171,8 @@ static void _timer_update_locked(int64_t now_us)
         }
         s_timer.snapshot.focus_phase = phase;
         s_timer.snapshot.focus_remaining_ms = (uint32_t)remaining;
-        s_timer.snapshot.focus_completed_cycles = completed;
-        s_timer.focus_started_us = now_us;
+        s_timer.snapshot.focus_completed_cycles = completed > UINT32_MAX ?
+            UINT32_MAX : (uint32_t)completed;
     }
 }
 

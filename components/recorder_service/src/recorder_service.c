@@ -186,7 +186,7 @@ typedef struct recorder_runtime
     bool stop_requested;
     bool stopping;
     atomic_bool task_running;
-    atomic_bool scan_active;
+    bool scan_active;
     bool playback;
     size_t file_count;
     bool index_valid;
@@ -493,7 +493,7 @@ static bool _recorder_record_newer(const char *name, bool has_mtime,
 }
 
 /** @brief Scan under a held lease and publish only a complete, current index. */
-static void _recorder_refresh_index_impl(const sd_storage_service_usage_t *held_usage)
+static void _recorder_refresh_index(const sd_storage_service_usage_t *held_usage)
 {
     sd_storage_service_usage_t access = {0};
     const sd_storage_service_usage_t *usage = held_usage;
@@ -762,13 +762,6 @@ static void _recorder_refresh_index_impl(const sd_storage_service_usage_t *held_
     }
 }
 
-static void _recorder_refresh_index(const sd_storage_service_usage_t *held_usage)
-{
-    atomic_store_explicit(&s_recorder.scan_active, true, memory_order_release);
-    _recorder_refresh_index_impl(held_usage);
-    atomic_store_explicit(&s_recorder.scan_active, false, memory_order_release);
-}
-
 /**
  * @brief Report whether the cached index still matches the medium.
  *
@@ -794,16 +787,19 @@ static bool _recorder_index_is_fresh(void)
 /** @brief Ask the worker for one index refresh, if it can be queued now. */
 static esp_err_t _recorder_request_refresh(void)
 {
-    if (s_recorder.command_queue == NULL)
-    {
-        return ESP_ERR_INVALID_STATE;
-    }
     const recorder_command_t refresh =
     {
         .type = RECORDER_COMMAND_REFRESH_INDEX,
     };
-    return xQueueSend(s_recorder.command_queue, &refresh, 0U) == pdTRUE ?
-           ESP_OK : ESP_ERR_NO_MEM;
+    if (s_recorder.command_queue != NULL &&
+            xQueueSend(s_recorder.command_queue, &refresh, 0U) == pdTRUE)
+    {
+        return ESP_OK;
+    }
+    _recorder_lock();
+    s_recorder.refresh_requested = false;
+    _recorder_unlock();
+    return s_recorder.command_queue == NULL ? ESP_ERR_INVALID_STATE : ESP_ERR_NO_MEM;
 }
 
 /**
@@ -816,10 +812,17 @@ static esp_err_t _recorder_request_refresh(void)
  */
 static void _recorder_refresh_from_medium(void)
 {
+    _recorder_lock();
+    s_recorder.scan_active = true;
+    s_recorder.refresh_requested = false;
+    _recorder_unlock();
     if (!_recorder_index_is_fresh())
     {
         _recorder_refresh_index(NULL);
     }
+    _recorder_lock();
+    s_recorder.scan_active = false;
+    _recorder_unlock();
 }
 
 /** @brief Acquire the business session lease that covers a full operation. */
@@ -1020,11 +1023,9 @@ static void _recorder_finish(bool failed, esp_err_t error, bool medium_eio)
             s_recorder.refresh_requested = true;
         }
         _recorder_unlock();
-        if (request_refresh && _recorder_request_refresh() != ESP_OK)
+        if (request_refresh)
         {
-            _recorder_lock();
-            s_recorder.refresh_requested = false;
-            _recorder_unlock();
+            (void)_recorder_request_refresh();
         }
 #else
         _recorder_refresh_index(&s_recorder.usage);
@@ -1534,7 +1535,6 @@ esp_err_t recorder_service_init(const recorder_service_config_t *config)
     }
     memset(&s_recorder, 0, sizeof(s_recorder));
     atomic_init(&s_recorder.task_running, false);
-    atomic_init(&s_recorder.scan_active, false);
     s_recorder.gate_gain = 1.0F;
     s_recorder.config = *config;
     s_recorder.snapshot.state = RECORDER_SERVICE_IDLE;
@@ -1564,14 +1564,11 @@ esp_err_t recorder_service_init(const recorder_service_config_t *config)
         }
         return ESP_ERR_NO_MEM;
     }
-    s_initialized = true;
     /* The worker indexes the medium; initialization never touches the card,
      * so a boot without one stays valid and a later mount is picked up. */
-    const recorder_command_t refresh =
-    {
-        .type = RECORDER_COMMAND_REFRESH_INDEX,
-    };
-    (void)xQueueSend(s_recorder.command_queue, &refresh, 0U);
+    s_recorder.refresh_requested = true;
+    s_initialized = true;
+    (void)_recorder_request_refresh();
     return ESP_OK;
 }
 
@@ -1699,11 +1696,9 @@ esp_err_t recorder_service_list(recorder_service_file_t *files,
         s_recorder.refresh_requested = true;
     }
     _recorder_unlock();
-    if (request_refresh && _recorder_request_refresh() != ESP_OK)
+    if (request_refresh)
     {
-        _recorder_lock();
-        s_recorder.refresh_requested = false;
-        _recorder_unlock();
+        (void)_recorder_request_refresh();
     }
     *count = available;
     return ESP_OK;
@@ -1726,18 +1721,7 @@ esp_err_t recorder_service_refresh(void)
         s_recorder.refresh_requested = true;
     }
     _recorder_unlock();
-    if (!request)
-    {
-        return ESP_OK;
-    }
-    const esp_err_t result = _recorder_request_refresh();
-    if (result != ESP_OK)
-    {
-        _recorder_lock();
-        s_recorder.refresh_requested = false;
-        _recorder_unlock();
-    }
-    return result;
+    return request ? _recorder_request_refresh() : ESP_OK;
 }
 
 bool recorder_service_is_busy(void)
@@ -1762,9 +1746,7 @@ bool recorder_service_is_busy(void)
                       s_recorder.file != NULL ||
                       atomic_load_explicit(&s_recorder.task_running,
                                            memory_order_acquire) ||
-                      atomic_load_explicit(&s_recorder.scan_active,
-                                           memory_order_acquire) ||
-                      s_recorder.refresh_requested ||
+                      s_recorder.scan_active || s_recorder.refresh_requested ||
                       s_recorder.usage_held || s_recorder.audio_leased ||
                       s_recorder.snapshot.state == RECORDER_SERVICE_RECORDING ||
                       s_recorder.snapshot.state == RECORDER_SERVICE_PAUSED ||
@@ -2355,9 +2337,6 @@ static void _recorder_command_task(void *argument)
                 /* Housekeeping has no user operation result. Index publication
                  * itself advances snapshot generation when its content changes.
                  * Clear the flag so a stale/failed scan remains retryable. */
-                _recorder_lock();
-                s_recorder.refresh_requested = false;
-                _recorder_unlock();
                 _recorder_refresh_from_medium();
 #ifdef ESP_PLATFORM
                 _recorder_stream_reap();

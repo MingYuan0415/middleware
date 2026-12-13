@@ -69,6 +69,7 @@ static bool _run_lifecycle_test(void)
                    IMU_SERVICE_MSG_SUB_TYPE_AVAILABILITY_CHANGED, 1U, 1000U));
     TEST_CHECK(host_event_bus_wait_for_count(
                    IMU_SERVICE_MSG_SUB_TYPE_SNAPSHOT_UPDATE, 3U, 1000U));
+    TEST_CHECK(host_freertos_last_wait_ticks() == 7U);
     TEST_CHECK(host_event_bus_wait_for_count(
                    IMU_SERVICE_MSG_SUB_TYPE_INTERRUPT, 2U, 1000U));
     TEST_CHECK(host_event_bus_count(IMU_SERVICE_MSG_SUB_TYPE_INTERRUPT) == 2U);

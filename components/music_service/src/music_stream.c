@@ -767,7 +767,7 @@ static void _stream_task(void *argument)
         }
     }
     atomic_store_explicit(&s_stream.exited, true, memory_order_release);
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);
 }
 
 static esp_err_t _stream_register_decoders(void)

@@ -25,6 +25,7 @@ BaseType_t xTaskNotifyWait(uint32_t clear_on_entry, uint32_t clear_on_exit,
                            uint32_t *value, TickType_t timeout_ticks);
 /** @brief Return the current worker or external caller task handle. */
 TaskHandle_t xTaskGetCurrentTaskHandle(void);
+TickType_t xTaskGetTickCount(void);
 /** @brief Delay the current host thread by fake ticks. */
 void vTaskDelay(TickType_t ticks);
 /** @brief Model task self-deletion; the trampoline releases storage. */

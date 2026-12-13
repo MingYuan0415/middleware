@@ -461,6 +461,16 @@ static void _test_tick_completes_timeout(void)
     assert(device_link_v1_engine_deadline_remaining_ms(&engine, 1050U) ==
            UINT32_MAX);
     _ack_ok(&engine, 35U);
+
+    _start_id(&engine, DEVICE_LINK_V1_OPERATION_SCAN, 36U,
+              DEVICE_LINK_V1_STATUS_ACCEPTED);
+    device_link_v1_engine_arm_deadline(&engine, UINT32_MAX - 49U, 50U);
+    assert(device_link_v1_engine_deadline_remaining_ms(&engine, UINT32_MAX) == 1U);
+    assert(!device_link_v1_engine_tick(&engine, UINT32_MAX));
+    assert(device_link_v1_engine_deadline_remaining_ms(&engine, 0U) == 0U);
+    assert(device_link_v1_engine_tick(&engine, 0U));
+    assert(!device_link_v1_engine_tick(&engine, 1U));
+    _ack_ok(&engine, 36U);
 }
 
 static void _test_init_disconnected(void)

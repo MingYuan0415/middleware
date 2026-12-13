@@ -136,7 +136,8 @@ typedef struct wifi_worker_context
     bool suspended;
     bool scan_active;
     bool scan_id_known;
-    uint8_t next_scan_id;
+    uint8_t scan_id;
+    bool scan_id_wrapped;
     TickType_t scan_deadline;
     bool scan_deadline_pending;
     wifi_service_state_t pre_scan_state;
@@ -168,7 +169,6 @@ typedef struct wifi_service_shared
 {
     atomic_int core_state;
     atomic_bool event_overflow;
-    atomic_uint_fast64_t generation;
 
     StaticQueue_t queue_control;
     union wifi_service_queue_bytes

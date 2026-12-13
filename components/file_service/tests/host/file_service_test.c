@@ -144,6 +144,7 @@ struct dirent *__wrap_readdir(DIR *directory)
 int __real_lstat(const char *path, struct stat *info);
 int __wrap_lstat(const char *path, struct stat *info)
 {
+    if (strstr(path, "/vanishing.part") != NULL) assert(unlink(path) == 0);
     int error = atomic_exchange(&s_stat_error, 0);
     if (error != 0)
     {
@@ -175,6 +176,13 @@ BaseType_t __wrap_xQueueSend(QueueHandle_t queue, const void *item, TickType_t t
 {
     if (atomic_exchange(&s_fail_queue, false)) return pdFALSE;
     return __real_xQueueSend(queue, item, timeout);
+}
+
+BaseType_t __real_xQueueReceive(QueueHandle_t queue, void *item, TickType_t timeout);
+BaseType_t __wrap_xQueueReceive(QueueHandle_t queue, void *item, TickType_t timeout)
+{
+    assert(timeout == portMAX_DELAY);
+    return __real_xQueueReceive(queue, item, timeout);
 }
 
 esp_err_t sd_storage_service_get_snapshot(sd_storage_service_snapshot_t *snapshot)
@@ -644,6 +652,7 @@ static void _pagination_and_paths(void)
     }
     _file("edge_mixed/first.txt");
     _file("edge_mixed/second.txt");
+    _file("edge_files/vanishing.part");
     uint32_t session = _open();
     file_service_batch_t *batch = malloc(sizeof(*batch));
     assert(batch != NULL);

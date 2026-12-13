@@ -22,6 +22,51 @@ static int64_t _test_now(void)
     return s_now_us;
 }
 
+static void _test_timer_snapshot_precision(void)
+{
+    timer_service_snapshot_t snapshot;
+    const unsigned before = s_completion_count;
+
+    assert(timer_service_countdown_start(3U) == ESP_OK);
+    for (unsigned sample = 0U; sample < 5U; ++sample)
+    {
+        s_now_us += 600;
+        assert(timer_service_get_snapshot(&snapshot) == ESP_OK);
+    }
+    assert(snapshot.countdown_state == TIMER_SERVICE_COMPLETED);
+    assert(s_completion_count == before + 1U);
+    assert(timer_service_countdown_reset() == ESP_OK);
+
+    assert(timer_service_focus_start(3U, 2U) == ESP_OK);
+    for (unsigned sample = 0U; sample < 4U; ++sample)
+    {
+        s_now_us += 1250;
+        assert(timer_service_get_snapshot(&snapshot) == ESP_OK);
+    }
+    assert(snapshot.focus_phase == TIMER_SERVICE_FOCUS_WORK);
+    assert(snapshot.focus_remaining_ms == 3U);
+    assert(snapshot.focus_completed_cycles == 1U);
+    assert(s_completion_count == before + 2U);
+    assert(timer_service_focus_reset() == ESP_OK);
+
+    assert(timer_service_stopwatch_start() == ESP_OK);
+    const uint64_t elapsed_ms = UINT32_MAX + UINT64_C(1);
+    s_now_us += (int64_t)elapsed_ms * 1000;
+    assert(timer_service_get_snapshot(&snapshot) == ESP_OK);
+    assert(snapshot.stopwatch_elapsed_ms == elapsed_ms);
+    assert(timer_service_stopwatch_reset() == ESP_OK);
+
+    assert(timer_service_focus_start(1U, 1U) == ESP_OK);
+    s_now_us += (int64_t)elapsed_ms * 2000;
+    assert(timer_service_get_snapshot(&snapshot) == ESP_OK);
+    assert(snapshot.focus_completed_cycles == UINT32_MAX);
+    s_now_us += 1000;
+    assert(timer_service_get_snapshot(&snapshot) == ESP_OK);
+    assert(snapshot.focus_completed_cycles == UINT32_MAX);
+    assert(snapshot.focus_phase == TIMER_SERVICE_FOCUS_BREAK);
+    assert(timer_service_focus_reset() == ESP_OK);
+}
+
 int main(void)
 {
     const timer_service_config_t config =
@@ -111,6 +156,7 @@ int main(void)
     assert(snapshot.countdown_remaining_ms == 6000U);
     assert(snapshot.countdown_state == TIMER_SERVICE_PAUSED);
     assert(timer_service_countdown_reset() == ESP_OK);
+    _test_timer_snapshot_precision();
     assert(timer_service_deinit() == ESP_OK);
     return 0;
 }

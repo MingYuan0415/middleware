@@ -22,7 +22,6 @@ _Static_assert(sizeof(wifi_service_scan_snapshot_t) <=
 wifi_service_shared_t g_wifi_service =
 {
     .core_state = WIFI_CORE_EMPTY,
-    .generation = 1U,
 #ifdef WIFI_SERVICE_TESTING
     .worker_credentials_zero = true,
 #endif
@@ -30,11 +29,12 @@ wifi_service_shared_t g_wifi_service =
 
 uint64_t wifi_service_internal_next_generation(void)
 {
-    uint64_t value = atomic_fetch_add_explicit(&g_wifi_service.generation, 1U,
+    static atomic_uint_fast64_t generation = 1U;
+    uint64_t value = atomic_fetch_add_explicit(&generation, 1U,
         memory_order_relaxed) + 1U;
     if (value == 0)
     {
-        value = atomic_fetch_add_explicit(&g_wifi_service.generation, 1U,
+        value = atomic_fetch_add_explicit(&generation, 1U,
                                           memory_order_relaxed) + 1U;
     }
     return value;

@@ -646,6 +646,39 @@ static void _test_deinit_reinit(void)
     _tearDown();
 }
 
+static void *_event_bus_read_stats(void *arg)
+{
+    (void)arg;
+    for (unsigned sample = 0; sample < 1000U; ++sample)
+    {
+        event_bus_stats_t stats;
+        assert(event_bus_get_stats(&stats) == ESP_OK);
+        assert(stats.ui_batches <= stats.publishes);
+    }
+    return NULL;
+}
+
+static void _test_event_bus_concurrent_stats(void)
+{
+    _setUp();
+    capture_t capture = {0};
+    event_bus_sub_handle_t handle = EVENT_BUS_SUB_HANDLE_INVALID;
+    assert(event_bus_subscribe(TEST_MSG, TEST_SUB_TYPE, _capture, &capture,
+                               EVENT_BUS_DISPATCH_UI, &handle) == ESP_OK);
+    pthread_t reader;
+    assert(pthread_create(&reader, NULL, _event_bus_read_stats, NULL) == 0);
+    for (unsigned batch = 0; batch < 1000U; ++batch)
+    {
+        assert(event_bus_publish(TEST_MSG, TEST_SUB_TYPE, NULL, 0, 0) == ESP_OK);
+        _fake_drain();
+    }
+    assert(pthread_join(reader, NULL) == 0);
+    event_bus_stats_t stats;
+    assert(event_bus_get_stats(&stats) == ESP_OK);
+    assert(stats.ui_batches == capture.count && capture.count == 1000U);
+    _tearDown();
+}
+
 static void _test_stats(void)
 {
     _setUp();
@@ -876,6 +909,7 @@ int main(void)
     _test_late_subscriber_stat();
     _test_publish_ex_error_report();
     _test_stats();
+    _test_event_bus_concurrent_stats();
     _test_long_lived_visibility();
     _test_handle_generation_wrap();
     _test_core_slot_quarantine();
