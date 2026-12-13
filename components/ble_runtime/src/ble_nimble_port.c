@@ -138,7 +138,7 @@ static void _ble_nimble_port_clear_provisional_tracking(void);
  * service transaction gate. Calling only some of these leaves a
  * half-open session that a later request could mistake for authenticated.
  *
- * @param[in] identity Exact connection and Security 2 operation identity.
+ * @param[in] identity Exact connection and indication identity.
  */
 static esp_err_t _ble_nimble_port_link_abort(
     const ble_link_operation_identity_t *identity)
@@ -2303,7 +2303,7 @@ static esp_err_t _ble_nimble_port_prepare_link_update(
     if (!_ble_nimble_port_connection_identity_matches(
                 event, kind, s_timer_generation, s_link_conn_handle) ||
             (event->type == BLE_PORT_EVENT_SUBSCRIBE &&
-             event->attr_handle != ble_link_gatt_session_tx_handle()))
+             event->attr_handle != ble_link_gatt_server_tx_handle()))
     {
         return ESP_ERR_NOT_FOUND;
     }
@@ -3296,6 +3296,11 @@ static bool _ble_nimble_port_execute_unpair(
         peer_id_addr = desc.peer_id_addr;
         peer_addr_valid = true;
     }
+    if ((peer_addr_valid || command->delete_all_if_unresolved) &&
+            ble_link_service_clear_bound_location() != ESP_OK)
+    {
+        goto exit;
+    }
     int unpair_result = 0;
 
     if (peer_addr_valid)
@@ -3554,6 +3559,14 @@ static esp_err_t _ble_nimble_port_reconcile_storage_locked(void)
         }
     }
     {
+        if (!matching_bond)
+        {
+            result = ble_link_service_clear_bound_location();
+            if (result != ESP_OK)
+            {
+                goto exit;
+            }
+        }
         /* Converge the persistent bound fact exactly: only a verified
          * matching bond reports BOUND; every other successful outcome
          * (no record, malformed, or no match) reports UNBOUND, including
@@ -3706,8 +3719,7 @@ static esp_err_t _ble_nimble_port_prepare_runtime_store_reset(void *context)
  * cannot make an IDF RAM-store persistence pass fail before durable deletion.
  * The still-loaded RAM identities are then used to remove controller privacy
  * entries and clear the public store. A final namespace erase removes anything
- * re-persisted while clearing RAM, including keys left by older builds whose
- * configured limits were larger. The caller may clear its revoke journal only
+ * re-persisted while clearing RAM. The caller may clear its revoke journal only
  * after the empty store passes the startup durable-vs-RAM audit.
  */
 static esp_err_t _ble_nimble_port_delete_all_bonds(void)
@@ -4261,6 +4273,11 @@ static esp_err_t _ble_nimble_port_execute_revoke_locked(void)
          * durable while the service retries the command. */
         return ESP_ERR_NOT_FINISHED;
     }
+    const esp_err_t clear_result = ble_link_service_clear_bound_location();
+    if (clear_result != ESP_OK)
+    {
+        return clear_result;
+    }
     const esp_err_t delete_result = _ble_nimble_port_delete_all_bonds();
 
     if (delete_result != ESP_OK)
@@ -4593,8 +4610,7 @@ static esp_err_t _ble_nimble_port_reset_peer_store(void)
  * @brief Resume an interrupted local revoke before advertising.
  *
  * Runs at host sync when the revoke-intent journal is still present: the
- * authorization is erased if it survived, the bond is deleted, and the
- * journal is cleared. Idempotent; a failure keeps the journal so the
+ * location and peer store are cleared before the journal is retired. Idempotent; a failure keeps the journal so the
  * next boot retries (fail closed, no advertising).
  */
 static esp_err_t _ble_nimble_port_resume_revoke_locked(void)
@@ -6225,7 +6241,6 @@ static esp_err_t _ble_nimble_port_init(void)
             gatt_config.boot_id = 1U;
         }
         gatt_config.att_mtu = 23U;
-        gatt_config.tx_queue_depth = CONFIG_BLE_RUNTIME_TX_QUEUE_DEPTH;
         result = ble_link_gatt_init(&gatt_config);
         if (result != ESP_OK)
         {

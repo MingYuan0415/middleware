@@ -340,14 +340,9 @@ bool device_link_v1_engine_complete(
         DEVICE_LINK_V1_OPERATION_SUCCEEDED :
         DEVICE_LINK_V1_OPERATION_FAILED;
     engine->deadline_ms = 0U;
-    const bool snapshot_changed = !device_link_v1_snapshot_equal(
-                                      &engine->current_snapshot, &applied);
-
-    engine->current_snapshot = applied;
-    if (engine->connected && (snapshot_changed || engine->ordinary_present))
-    {
-        _device_link_v1_engine_retain_ordinary(engine, &applied);
-    }
+    /* A deferred completion still owns its record, even if newer status won. */
+    applied.generation = snapshot->generation;
+    device_link_v1_engine_observe_snapshot(engine, &applied);
     return true;
 }
 
@@ -443,12 +438,14 @@ void device_link_v1_engine_observe_snapshot(
     const device_link_v1_snapshot_t *snapshot)
 {
     if (!_device_link_v1_engine_ready(engine) || snapshot == NULL ||
+            snapshot->generation < engine->current_snapshot.generation ||
             !device_link_v1_snapshot_valid(snapshot))
     {
         return;
     }
     if (device_link_v1_snapshot_equal(&engine->current_snapshot, snapshot))
     {
+        engine->current_snapshot.generation = snapshot->generation;
         return;
     }
     engine->current_snapshot = *snapshot;

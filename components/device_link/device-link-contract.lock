@@ -1,8 +1,8 @@
 lock_format=2
-contract_commit=da42efbabeb8aa69af0383273213c11cf2af1dd8
+contract_commit=dbeb7fba912cc5aa4ab74f62fc2ca742672c1dca
 profile=device-link/v1
 schema_format=fixed-binary/1
-schema_digest=465bdc3dd09cb8b053a63d778d3e80d2f06fe3957a5e466f564fedc24353e5ed
+schema_digest=fea23ac301e1a08db97aaa09b9357e1615761f16b8469fd4bee7c6519b5dc95c
 release_state=freeze_candidate
 release_tag=none
 pin_state=working_tree_candidate

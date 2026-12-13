@@ -2,7 +2,7 @@
 
 # device_link_service
 
-Device Link v1 product policy owner: holds the `ble_runtime` lifecycle, manages
+Device Link 1.1 product policy owner: holds the `ble_runtime` lifecycle, manages
 the pairing window, Numeric Comparison local confirmation, the Bluetooth
 enablement policy, and bond revocation, and submits Wi-Fi operations to
 `connectivity_manager`.
@@ -17,7 +17,8 @@ Public header `include/device_link_service.h`:
   `pending_confirmation()`: pairing window and local confirmation; the
   confirmation token must match the one in the status snapshot.
 - `revoke_binding()`: local bond revocation (journaled, with no over-the-air
-  command).
+  command). The worker clears the persisted weather point after recording the
+  revoke intent and retries a failed erase even when Bluetooth is disabled.
 - `set_enabled()`: records the latest target; the service worker persists it and
   converges through a bounded state machine, and the status snapshot exposes
   desired/effective/policy_error.
@@ -52,6 +53,11 @@ Public header `include/device_link_service.h`:
   failure attempts; a timeout retains the phase and resources, and a later
   request or deinit can continue. Enabling again first completes this round of
   release; after success there is no fixed cooldown.
+- The Wi-Fi bridge observes the manager before the first radio start. An
+  available idle manager can start Wi-Fi on demand even with an inactive
+  driver. A radio fault reports unavailable. Storage and internal failures
+  remain distinguishable. A deferred terminal matches by operation ID even
+  after a newer status, which remains the live snapshot.
 - Wi-Fi request enqueue and the BLE/manager operation ID registration complete
   inside the same bridge lock; the publishing thread reads the complete mapping
   and releases that lock before calling the link-service completion interface.

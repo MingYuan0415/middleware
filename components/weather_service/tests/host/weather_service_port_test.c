@@ -48,6 +48,7 @@ static bool s_perform_entered;
 static unsigned s_cleanup_count;
 static unsigned s_psram_allocations;
 static unsigned s_header_count;
+static unsigned s_location_headers;
 static unsigned s_header_failure;
 static unsigned s_perform_count;
 static esp_http_client_config_t s_last_client_config;
@@ -149,7 +150,7 @@ static esp_err_t _host_get_with_timeout(
     return weather_service_port_http_get(
                "https://weather.example.com/current", "test-token",
                response_limit, timeout_ms,
-               weather_service_port_cancel_generation(), result);
+               weather_service_port_cancel_generation(), NULL, NULL, result);
 }
 
 static esp_err_t _host_get_http(size_t response_limit,
@@ -158,7 +159,7 @@ static esp_err_t _host_get_http(size_t response_limit,
     return weather_service_port_http_get(
                "http://192.168.1.2:8080/current", "test-token",
                response_limit, 1000U,
-               weather_service_port_cancel_generation(), result);
+               weather_service_port_cancel_generation(), NULL, NULL, result);
 }
 
 static esp_err_t _host_get(size_t response_limit,
@@ -416,7 +417,7 @@ static void _test_stale_cancel_generation(void)
     weather_service_http_result_t result;
     assert(weather_service_port_http_get(
                "https://weather.example.com/current", "test-token",
-               128U, 1000U, generation, &result) == ESP_ERR_INVALID_STATE);
+               128U, 1000U, generation, NULL, NULL, &result) == ESP_ERR_INVALID_STATE);
     assert(s_psram_allocations == 0U);
     assert(s_cleanup_count == 0U);
     assert(s_perform_count == 0U);
@@ -509,6 +510,26 @@ esp_err_t esp_http_client_set_header(esp_http_client_handle_t client,
         }
     }
     pthread_mutex_unlock(&s_http_lock);
+    if (strcmp(key, "X-MT-Location-Latitude") == 0)
+    {
+        assert(strcmp(value, "-0.01") == 0);
+        s_location_headers |= 1U;
+    }
+    if (strcmp(key, "X-MT-Location-Longitude") == 0)
+    {
+        assert(strcmp(value, "180.00") == 0);
+        s_location_headers |= 2U;
+    }
+    if (strcmp(key, "X-MT-Location-Provider") == 0)
+    {
+        assert(strcmp(value, "android") == 0);
+        s_location_headers |= 4U;
+    }
+    if (strcmp(key, "X-MT-Known-Location-Key") == 0)
+    {
+        assert(strcmp(value, "9f4a2b3c8d1e5f06") == 0);
+        s_location_headers |= 8U;
+    }
     ++s_header_count;
     return s_header_failure == s_header_count ? ESP_FAIL : ESP_OK;
 }
@@ -640,7 +661,17 @@ uint32_t esp_random(void)
 
 int main(void)
 {
+    _host_response_reset();
+    weather_service_http_result_t result = {0};
+    const weather_phone_location_t point = {1, -1, 18000};
+    assert(weather_service_port_http_get("https://weather.example.com/current", NULL,
+                                         128U, 1000U, weather_service_port_cancel_generation(), &point,
+                                         "9f4a2b3c8d1e5f06", &result) == ESP_OK);
+    assert(s_location_headers == 15U);
+    weather_service_port_http_result_release(&result);
+    s_location_headers = 0U;
     _test_content_type();
+    assert(s_location_headers == 0U);
     _test_retry_after();
     _test_response_overflow();
     _test_header_failures();

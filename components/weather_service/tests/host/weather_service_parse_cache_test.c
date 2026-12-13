@@ -525,6 +525,13 @@ static void _test_weather_location_localization(void)
                  "\xe5\x8c\x97\xe5\x8c\xba") == 0);
     CHECK(snapshot.location.acquired_at == 555);
 
+    snapshot.location.city[0] = '\0';
+    snapshot.location.district[0] = '\0';
+    CHECK(_parse(WEATHER_SERVICE_KIND_CURRENT, current, &snapshot, &changed) == ESP_OK);
+    CHECK(strcmp(snapshot.location.city, "Shenzhen") == 0);
+    CHECK(strcmp(snapshot.location.district, "Nanshan") == 0);
+    CHECK(snapshot.location.acquired_at == 555);
+
     weather_service_snapshot_t drifted = {0};
     drifted.location.available = true;
     memcpy(drifted.location.city, "\xe6\x96\xb0\xe7\x95\x8c",
@@ -660,22 +667,7 @@ static void _test_cache_creates_directory(void)
     CHECK(rmdir(root) == 0);
 }
 
-static uint32_t _crc32(const uint8_t *data, size_t size)
-{
-    uint32_t crc = UINT32_MAX;
-    for (size_t index = 0U; index < size; ++index)
-    {
-        crc ^= data[index];
-        for (unsigned bit = 0U; bit < 8U; ++bit)
-        {
-            uint32_t mask = (uint32_t) - (int32_t)(crc & 1U);
-            crc = (crc >> 1U) ^ (UINT32_C(0xEDB88320) & mask);
-        }
-    }
-    return ~crc;
-}
-
-static void _test_cache_rejects_pre_receipt_timestamp_schema(void)
+static void _test_cache_rejects_unknown_version(void)
 {
     char directory[] = "/tmp/mt-weather-version-XXXXXX";
     CHECK(mkdtemp(directory) != NULL);
@@ -695,7 +687,7 @@ static void _test_cache_rejects_pre_receipt_timestamp_schema(void)
         uint8_t header[24] = {0};
         CHECK(pread(descriptor, header, sizeof(header), 0) ==
               (ssize_t)sizeof(header));
-        header[4] = 1U;
+        header[4] = 0xffU;
         header[5] = 0U;
         CHECK(pwrite(descriptor, header, sizeof(header), 0) ==
               (ssize_t)sizeof(header));
@@ -710,105 +702,6 @@ static void _test_cache_rejects_pre_receipt_timestamp_schema(void)
     CHECK(rmdir(directory) == 0);
 }
 
-static void _test_cache_legacy_coordinate_slots(void)
-{
-    char directory[] = "/tmp/mt-weather-legacy-XXXXXX";
-    CHECK(mkdtemp(directory) != NULL);
-    weather_service_snapshot_t source = {0};
-    source.generation = 7U;
-    source.available_mask = WEATHER_SERVICE_DATA_LOCATION |
-                            WEATHER_SERVICE_DATA_CURRENT;
-    source.location.available = true;
-    memcpy(source.location.city, "Shenzhen", sizeof("Shenzhen"));
-    memcpy(source.location.region, "Guangdong", sizeof("Guangdong"));
-    memcpy(source.location.country, "CN", sizeof("CN"));
-    memcpy(source.location.timezone, "Asia/Shanghai",
-           sizeof("Asia/Shanghai"));
-    memcpy(source.location.provider, "maxmind", sizeof("maxmind"));
-    source.location.acquired_at = 1000;
-    source.current.meta.available = true;
-    source.current.temperature_tenths_c = 312;
-    memcpy(source.current.condition_text, "Cloudy", sizeof("Cloudy"));
-    CHECK(weather_service_cache_store(directory, &source, 1U) == ESP_OK);
-
-    char path[128];
-    int count = snprintf(path, sizeof(path), "%s/weather_a.bin", directory);
-    CHECK(count > 0 && (size_t)count < sizeof(path));
-    int descriptor = open(path, O_RDONLY);
-    CHECK(descriptor >= 0);
-    if (descriptor < 0)
-    {
-        return;
-    }
-    struct stat info;
-    CHECK(fstat(descriptor, &info) == 0);
-    uint8_t header[24] = {0};
-    CHECK(read(descriptor, header, sizeof(header)) == (ssize_t)sizeof(header));
-    CHECK(header[4] == 2U && header[5] == 0U);
-    CHECK(lseek(descriptor, 0, SEEK_SET) == 0);
-    size_t file_size = (size_t)info.st_size;
-    uint8_t *file = malloc(file_size);
-    CHECK(file != NULL);
-    if (file != NULL)
-    {
-        CHECK(read(descriptor, file, file_size) == (ssize_t)file_size);
-    }
-    (void)close(descriptor);
-    if (file == NULL)
-    {
-        return;
-    }
-    const size_t header_bytes = 24U;
-    size_t latitude_offset = header_bytes + 8U + 4U;
-    latitude_offset += 2U + strlen("Shenzhen");
-    latitude_offset += 2U + strlen("Guangdong");
-    latitude_offset += 2U + strlen("CN");
-    latitude_offset += 2U + strlen("Asia/Shanghai");
-    latitude_offset += 2U + strlen("maxmind");
-    file[latitude_offset] = (uint8_t)225U;
-    file[latitude_offset + 1U] = (uint8_t)(225U >> 8U);
-    file[latitude_offset + 2U] = (uint8_t)1141U;
-    file[latitude_offset + 3U] = (uint8_t)(1141U >> 8U);
-    size_t payload_size = file_size - header_bytes;
-    uint32_t crc = _crc32(file + header_bytes, payload_size);
-    file[20U] = (uint8_t)crc;
-    file[21U] = (uint8_t)(crc >> 8U);
-    file[22U] = (uint8_t)(crc >> 16U);
-    file[23U] = (uint8_t)(crc >> 24U);
-    descriptor = open(path, O_WRONLY | O_TRUNC);
-    CHECK(descriptor >= 0 && write(descriptor, file, file_size) ==
-          (ssize_t)file_size);
-    (void)close(descriptor);
-    free(file);
-
-    weather_service_snapshot_t loaded = {0};
-    uint64_t sequence = 0U;
-    CHECK(weather_service_cache_load(directory, &loaded, &sequence) == ESP_OK);
-    CHECK(sequence == 1U);
-    CHECK(strcmp(loaded.location.city, "Shenzhen") == 0);
-    CHECK(strcmp(loaded.location.provider, "maxmind") == 0);
-    CHECK(loaded.location.acquired_at == 1000);
-    CHECK(loaded.location.available);
-    CHECK(loaded.location.location_key[0] == '\0');
-    CHECK(loaded.current.temperature_tenths_c == 312);
-    CHECK((loaded.available_mask & WEATHER_SERVICE_DATA_CURRENT) != 0U);
-
-    CHECK(weather_service_cache_store(directory, &loaded, 2U) == ESP_OK);
-    memset(&loaded, 0, sizeof(loaded));
-    sequence = 0U;
-    CHECK(weather_service_cache_load(directory, &loaded, &sequence) == ESP_OK);
-    CHECK(sequence == 2U);
-    CHECK(strcmp(loaded.location.provider, "maxmind") == 0);
-    CHECK(loaded.location.acquired_at == 1000);
-    CHECK(loaded.current.temperature_tenths_c == 312);
-
-    (void)snprintf(path, sizeof(path), "%s/weather_a.bin", directory);
-    (void)unlink(path);
-    (void)snprintf(path, sizeof(path), "%s/weather_b.bin", directory);
-    (void)unlink(path);
-    CHECK(rmdir(directory) == 0);
-}
-
 int main(void)
 {
     weather_service_parse_init();
@@ -818,8 +711,7 @@ int main(void)
     _test_alert_boundaries();
     _test_cache();
     _test_cache_creates_directory();
-    _test_cache_rejects_pre_receipt_timestamp_schema();
-    _test_cache_legacy_coordinate_slots();
+    _test_cache_rejects_unknown_version();
     printf("weather service: %u checks, %u failures\n", s_checks, s_failures);
     return s_failures == 0U ? 0 : 1;
 }

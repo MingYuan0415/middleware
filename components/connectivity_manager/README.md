@@ -78,7 +78,7 @@ Public header `include/connectivity_manager.h`:
   persisted profile before initialization (reset domain).
 - Foreground commands: `request_scan()`, `request_wifi_power_on()`,
   `request_wifi_enable()`, `request_wifi_disable()`, `request_connect()`,
-  `request_sync_profile()`, `request_save_profile()`,
+  `request_save_profile()`,
   `request_connect_network()`, `request_forget_network()`, `request_forget()`,
   `cancel()`; all return a nonzero `operation_id`. Every admitted operation has
   exactly one terminal, including storage and radio failure paths.
@@ -122,7 +122,7 @@ index, `status.attempt_ordinal` is its 1-based candidate number, and
 - Kconfig: `CONNECTIVITY_MANAGER_TASK_STACK` (default 8192),
   `CONNECTIVITY_MANAGER_QUEUE_DEPTH` (default 8).
 - `CONNECTIVITY_MANAGER_MAX_CONNECT_FAILURES` is a compile-time constant (3).
-- CMake: `REQUIRES event_bus`; `PRIV_REQUIRES freertos mbedtls mt_log nvs_flash nv_storage wifi_service`.
+- CMake: `REQUIRES event_bus`; `PRIV_REQUIRES freertos mt_log nvs_flash nv_storage wifi_service`.
 - Runtime configuration is `connectivity_manager_config_t`; its
   `no_profile_radio_window_ms` is the no-profile switch window (0 disables the
   automatic power-off).
@@ -148,15 +148,12 @@ index, `status.attempt_ordinal` is its 1-based candidate number, and
 ## Persisted record
 
 The `wifi_profile` NVS key holds a versioned record: magic, version, count,
-active index, `wifi_enabled`, revision, Device Link sync window, and five fixed
-103-byte entry slots. v1/v2/v3 single-profile records and the 592-byte v4
-multi-profile record migrate to v5; v4's `auto_connect` byte becomes
-`wifi_enabled`.
+active index, `wifi_enabled`, revision and five 103-byte slots. The v6 record is 544 bytes.
 
 ## Test Boundary
 
 - `tests/connectivity` links the real manager and executor with a controlled
-  radio boundary and covers profile migration, bounded cycles, scan matching,
+  radio boundary and covers profile validation, bounded cycles, scan matching,
   disable/re-enable, suspend/resume, and operation cancellation.
 - The host does not cover the Wi-Fi driver, RF, association/DHCP timing, or NVS
   power loss; those require on-device verification.

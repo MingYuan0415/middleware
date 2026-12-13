@@ -897,20 +897,28 @@ esp_err_t weather_service_parse_weather(weather_service_kind_t kind,
                  _weather_parse_public_location(root, &embedded);
     if (valid)
     {
-        /* The /location endpoint is the authoritative localized display
-         * source: it is the only response that can carry a Chinese city and
-         * an optional district. A weather payload echoes its own provider
-         * city, which the server must keep consistent with /location for the
-         * same location_key; the coarse grid identity, not the display text,
-         * is the scope. So on an unchanged location_key keep the staged
-         * /location display fields and only adopt the embedded location on a
-         * real drift or when no location is staged yet. available,
-         * acquired_at and reused always stay as staged. */
+        /* Preserve localized resolver names. Coordinate locations may gain
+           display fields only from an echo with the same nonempty key. */
         const bool same_scope = snapshot->location.available &&
                                 embedded.location_key[0] != '\0' &&
                                 strcmp(embedded.location_key,
                                        snapshot->location.location_key) == 0;
-        if (!same_scope)
+        if (same_scope)
+        {
+            if (!snapshot->location.city[0])
+            {
+                memcpy(snapshot->location.city, embedded.city, sizeof(snapshot->location.city));
+            }
+            if (!snapshot->location.district[0])
+            {
+                memcpy(snapshot->location.district, embedded.district, sizeof(snapshot->location.district));
+            }
+            if (!snapshot->location.region[0])
+            {
+                memcpy(snapshot->location.region, embedded.region, sizeof(snapshot->location.region));
+            }
+        }
+        else
         {
             memcpy(snapshot->location.city, embedded.city,
                    sizeof(snapshot->location.city));

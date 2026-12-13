@@ -19,9 +19,6 @@ typedef void (*device_link_service_test_api_acquire_hook_t)(void *arg);
 void device_link_service_test_set_api_acquire_hook(
     device_link_service_test_api_acquire_hook_t hook, void *arg);
 
-/** @brief Force the firmware-descriptor read result. */
-void device_link_wifi_adapter_test_set_descriptor_result(esp_err_t result);
-
 #endif /* UNIT_TEST_HOST */
 
 #endif /* __DEVICE_LINK_SERVICE_TEST_HOOKS_H__ */

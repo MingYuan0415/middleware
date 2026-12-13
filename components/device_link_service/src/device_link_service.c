@@ -129,7 +129,6 @@ typedef struct device_link_service
     esp_err_t bluetooth_policy_error;
     bool startup_gate_released;
     bool router_registered;
-    bool wifi_domain_registered; /**< Startup-frozen Wi-Fi domain installed. */
     bool slow_lease_held;
     uint8_t slow_lease_id;
     bool window_open;
@@ -144,6 +143,7 @@ typedef struct device_link_service
     bool status_publish_ready; /**< Initial status is already published. */
     bool window_open_pending; /**< Window deferred until the ACL is gone. */
     bool revoke_in_progress; /**< Journaled revoke awaiting completion. */
+    bool location_clear_pending; /**< Retry a failed erase while the host is offline. */
     bool suspended;
     TickType_t window_deadline;
     TickType_t last_remaining_publish;
@@ -442,7 +442,7 @@ static esp_err_t _device_link_service_submit_link_work(
     const esp_err_t result = xQueueSend(s_service.queue, &command, 0U) ==
                              pdTRUE ? ESP_OK : ESP_ERR_NO_MEM;
 
-    if (result == ESP_OK && s_service.bluetooth_enabled)
+    if (result == ESP_OK)
     {
         _device_link_service_wake_worker(NULL);
     }
@@ -750,7 +750,6 @@ static esp_err_t _device_link_service_open_window_locked(void)
     if (result == ESP_OK)
     {
         ble_link_session_set_pairing_window(true);
-        ble_link_service_set_pairing_window(true);
         result = ble_adv_manager_acquire_lease(&lease, BLE_ADV_MANAGER_MODE_FAST, true);
     }
     if (result == ESP_OK)
@@ -895,7 +894,6 @@ static esp_err_t _device_link_service_close_window_locked(void)
     if (result == ESP_OK)
     {
         ble_link_session_set_pairing_window(false);
-        ble_link_service_set_pairing_window(false);
     }
     xSemaphoreTake(s_service.mutex, portMAX_DELAY);
     if (released)
@@ -1317,8 +1315,8 @@ static void _device_link_service_handle_command(
     {
         /* Local revoke: journal the durable intent first, close the
          * pairing window so no new bootstrap binding races the revoke,
-         * then erase the authorization and its verifier, drop the session
-         * state, and let the port delete the bond/CCCD on the host core
+         * then drop the session and let the port clear the weather location
+         * and delete the bond/CCCD on the host core
          * and clear the journal. A crash at any point resumes at startup
          * before advertising; a failure here keeps the obligation and the
          * worker tick retries until the revoke completes. */
@@ -1367,8 +1365,12 @@ static void _device_link_service_handle_command(
         xSemaphoreGive(s_service.mutex);
         (void)ble_link_session_set_authorization(false, 0U);
         _device_link_service_clear_link_session();
+        /* The radio may be off. Erase the location even before host cleanup runs. */
+        const esp_err_t erased = journal_written ?
+                                 ble_link_service_clear_bound_location() : ESP_OK;
         xSemaphoreTake(s_service.mutex, portMAX_DELAY);
-        s_service.snapshot.last_error = revoke_result;
+        s_service.location_clear_pending = erased != ESP_OK;
+        s_service.snapshot.last_error = erased != ESP_OK ? erased : revoke_result;
         break;
     }
     case DEVICE_LINK_SERVICE_COMMAND_DEINIT:
@@ -1397,6 +1399,7 @@ static void _device_link_service_worker_tick(void)
                              _device_link_service_lifecycle() == DEVICE_LINK_SERVICE_LIFECYCLE_RUNNING;
     const bool runtime_ready = s_service.runtime_started &&
                                s_service.stop_phase == DEVICE_LINK_SERVICE_STOP_NONE;
+    const bool retry_clear = s_service.revoke_in_progress && s_service.location_clear_pending;
     xSemaphoreGive(s_service.mutex);
     if (!owner_ready)
     {
@@ -1406,6 +1409,17 @@ static void _device_link_service_worker_tick(void)
     ble_link_service_tick((uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS));
     if (!runtime_ready)
     {
+        if (retry_clear && ble_link_service_clear_bound_location() == ESP_OK)
+        {
+            xSemaphoreTake(s_service.mutex, portMAX_DELAY);
+            s_service.location_clear_pending = false;
+            s_service.snapshot.last_error = ESP_OK;
+            _device_link_service_refresh_snapshot_locked();
+            s_service.snapshot.generation++;
+            snapshot = s_service.snapshot;
+            xSemaphoreGive(s_service.mutex);
+            _device_link_service_publish_now(&snapshot);
+        }
         return;
     }
 
@@ -1731,35 +1745,6 @@ static esp_err_t _device_link_service_acquire_slow_lease(void);
 /* Start/stop helpers are also used by the local Bluetooth policy command.
  * The service worker remains alive across these calls; only the NimBLE-owned
  * runtime and its event registrations are replaced. */
-/**
- * @brief Register the v1 Wi-Fi owner with the link service.
- *
- * Registration is idempotent for the boot. A failed registration blocks
- * runtime startup so slot commands never sit ACCEPTED without an owner.
- */
-static esp_err_t _device_link_service_register_wifi_domain(void)
-{
-    if (s_service.wifi_domain_registered)
-    {
-        return ESP_OK;
-    }
-    const void *descriptor = NULL;
-    esp_err_t result = device_link_wifi_adapter_get_descriptor(&descriptor);
-
-    if (result == ESP_OK)
-    {
-        result = ble_link_service_set_domain_descriptors(descriptor, 0U);
-    }
-    if (result != ESP_OK)
-    {
-        LOG_E("wifi domain registration failed result=%d", result);
-        return result;
-    }
-    s_service.wifi_domain_registered = true;
-    LOG_I("wifi domain registered");
-    return ESP_OK;
-}
-
 static esp_err_t _device_link_service_runtime_start(void)
 {
     if (s_service.stop_phase != DEVICE_LINK_SERVICE_STOP_NONE)
@@ -1787,17 +1772,9 @@ static esp_err_t _device_link_service_runtime_start(void)
             return cleanup;
         }
     }
-    /* The Wi-Fi domain must be frozen into the router before the GATT
-     * service initializes the link service (boot_id is still zero). */
-    esp_err_t result = _device_link_service_register_wifi_domain();
-
-    if (result != ESP_OK)
-    {
-        return result;
-    }
     memset(&s_service.runtime_config, 0, sizeof(s_service.runtime_config));
     s_service.runtime_config.port = s_service.config.runtime_port;
-    result = ble_runtime_init(&s_service.runtime_config);
+    esp_err_t result = ble_runtime_init(&s_service.runtime_config);
 
     s_service.runtime_initialized = result == ESP_OK;
     if (result != ESP_OK)
@@ -2255,6 +2232,14 @@ esp_err_t device_link_service_init(const device_link_service_config_t *config)
     s_suspend_pending_count = 0U;
     memset(s_suspend_pending, 0, sizeof(s_suspend_pending));
     memset(s_suspend_results, 0, sizeof(s_suspend_results));
+    if (result == ESP_OK)
+    {
+        /* Logical operations outlive the radio. Seed callbacks and the manager
+         * snapshot even when the first GATT registration happens much later. */
+        ble_link_gatt_prepare_owner();
+        ble_link_service_set_worker_wake(_device_link_service_wake_worker, NULL);
+        result = device_link_wifi_adapter_bridge_start();
+    }
     if (result == ESP_OK && s_service.bluetooth_enabled)
     {
         if (config->startup_mode ==
@@ -2266,13 +2251,6 @@ esp_err_t device_link_service_init(const device_link_service_config_t *config)
                 s_service.revoke_in_progress = true;
             }
         }
-    }
-    if (result == ESP_OK && s_service.bluetooth_enabled)
-    {
-        /* The Wi-Fi domain must be frozen into the router before the GATT
-         * service initializes the link service (boot_id is still zero).
-         * Startup and the runtime_start path share this registration. */
-        result = _device_link_service_register_wifi_domain();
     }
     if (result == ESP_OK && s_service.bluetooth_enabled)
     {
@@ -2319,14 +2297,6 @@ esp_err_t device_link_service_init(const device_link_service_config_t *config)
     }
     if (result == ESP_OK)
     {
-        /* Register before publishing the task. Completions retained during
-         * this interval observe NULL; the catch-up notification below makes
-         * their owner state visible without relying on a lossy edge. */
-        ble_link_service_set_worker_wake(
-            _device_link_service_wake_worker, NULL);
-        /* The runtime port has now initialized GATT, link-session, and the
-         * link-service mutex. Starting the owner earlier lets its first
-         * deadline sweep race that initialization. */
         s_service.task = xTaskCreateStaticPinnedToCore(
                              _device_link_service_worker,
                              "device_link", CONFIG_DEVICE_LINK_SERVICE_TASK_STACK,
@@ -2369,13 +2339,6 @@ esp_err_t device_link_service_init(const device_link_service_config_t *config)
             s_service.startup_gate_released)
     {
         result = _device_link_service_acquire_slow_lease();
-    }
-    if (result == ESP_OK)
-    {
-        /* v1 Wi-Fi commands occupy the single operation slot. Install the
-         * completion bridge independently of the BLE runtime so a later
-         * Bluetooth-enable still completes SCAN/SET_CREDENTIALS. */
-        result = device_link_wifi_adapter_bridge_start();
     }
     if (result != ESP_OK)
     {

@@ -4,7 +4,7 @@
 
 `ble_runtime` is the sole owner of the ESP-IDF NimBLE host lifecycle and
 `ble_hs_cfg`. It provides GAP admission, advertising, the static GATT database,
-Device Link v1 transport, Numeric Comparison, and persistent bond-store
+Device Link 1.1 transport, Numeric Comparison, and persistent bond-store
 coordination. Other components must use its public APIs rather than calling
 `nimble_port_*` or changing `ble_hs_cfg` directly.
 
@@ -14,6 +14,10 @@ local bond revoke. NimBLE callbacks retain connection-qualified facts and wake
 that owner; they do not update LVGL or publish application events directly.
 
 ## Host Lifecycle
+
+The product service prepares the link engine and owner callbacks once per
+service lifetime, including a boot with Bluetooth disabled. Starting GATT
+attaches the transport while preserving the operation record and Wi-Fi snapshot.
 
 `ble_runtime_host_port_t` injects init/start, pairing-gate synchronization,
 peer-store reset, stop, and deinit. Host synchronization audits restored NVS
@@ -67,16 +71,19 @@ kept across disconnect. Cancellation, reset, or disconnect retains cleanup only
 for a fresh pairing that started but never reached that boundary. Malformed or
 window-ineligible bonds are deleted and their ACL is terminated.
 
-## Device Link v1 GATT
+## Device Link 1.1 GATT
 
 The database contains one service and two characteristics:
 
 - `command_rx`: authenticated Write Request.
 - `server_tx`: authenticated Indicate with CCCD value `02 00`.
 
-There is no application-layer Security 2 handshake and no legacy
-`link_state`, `control_rx`, or `control_tx` characteristic in v1. Link
-authentication is provided solely by the bonded Secure Connections transport.
+The bonded LE Secure Connections transport authenticates both characteristics.
+
+The product registers `ble_runtime_set_weather_location_handler()` before host
+startup. The Device Link worker retains the request while the handler commits
+outside the transport lock. A new ACL cannot receive a previous response.
+Peer cleanup clears the point before releasing admission.
 
 The preferred and required ATT MTU is 498, yielding a 495-byte characteristic
 value. Each Write contains one complete v1 frame; there is no application-layer

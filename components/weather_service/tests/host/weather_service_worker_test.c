@@ -178,9 +178,8 @@ static void _start(void)
            (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 }
 
-static void _stop(void)
+static void _wait_for_task_exit(void)
 {
-    assert(weather_service_deinit(1000U) == ESP_OK);
     const struct timespec delay =
     {
         .tv_sec = 0,
@@ -196,6 +195,12 @@ static void _stop(void)
     }
     assert(host_caps_task_count() == 0U);
     assert(host_caps_task_wrong_delete_count() == 0U);
+}
+
+static void _stop(void)
+{
+    assert(weather_service_deinit(1000U) == ESP_OK);
+    _wait_for_task_exit();
 }
 
 static void _wait_for_worker_cycle(void)
@@ -230,6 +235,29 @@ static void _wait_for_worker_cycle(void)
     assert(settled);
 }
 
+static unsigned _wait_for_sleep(uint32_t expected_ms, unsigned after)
+{
+    const struct timespec delay = {.tv_nsec = 1000000L};
+    weather_service_test_cycle_state_t cycle;
+    for (unsigned attempt = 0U; attempt < 4000U; ++attempt)
+    {
+        assert(weather_service_test_get_cycle_state(&cycle));
+        if (cycle.worker_wait_count > after && cycle.worker_wait_ms == expected_ms)
+        {
+            return cycle.worker_wait_count;
+        }
+        (void)nanosleep(&delay, NULL);
+    }
+    assert(false);
+    return 0U;
+}
+
+static void _advance_and_wake(int64_t milliseconds)
+{
+    weather_host_advance_milliseconds(milliseconds);
+    assert(weather_service_notify_time_changed() == ESP_OK);
+}
+
 static void _connect_with_manual_refresh(uint32_t ipv4_address)
 {
     assert(weather_service_set_network_ready(true, ipv4_address) == ESP_OK);
@@ -244,11 +272,11 @@ static void _test_session_location_and_manual_refresh(void)
            ESP_OK);
     assert(_wait_for_retry(WEATHER_SERVICE_STATE_LOCATING, 3U, 4000U));
     assert(weather_host_location_requests() == 0U);
-    weather_host_advance_milliseconds(2399);
+    _advance_and_wake(2399);
     const struct timespec short_settle = {.tv_nsec = 10000000L};
     (void)nanosleep(&short_settle, NULL);
     assert(weather_host_location_requests() == 0U);
-    weather_host_advance_milliseconds(1);
+    _advance_and_wake(1);
     assert(_wait_for_state(WEATHER_SERVICE_STATE_READY, 4000U));
     assert(weather_host_location_requests() == 1U);
     assert(weather_host_location_path_seen());
@@ -314,12 +342,14 @@ static void _test_location_backoff_and_success_reset(void)
             index < sizeof(retry_times) / sizeof(retry_times[0]); ++index)
     {
         weather_host_set_now(retry_times[index]);
+        assert(weather_service_notify_time_changed() == ESP_OK);
         assert(_wait_for_location_requests((unsigned)(4U + index * 2U), 4000U));
         assert(_wait_for_retry(WEATHER_SERVICE_STATE_ERROR,
                                retry_delays[index], 4000U));
     }
 
     weather_host_set_now(1304);
+    assert(weather_service_notify_time_changed() == ESP_OK);
     assert(_wait_for_location_requests(9U, 4000U));
     assert(_wait_for_state(WEATHER_SERVICE_STATE_READY, 4000U));
     weather_service_status_snapshot_t status;
@@ -405,7 +435,7 @@ static void _test_location_auth_failure(void)
     assert(weather_service_set_network_ready(true, UINT32_C(0x05060708)) ==
            ESP_OK);
     assert(_wait_for_retry(WEATHER_SERVICE_STATE_LOCATING, 3U, 4000U));
-    weather_host_advance_milliseconds(2400);
+    _advance_and_wake(2400);
     assert(_wait_for_state(WEATHER_SERVICE_STATE_READY, 4000U));
     assert(weather_host_location_requests() == 2U);
     _stop();
@@ -472,6 +502,7 @@ static void _test_rate_limit(void)
     assert(weather_service_get_status(&status) == ESP_OK);
     assert(status.failure == WEATHER_SERVICE_FAILURE_RATE_LIMITED);
     assert(status.retry_after_seconds == 75U);
+    _wait_for_sleep(75000U, 0U);
     assert(weather_host_weather_requests(WEATHER_SERVICE_KIND_CURRENT) == 1U);
     weather_host_set_now(1061);
     assert(weather_service_request_refresh() == ESP_ERR_TIMEOUT);
@@ -488,7 +519,7 @@ static void _test_rate_limit(void)
     (void)nanosleep(&tick, NULL);
     assert(weather_service_get_status(&status) == ESP_OK);
     assert(status.state == WEATHER_SERVICE_STATE_RATE_LIMITED);
-    assert(status.retry_after_seconds < retry_before);
+    assert(retry_before == 14U && status.retry_after_seconds == 13U);
     assert(weather_host_event_count() == events_before);
     assert(weather_host_weather_requests(WEATHER_SERVICE_KIND_CURRENT) == 1U);
     _stop();
@@ -536,6 +567,7 @@ static void _test_weather_response_failures(void)
     (void)nanosleep(&settle, NULL);
     assert(weather_host_weather_requests(WEATHER_SERVICE_KIND_ALERTS) == 1U);
     weather_host_set_now(1004);
+    assert(weather_service_notify_time_changed() == ESP_OK);
     assert(_wait_for_requests(WEATHER_SERVICE_KIND_ALERTS, 2U, 4000U));
     assert(_wait_for_state(WEATHER_SERVICE_STATE_READY, 4000U));
     _stop();
@@ -543,12 +575,6 @@ static void _test_weather_response_failures(void)
 
 static void _test_snapshot_allocation_failures(void)
 {
-    /* Allocation offsets are relative to the deterministic sequence the
-       first-cycle barrier produces: the locating cycle consumes the init
-       task plus one staging clone, then the forced refresh cycle consumes
-       one clone, one stage replacement, and per kind candidate/commit.
-       Each offset below fails the commit allocation of the matching kind
-       (3 current, 5 alerts, 7 hourly, 9 daily). */
     static const unsigned publish_offsets[] = {3U, 5U, 7U, 9U};
     for (size_t index = 0U;
             index < sizeof(publish_offsets) / sizeof(publish_offsets[0]);
@@ -709,8 +735,7 @@ static void _test_offline_expiration(void)
     weather_host_set_monotonic_milliseconds(1000);
     weather_host_set_cache_load(ESP_OK, &cached);
     assert(weather_service_init(&s_config) == ESP_OK);
-    const struct timespec settle = {.tv_nsec = 10000000L};
-    (void)nanosleep(&settle, NULL);
+    const unsigned waits = _wait_for_sleep(21601000U, 0U);
     const weather_service_snapshot_t *snapshot = NULL;
     assert(weather_service_snapshot_acquire(&snapshot) == ESP_OK);
     assert(!snapshot->current.meta.expired);
@@ -718,6 +743,7 @@ static void _test_offline_expiration(void)
 
     weather_host_set_now(1000 + 6 * 60 * 60 + 1);
     assert(weather_service_notify_time_changed() == ESP_OK);
+    _wait_for_sleep(WEATHER_SERVICE_WAIT_FOREVER, waits);
     assert(_wait_for_state(WEATHER_SERVICE_STATE_WAITING_NETWORK, 4000U));
     assert(weather_service_snapshot_acquire(&snapshot) == ESP_OK);
     assert(snapshot->current.meta.expired);
@@ -912,7 +938,7 @@ static void _test_pending_scope_blocks_until_current(void)
     assert(weather_host_weather_requests(WEATHER_SERVICE_KIND_DAILY) == 1U);
 
     weather_host_set_weather_status(WEATHER_SERVICE_KIND_CURRENT, 200, 0U);
-    weather_host_advance_milliseconds(6000);
+    _advance_and_wake(6000);
     assert(_wait_for_state(WEATHER_SERVICE_STATE_READY, 4000U));
     assert(weather_host_weather_requests(WEATHER_SERVICE_KIND_CURRENT) == 4U);
     assert(weather_host_weather_requests(WEATHER_SERVICE_KIND_ALERTS) == 2U);
@@ -938,14 +964,14 @@ static void _test_account_limit_survives_session(void)
     assert(weather_service_set_network_ready(true, UINT32_C(0x05060708)) ==
            ESP_OK);
     _wait_for_worker_cycle();
-    weather_host_advance_milliseconds(2400);
+    _advance_and_wake(2400);
     const struct timespec tick = {.tv_sec = 1, .tv_nsec = 200000000L};
     (void)nanosleep(&tick, NULL);
     assert(weather_host_weather_requests(WEATHER_SERVICE_KIND_CURRENT) == 1U);
     assert(_wait_for_state(WEATHER_SERVICE_STATE_RATE_LIMITED, 4000U));
 
     weather_host_set_weather_status(WEATHER_SERVICE_KIND_CURRENT, 200, 0U);
-    weather_host_advance_milliseconds(15000);
+    _advance_and_wake(15000);
     assert(_wait_for_requests(WEATHER_SERVICE_KIND_CURRENT, 2U, 4000U));
     assert(_wait_for_state(WEATHER_SERVICE_STATE_READY, 4000U));
     _stop();
@@ -964,7 +990,7 @@ static void _test_auth_freeze_survives_session(void)
     assert(weather_service_set_network_ready(true, UINT32_C(0x05060708)) ==
            ESP_OK);
     _wait_for_worker_cycle();
-    weather_host_advance_milliseconds(2400);
+    _advance_and_wake(2400);
     const struct timespec tick = {.tv_sec = 1, .tv_nsec = 200000000L};
     (void)nanosleep(&tick, NULL);
     assert(weather_host_weather_requests(WEATHER_SERVICE_KIND_CURRENT) == 1U);
@@ -1052,13 +1078,14 @@ static void _test_pending_frozen_expiration(void)
     assert(weather_service_set_network_ready(true, UINT32_C(0x05060708)) ==
            ESP_OK);
     _wait_for_worker_cycle();
-    weather_host_advance_milliseconds(2400);
+    _advance_and_wake(2400);
     const struct timespec tick = {.tv_sec = 1, .tv_nsec = 200000000L};
     (void)nanosleep(&tick, NULL);
     assert(weather_host_weather_requests(WEATHER_SERVICE_KIND_CURRENT) == 2U);
     assert(_wait_for_state(WEATHER_SERVICE_STATE_AUTH_ERROR, 4000U));
 
     weather_host_set_wall_seconds(1000 + 7 * 60 * 60);
+    assert(weather_service_notify_time_changed() == ESP_OK);
     (void)nanosleep(&tick, NULL);
     assert(weather_host_weather_requests(WEATHER_SERVICE_KIND_CURRENT) == 2U);
     const weather_service_snapshot_t *snapshot = NULL;
@@ -1088,7 +1115,7 @@ static void _test_consecutive_drift_backoff(void)
     (void)nanosleep(&tick, NULL);
     assert(weather_host_weather_requests(WEATHER_SERVICE_KIND_CURRENT) ==
            settled);
-    weather_host_advance_milliseconds(15000);
+    _advance_and_wake(15000);
     (void)nanosleep(&tick, NULL);
     unsigned after_backoff = weather_host_weather_requests(
                                  WEATHER_SERVICE_KIND_CURRENT);
@@ -1305,7 +1332,14 @@ static void _test_refresh_admission_and_cache_no_mem(void)
 {
     weather_host_reset();
     weather_host_set_cache_load(ESP_ERR_NO_MEM, NULL);
-    assert(weather_service_init(&s_config) == ESP_ERR_NO_MEM);
+    assert(weather_service_init(&s_config) == ESP_OK);
+    _stop();
+    weather_host_reset();
+    weather_host_set_cache_load(ESP_FAIL, NULL);
+    assert(weather_service_init(&s_config) == ESP_OK);
+    _connect_with_manual_refresh(1U);
+    assert(_wait_for_state(WEATHER_SERVICE_STATE_READY, 4000U));
+    _stop();
     assert(host_caps_task_count() == 0U);
 
     weather_service_config_t unconfigured = s_config;
@@ -1323,6 +1357,7 @@ static void _test_refresh_admission_and_cache_no_mem(void)
     assert(weather_service_suspend(1000U) == ESP_OK);
     assert(weather_service_request_refresh() == ESP_ERR_INVALID_STATE);
     assert(weather_service_resume(1000U) == ESP_OK);
+    assert(_wait_for_state(WEATHER_SERVICE_STATE_READY, 4000U));
     _stop();
 }
 
@@ -1384,7 +1419,7 @@ static void _test_response_parse_commit_race(void)
     weather_host_release_parse();
     assert(pthread_join(lifecycle_thread, NULL) == 0);
     assert(call.result == ESP_OK);
-    assert(host_caps_task_count() == 0U);
+    _wait_for_task_exit();
 }
 
 static void _test_location_completion_suspend_race(void)
@@ -1401,10 +1436,12 @@ static void _test_location_completion_suspend_race(void)
     weather_host_release_parse();
     assert(pthread_join(lifecycle_thread, NULL) == 0);
     assert(call.result == ESP_OK);
-    assert(weather_service_resume(1000U) == ESP_OK);
-    const struct timespec post_resume = {.tv_nsec = 20000000L};
-    (void)nanosleep(&post_resume, NULL);
     assert(weather_host_location_requests() == 1U);
+    assert(weather_host_weather_requests(WEATHER_SERVICE_KIND_CURRENT) == 0U);
+    assert(weather_service_resume(1000U) == ESP_OK);
+    assert(_wait_for_state(WEATHER_SERVICE_STATE_READY, 4000U));
+    assert(weather_host_location_requests() == 2U);
+    assert(weather_host_weather_requests(WEATHER_SERVICE_KIND_CURRENT) == 1U);
     _stop();
 }
 
@@ -1422,8 +1459,7 @@ static void _test_deinit_timeout_retries_cleanup(void)
     assert(weather_service_request_refresh() == ESP_ERR_INVALID_STATE);
 
     weather_host_release_parse();
-    assert(weather_service_deinit(1000U) == ESP_OK);
-    assert(host_caps_task_count() == 0U);
+    _stop();
     assert(!weather_service_is_available());
 }
 
@@ -1437,8 +1473,7 @@ static void _test_deinit_mutex_timeout_still_stops_worker(void)
     weather_service_test_unlock_state();
     assert(host_caps_task_count() == 1U);
     assert(!weather_service_is_available());
-    assert(weather_service_deinit(1000U) == ESP_OK);
-    assert(host_caps_task_count() == 0U);
+    _stop();
     assert(!weather_service_is_available());
 }
 
@@ -1467,8 +1502,7 @@ static void _test_deinit_uses_one_timeout_budget(void)
     assert(host_event_group_last_timeout() == 0U);
     assert(!weather_service_is_available());
     host_task_set_tick_count_sequence(false, 0U, 0U);
-    assert(weather_service_deinit(1000U) == ESP_OK);
-    assert(host_caps_task_count() == 0U);
+    _stop();
 }
 
 static void _test_http_cancellation_races(void)
@@ -1497,12 +1531,219 @@ static void _test_http_cancellation_races(void)
     weather_host_block_next_http();
     _connect_with_manual_refresh(UINT32_C(0x01020304));
     assert(weather_host_wait_http_entered(1000U));
-    assert(weather_service_deinit(1000U) == ESP_OK);
-    assert(host_caps_task_count() == 0U);
+    _stop();
+}
+
+static void _test_phone_location(void)
+{
+    assert(weather_service_set_phone_location(true, 9001, 0) == ESP_ERR_INVALID_ARG);
+    weather_host_storage_error = true;
+    assert(weather_service_set_phone_location(true, -1, 18000) == ESP_FAIL);
+    weather_host_storage_error = false;
+    assert(weather_service_set_phone_location(true, -1, 18000) == ESP_OK);
+    _start();
+    _connect_with_manual_refresh(1U);
+    assert(_wait_for_state(WEATHER_SERVICE_STATE_READY, 4000U));
+    assert(weather_host_phone_requests() == 5U);
+    assert(weather_service_set_phone_location(true, -1, 18000) == ESP_OK);
+    assert(weather_host_commits == 1U);
+    weather_host_storage_error = true;
+    assert(weather_service_set_phone_location(true, -1, 18000) == ESP_FAIL);
+    assert(weather_service_set_phone_location(false, 0, 0) == ESP_FAIL);
+    weather_host_storage_error = false;
+    _stop();
+    assert(weather_host_cache_writes() == 0U);
+    weather_host_reset();
+    const weather_service_snapshot_t cached = {0};
+    weather_host_set_cache_load(ESP_OK, &cached);
+    assert(weather_service_init(&s_config) == ESP_OK);
+    const weather_service_snapshot_t *snapshot = NULL;
+    assert(weather_service_snapshot_acquire(&snapshot) == ESP_ERR_NOT_FOUND);
+    _connect_with_manual_refresh(1U);
+    assert(_wait_for_state(WEATHER_SERVICE_STATE_READY, 4000U));
+    assert(weather_host_phone_requests() == 10U);
+    assert(weather_service_set_phone_location(false, 0, 0) == ESP_OK);
+    assert(weather_service_set_phone_location(false, 0, 0) == ESP_OK);
+    assert(weather_host_commits == 2U);
+    assert(_wait_for_retry(WEATHER_SERVICE_STATE_LOCATING, 3U, 4000U));
+    _advance_and_wake(2400);
+    assert(_wait_for_requests(WEATHER_SERVICE_KIND_DAILY, 2U, 4000U));
+    assert(weather_host_phone_requests() == 10U);
+    _stop();
+    assert(weather_host_cache_writes() > 0U);
+}
+
+static void _test_phone_location_name_hint(void)
+{
+    assert(weather_service_set_phone_location(true, 0, 0) == ESP_OK);
+    _start();
+    weather_host_set_location("android", NULL);
+    weather_host_set_weather_location("android", "Shenzhen");
+    const unsigned before = weather_host_known_location_requests();
+    _connect_with_manual_refresh(1U);
+    assert(_wait_for_state(WEATHER_SERVICE_STATE_READY, 4000U));
+    /* Location and current have no city yet. The remaining three datasets
+       share the same key and use the name supplied by current. */
+    assert(weather_host_known_location_requests() == before + 3U);
+    const weather_service_snapshot_t *snapshot = NULL;
+    assert(weather_service_snapshot_acquire(&snapshot) == ESP_OK);
+    assert(strcmp(snapshot->location.city, "Shenzhen") == 0);
+    weather_service_snapshot_release(snapshot);
+
+    weather_host_set_now(1061);
+    assert(weather_service_request_refresh() == ESP_OK);
+    assert(_wait_for_requests(WEATHER_SERVICE_KIND_DAILY, 2U, 4000U));
+    assert(_wait_for_state(WEATHER_SERVICE_STATE_READY, 4000U));
+    assert(weather_host_location_requests() == 1U);
+    assert(weather_host_known_location_requests() == before + 7U);
+    assert(weather_service_set_phone_location(false, 0, 0) == ESP_OK);
+    _stop();
+}
+
+static void _test_phone_manual_refresh(void)
+{
+    assert(weather_service_set_phone_location(true, -1, 18000) == ESP_OK);
+    _start();
+    _connect_with_manual_refresh(1U);
+    assert(_wait_for_state(WEATHER_SERVICE_STATE_READY, 4000U));
+    unsigned waits = _wait_for_sleep(600000U, 0U);
+    const unsigned allocations = weather_host_psram_allocations();
+    assert(weather_service_notify_time_changed() == ESP_OK);
+    waits = _wait_for_sleep(600000U, waits);
+    assert(weather_host_psram_allocations() == allocations);
+
+    assert(weather_service_set_phone_location(true, 0, 0) == ESP_OK);
+    waits = _wait_for_sleep(300000U, waits);
+    assert(weather_service_request_refresh() == ESP_ERR_TIMEOUT);
+    weather_host_advance_milliseconds(61000);
+    assert(_wait_for_retry(WEATHER_SERVICE_STATE_LOCATING, 239U, 4000U));
+    assert(weather_service_notify_time_changed() == ESP_OK);
+    waits = _wait_for_sleep(239000U, waits);
+    assert(weather_host_psram_allocations() == allocations);
+    assert(weather_host_location_requests() == 1U);
+    assert(weather_service_request_refresh() == ESP_OK);
+    waits = _wait_for_sleep(600000U, waits);
+    assert(_wait_for_retry(WEATHER_SERVICE_STATE_READY, 0U, 4000U));
+    assert(weather_host_location_requests() == 2U);
+    assert(weather_host_weather_requests(WEATHER_SERVICE_KIND_DAILY) == 2U);
+    assert(weather_service_request_refresh() == ESP_ERR_TIMEOUT);
+    _advance_and_wake(239000);
+    _wait_for_sleep(361000U, waits);
+    assert(weather_host_location_requests() == 2U);
+    assert(weather_host_weather_requests(WEATHER_SERVICE_KIND_CURRENT) == 2U);
+    weather_host_set_weather_status(WEATHER_SERVICE_KIND_CURRENT, 429, 75U);
+    assert(weather_service_request_refresh() == ESP_OK);
+    assert(_wait_for_retry(WEATHER_SERVICE_STATE_RATE_LIMITED, 75U, 4000U));
+    waits = _wait_for_sleep(75000U, waits);
+    weather_host_advance_milliseconds(61000);
+    assert(weather_service_request_refresh() == ESP_ERR_TIMEOUT);
+    _advance_and_wake(14000);
+    _wait_for_sleep(286000U, waits);
+    assert(_wait_for_retry(WEATHER_SERVICE_STATE_READY, 0U, 4000U));
+    _stop();
+    assert(weather_service_set_phone_location(false, 0, 0) == ESP_OK);
+}
+
+static void _test_previous_phone_expiry(void)
+{
+    assert(weather_service_set_phone_location(true, -1, 18000) == ESP_OK);
+    _start();
+    _connect_with_manual_refresh(1U);
+    assert(_wait_for_state(WEATHER_SERVICE_STATE_READY, 4000U));
+    assert(weather_service_set_network_ready(false, 0U) == ESP_OK);
+    assert(_wait_for_state(WEATHER_SERVICE_STATE_WAITING_NETWORK, 4000U));
+    const unsigned allocations = weather_host_psram_allocations();
+    weather_host_set_wall_seconds(1061);
+    assert(weather_service_set_phone_location(true, 0, 0) == ESP_OK);
+    unsigned waits = _wait_for_sleep(21540000U, 0U);
+    const unsigned events = weather_host_event_count();
+    const unsigned commits = weather_host_commits;
+    weather_host_set_wall_seconds(1000 + 6 * 60 * 60);
+    assert(weather_service_notify_time_changed() == ESP_OK);
+    waits = _wait_for_sleep(1000U, waits);
+    const weather_service_snapshot_t *held = NULL;
+    bool previous = false;
+    assert(weather_service_display_acquire(&held, &previous) == ESP_OK);
+    assert(previous && held->current.meta.fetched_at.epoch_seconds == 1000);
+    weather_host_set_wall_seconds(1000 + 6 * 60 * 60 + 1);
+    _wait_for_sleep(WEATHER_SERVICE_WAIT_FOREVER, waits);
+    const weather_service_snapshot_t *snapshot = NULL;
+    assert(weather_service_display_acquire(&snapshot, &previous) == ESP_ERR_NOT_FOUND);
+    assert(!previous);
+    assert(weather_host_event_count() == events + 1U);
+    weather_service_event_t event;
+    assert(weather_host_last_event(&event));
+    assert(event.changed_mask == (WEATHER_SERVICE_DATA_LOCATION | WEATHER_SERVICE_DATA_CURRENT));
+    assert(event.generation == held->generation + 2U);
+    assert(weather_host_psram_allocations() == allocations);
+    assert(weather_host_commits == commits);
+    _stop();
+    assert(held->current.temperature_tenths_c == 312 && !held->current.meta.expired);
+    weather_service_snapshot_release(held);
+
+    const unsigned requests = weather_host_phone_requests();
+    _start();
+    _connect_with_manual_refresh(1U);
+    assert(_wait_for_state(WEATHER_SERVICE_STATE_READY, 4000U));
+    assert(weather_host_phone_requests() == requests + 5U);
+    assert(weather_service_set_network_ready(false, 0U) == ESP_OK);
+    assert(weather_service_set_phone_location(true, -1, 18000) == ESP_OK);
+    waits = _wait_for_sleep(21601000U, 0U);
+    weather_host_set_wall_seconds(999);
+    assert(weather_service_notify_time_changed() == ESP_OK);
+    _wait_for_sleep(WEATHER_SERVICE_WAIT_FOREVER, waits);
+    assert(weather_service_display_acquire(&snapshot, &previous) == ESP_ERR_NOT_FOUND);
+    assert(!previous);
+    _stop();
+    assert(weather_service_set_phone_location(false, 0, 0) == ESP_OK);
+}
+
+static void _test_phone_change_during_refresh(void)
+{
+    _start();
+    weather_host_block_next_location_parse();
+    assert(weather_service_set_network_ready(true, 1U) == ESP_OK);
+    assert(_wait_for_retry(WEATHER_SERVICE_STATE_LOCATING, 3U, 4000U));
+    _advance_and_wake(2400);
+    assert(weather_host_wait_location_parse_entered(4000U));
+    const unsigned before = weather_host_phone_requests();
+    assert(weather_service_set_phone_location(true, -1, 18000) == ESP_OK);
+    weather_host_release_parse();
+    assert(_wait_for_retry(WEATHER_SERVICE_STATE_LOCATING, 3U, 4000U));
+    _advance_and_wake(2400);
+    assert(_wait_for_state(WEATHER_SERVICE_STATE_READY, 4000U));
+    assert(weather_host_phone_requests() == before + 5U);
+    assert(weather_service_set_phone_location(true, 100, 200) == ESP_OK);
+    assert(weather_service_set_phone_location(true, 0, 0) == ESP_OK);
+    assert(_wait_for_retry(WEATHER_SERVICE_STATE_LOCATING, 300U, 4000U));
+    const weather_service_snapshot_t *snapshot = NULL;
+    assert(weather_service_snapshot_acquire(&snapshot) == ESP_ERR_NOT_FOUND);
+    bool previous = false;
+    assert(weather_service_display_acquire(&snapshot, &previous) == ESP_OK);
+    assert(previous && snapshot->current.meta.available);
+    weather_service_snapshot_release(snapshot);
+    assert(weather_host_phone_requests() == before + 5U);
+    _advance_and_wake(300000);
+    assert(_wait_for_requests(WEATHER_SERVICE_KIND_DAILY, 2U, 4000U));
+    assert(weather_host_phone_requests() == before + 10U);
+    assert(weather_service_display_acquire(&snapshot, &previous) == ESP_OK);
+    assert(!previous);
+    weather_service_snapshot_release(snapshot);
+    assert(weather_service_set_phone_location(true, 1, 1) == ESP_OK);
+    assert(weather_service_set_phone_location(false, 0, 0) == ESP_OK);
+    assert(weather_service_display_acquire(&snapshot, &previous) == ESP_ERR_NOT_FOUND);
+    assert(!previous);
+    _stop();
+    assert(weather_host_cache_writes() == 0U);
 }
 
 int main(void)
 {
+    _test_phone_location();
+    _test_phone_change_during_refresh();
+    _test_phone_location_name_hint();
+    _test_phone_manual_refresh();
+    _test_previous_phone_expiry();
     _test_session_location_and_manual_refresh();
     _test_location_backoff_and_success_reset();
     _test_location_manual_retry_and_old_fallback();

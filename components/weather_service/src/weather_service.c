@@ -3,6 +3,8 @@
 
 #include "weather_service.h"
 #include "weather_service_internal.h"
+#include "nv_storage.h"
+#include "nvs.h"
 
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
@@ -26,6 +28,10 @@
 
 EVENT_BUS_DEFINE_ID(WEATHER_SERVICE_MSG);
 
+#define WEATHER_PHONE_KEY "weather.point"
+#define WEATHER_PHONE_VERSION 1U
+#define WEATHER_PHONE_INTERVAL_MS INT64_C(300000)
+#define WEATHER_CMD_LOCATION (UINT32_C(1) << 6)
 #define WEATHER_CMD_NETWORK (UINT32_C(1) << 0)
 #define WEATHER_CMD_REFRESH (UINT32_C(1) << 1)
 #define WEATHER_CMD_SUSPEND (UINT32_C(1) << 2)
@@ -53,6 +59,7 @@ EVENT_BUS_DEFINE_ID(WEATHER_SERVICE_MSG);
 typedef struct weather_snapshot_node
 {
     atomic_uint references;
+    bool phone_source;
     weather_service_snapshot_t snapshot;
 } weather_snapshot_node_t;
 
@@ -75,13 +82,19 @@ typedef struct weather_service_context
     EventGroupHandle_t events;
     TaskHandle_t worker;
     weather_snapshot_node_t *current;
+    /* Owned only while switching between phone points. Never staged or cached. */
+    weather_snapshot_node_t *previous_phone;
     weather_service_status_snapshot_t status;
     uint64_t network_session;
     uint64_t location_state_session;
     uint64_t located_session;
     uint64_t pending_scope_session;
     weather_service_location_t session_location;
+    weather_phone_location_t phone;
+    int64_t next_phone_change_ms;
+    int64_t phone_due_ms;
     uint64_t cache_sequence;
+    bool cache_sequence_known;
     int64_t next_due_ms[WEATHER_SERVICE_KIND_COUNT];
     int64_t retry_due_ms[WEATHER_SERVICE_KIND_COUNT];
     int64_t account_retry_due_ms;
@@ -106,7 +119,11 @@ typedef struct weather_service_context
     bool location_auth_error;
     bool pending_scope_attempted;
     uint8_t drift_attempt;
-    int64_t expiry_due_seconds;
+    int64_t status_retry_due_ms;
+#ifdef WEATHER_SERVICE_TESTING
+    uint32_t worker_wait_ms;
+    unsigned worker_wait_count;
+#endif
 } weather_service_context_t;
 
 static weather_service_context_t s_weather;
@@ -297,7 +314,7 @@ static weather_snapshot_node_t *_weather_node_from_snapshot(
 
 static bool _weather_status_set(weather_service_state_t state,
                                 weather_service_failure_t failure,
-                                uint32_t retry_after_seconds)
+                                int64_t retry_due_ms)
 {
     if (s_weather.mutex == NULL)
     {
@@ -317,7 +334,7 @@ static bool _weather_status_set(weather_service_state_t state,
                    s_weather.status.failure != failure;
     s_weather.status.state = state;
     s_weather.status.failure = failure;
-    s_weather.status.retry_after_seconds = retry_after_seconds;
+    s_weather.status_retry_due_ms = retry_due_ms;
     s_weather.status.network_ready = s_weather.network_ready;
     if (s_weather.current != NULL)
     {
@@ -379,14 +396,15 @@ static esp_err_t _weather_swap(weather_snapshot_node_t *node,
     if (session_matches && s_weather.lifecycle_epoch == epoch &&
             !s_weather.suspended && !s_weather.stopping)
     {
-        previous = s_weather.current;
-        node->snapshot.generation = previous == NULL ? 1U :
-                                    previous->snapshot.generation + 1U;
+        previous = s_weather.current ? s_weather.current : s_weather.previous_phone;
+        s_weather.previous_phone = NULL;
+        node->snapshot.generation = s_weather.status.generation + 1U;
+        node->phone_source = s_weather.phone.version != 0U;
         s_weather.current = node;
         s_weather.status.generation = node->snapshot.generation;
         s_weather.status.available_mask = node->snapshot.available_mask;
         s_weather.status.location_reused = node->snapshot.location.reused;
-        s_weather.cache_dirty = session != 0U;
+        s_weather.cache_dirty = session != 0U && !node->phone_source;
         swapped = true;
     }
     xSemaphoreGive(s_weather.mutex);
@@ -712,7 +730,7 @@ static void _weather_schedule_internal_failure(int64_t now_ms)
     }
     s_weather.internal_retry_due_ms = _weather_deadline_after(now_ms, delay);
     if (_weather_status_set(WEATHER_SERVICE_STATE_ERROR,
-                            WEATHER_SERVICE_FAILURE_INTERNAL, delay))
+                            WEATHER_SERVICE_FAILURE_INTERNAL, s_weather.internal_retry_due_ms))
     {
         _weather_publish(0U);
     }
@@ -749,9 +767,23 @@ static const uint32_t s_weather_kind_masks[WEATHER_SERVICE_KIND_COUNT] =
     WEATHER_SERVICE_DATA_DAILY,
 };
 
-static int64_t _weather_next_expiry_seconds(
-    const weather_service_snapshot_t *snapshot, int64_t now)
+static bool _weather_expired(const weather_service_dataset_meta_t *meta,
+                             weather_service_kind_t kind, int64_t now)
 {
+    const int64_t fetched = meta->fetched_at.epoch_seconds;
+    return meta->available && (fetched <= 0 || now < fetched ||
+                               now - fetched > s_weather_maximum_age[kind]);
+}
+
+static int64_t _weather_expiry_wait_seconds_locked(int64_t now)
+{
+    const bool previous = s_weather.previous_phone != NULL;
+    const weather_snapshot_node_t *node = previous ? s_weather.previous_phone : s_weather.current;
+    if (node == NULL)
+    {
+        return INT64_MAX;
+    }
+    const weather_service_snapshot_t *snapshot = &node->snapshot;
     const weather_service_dataset_meta_t
     *metadata[WEATHER_SERVICE_KIND_COUNT] =
     {
@@ -760,23 +792,30 @@ static int64_t _weather_next_expiry_seconds(
         &snapshot->hourly.meta,
         &snapshot->daily.meta,
     };
-    int64_t next = 0;
+    int64_t wait = INT64_MAX;
+    const unsigned count = previous ? 1U : WEATHER_SERVICE_KIND_COUNT;
     for (weather_service_kind_t kind = WEATHER_SERVICE_KIND_CURRENT;
-            kind < WEATHER_SERVICE_KIND_COUNT; ++kind)
+            kind < count; ++kind)
     {
         const weather_service_dataset_meta_t *meta = metadata[kind];
-        if (!meta->available || meta->fetched_at.epoch_seconds <= 0)
+        const bool expired = _weather_expired(meta, kind, now);
+        if (previous ? expired : expired != meta->expired)
+        {
+            return 0;
+        }
+        const int64_t fetched = meta->fetched_at.epoch_seconds;
+        if (!meta->available || fetched <= 0 || now <= 0)
         {
             continue;
         }
-        const int64_t deadline = meta->fetched_at.epoch_seconds +
-                                 s_weather_maximum_age[kind] + 1;
-        if (deadline > now && (next == 0 || deadline < next))
+        const int64_t remaining = now < fetched ? fetched - now :
+                                  s_weather_maximum_age[kind] + 1 - (now - fetched);
+        if (remaining > 0 && remaining < wait)
         {
-            next = deadline;
+            wait = remaining;
         }
     }
-    return next;
+    return wait;
 }
 
 static uint32_t _weather_mark_expired(weather_service_snapshot_t *snapshot,
@@ -794,11 +833,7 @@ static uint32_t _weather_mark_expired(weather_service_snapshot_t *snapshot,
             kind < WEATHER_SERVICE_KIND_COUNT; ++kind)
     {
         weather_service_dataset_meta_t *meta = metadata[kind];
-        bool expired = meta->available &&
-                       (now <= 0 || meta->fetched_at.epoch_seconds <= 0 ||
-                        now < meta->fetched_at.epoch_seconds ||
-                        now - meta->fetched_at.epoch_seconds >
-                        s_weather_maximum_age[kind]);
+        bool expired = _weather_expired(meta, kind, now);
         if (meta->expired != expired)
         {
             meta->expired = expired;
@@ -817,6 +852,7 @@ static bool _weather_transport_retryable(esp_err_t error)
 }
 
 static esp_err_t _weather_http_admit(uint64_t session, uint64_t epoch,
+                                     weather_phone_location_t *phone,
                                      uint64_t *cancel_generation)
 {
     xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
@@ -826,6 +862,7 @@ static esp_err_t _weather_http_admit(uint64_t session, uint64_t epoch,
                     !s_weather.suspended && !s_weather.stopping;
     if (admitted)
     {
+        *phone = s_weather.phone;
         *cancel_generation = weather_service_port_cancel_generation();
     }
     xSemaphoreGive(s_weather.mutex);
@@ -847,7 +884,8 @@ static esp_err_t _weather_locate(uint64_t session, uint64_t epoch,
     for (unsigned attempt = 0U; attempt < 2U; ++attempt)
     {
         uint64_t cancel_generation = 0U;
-        result = _weather_http_admit(session, epoch, &cancel_generation);
+        weather_phone_location_t phone;
+        result = _weather_http_admit(session, epoch, &phone, &cancel_generation);
         if (result != ESP_OK)
         {
             break;
@@ -858,6 +896,7 @@ static esp_err_t _weather_locate(uint64_t session, uint64_t epoch,
                      url, s_weather.config.device_token,
                      WEATHER_LOCATION_RESPONSE_LIMIT,
                      WEATHER_LOCATION_TIMEOUT_MS, cancel_generation,
+                     phone.version ? &phone : NULL, NULL,
                      &response);
         bool retryable = _weather_transport_retryable(result) ||
                          (result == ESP_OK && response.status_code >= 500);
@@ -929,6 +968,9 @@ static bool _weather_location_equal(const weather_service_location_t *left,
                                     const weather_service_location_t *right)
 {
     return _weather_location_same_identity(left, right) &&
+           strcmp(left->city, right->city) == 0 &&
+           strcmp(left->district, right->district) == 0 &&
+           strcmp(left->region, right->region) == 0 &&
            left->acquired_at == right->acquired_at &&
            left->available == right->available &&
            left->reused == right->reused;
@@ -973,7 +1015,7 @@ static esp_err_t _weather_stage_location(weather_snapshot_node_t **staging,
 }
 
 static esp_err_t _weather_use_location_fallback(
-    weather_snapshot_node_t *staging, int64_t now, uint32_t retry_after,
+    weather_snapshot_node_t *staging, int64_t now, int64_t retry_due_ms,
     weather_service_failure_t failure)
 {
     weather_service_state_t state = WEATHER_SERVICE_STATE_ERROR;
@@ -982,7 +1024,7 @@ static esp_err_t _weather_use_location_fallback(
         staging->snapshot.location.reused = true;
         state = WEATHER_SERVICE_STATE_DEGRADED;
     }
-    if (_weather_status_set(state, failure, retry_after))
+    if (_weather_status_set(state, failure, retry_due_ms))
     {
         _weather_publish(0U);
     }
@@ -990,24 +1032,8 @@ static esp_err_t _weather_use_location_fallback(
            ESP_ERR_NOT_FOUND;
 }
 
-static esp_err_t _weather_prepare_location(weather_snapshot_node_t **staging,
-        bool force, uint64_t *cycle_session,
-        bool *location_scope_changed)
+static void _weather_start_session_locked(uint64_t session, int64_t monotonic_now_ms)
 {
-    int64_t now = weather_service_port_now_seconds();
-    int64_t monotonic_now_ms = weather_service_port_now_milliseconds();
-    *location_scope_changed = false;
-    xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
-    uint64_t session = s_weather.network_session;
-    bool ready = s_weather.network_ready && !s_weather.suspended &&
-                 !s_weather.stopping;
-    xSemaphoreGive(s_weather.mutex);
-    *cycle_session = session;
-    if (!ready)
-    {
-        return ESP_ERR_INVALID_STATE;
-    }
-    xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
     if (s_weather.location_state_session != session)
     {
         s_weather.location_state_session = session;
@@ -1020,61 +1046,23 @@ static esp_err_t _weather_prepare_location(weather_snapshot_node_t **staging,
         s_weather.location_retry_attempt = 0U;
         s_weather.location_stabilize_due_ms = monotonic_now_ms +
                                               _weather_location_stabilize_delay_ms();
-        s_weather.location_auth_error = false;
         s_weather.drift_attempt = 0U;
         LOG_D("network location session started");
     }
+}
+
+static esp_err_t _weather_prepare_location(weather_snapshot_node_t **staging,
+        uint64_t session, uint64_t epoch, bool *location_scope_changed)
+{
+    xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
     const bool located = s_weather.located_session == session;
     const bool reused_scope = s_weather.pending_scope_session == session;
-    const bool auth_error = s_weather.location_auth_error;
     const weather_service_location_t session_location = s_weather.session_location;
     xSemaphoreGive(s_weather.mutex);
     if (located)
     {
         return _weather_stage_location(staging, &session_location,
                                        reused_scope);
-    }
-    if (auth_error)
-    {
-        if (!force)
-        {
-            if (_weather_status_set(WEATHER_SERVICE_STATE_AUTH_ERROR,
-                                    WEATHER_SERVICE_FAILURE_AUTHENTICATION,
-                                    0U))
-            {
-                _weather_publish(0U);
-            }
-            return ESP_ERR_NOT_FOUND;
-        }
-        xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
-        s_weather.location_auth_error = false;
-        xSemaphoreGive(s_weather.mutex);
-    }
-    xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
-    const int64_t stabilize_due_ms = s_weather.location_stabilize_due_ms;
-    const int64_t retry_due_ms = s_weather.location_retry_due_ms;
-    xSemaphoreGive(s_weather.mutex);
-    if (!force && stabilize_due_ms > monotonic_now_ms)
-    {
-        uint64_t remaining_ms = (uint64_t)(stabilize_due_ms -
-                                           monotonic_now_ms);
-        uint32_t remaining_seconds = (uint32_t)((remaining_ms + 999U) /
-                                                1000U);
-        if (_weather_status_set(WEATHER_SERVICE_STATE_LOCATING,
-                                WEATHER_SERVICE_FAILURE_NONE,
-                                remaining_seconds))
-        {
-            _weather_publish(0U);
-        }
-        return ESP_ERR_NOT_FINISHED;
-    }
-    if (!force && retry_due_ms > monotonic_now_ms)
-    {
-        return _weather_use_location_fallback(
-                   *staging, now,
-                   _weather_deadline_remaining(
-                       retry_due_ms, monotonic_now_ms),
-                   WEATHER_SERVICE_FAILURE_LOCATION);
     }
     _weather_status_set(WEATHER_SERVICE_STATE_LOCATING,
                         WEATHER_SERVICE_FAILURE_NONE, 0U);
@@ -1083,12 +1071,22 @@ static esp_err_t _weather_prepare_location(weather_snapshot_node_t **staging,
     weather_service_location_t location = {0};
     weather_service_failure_t failure = WEATHER_SERVICE_FAILURE_LOCATION;
     xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
-    const uint64_t epoch = s_weather.lifecycle_epoch;
+    if (session == s_weather.network_session && epoch == s_weather.lifecycle_epoch)
+    {
+        s_weather.location_auth_error = false;
+        s_weather.location_stabilize_due_ms = 0;
+        s_weather.phone_due_ms = 0;
+        if (s_weather.phone.version != 0U)
+        {
+            s_weather.next_phone_change_ms = weather_service_port_now_milliseconds() +
+                                             WEATHER_PHONE_INTERVAL_MS;
+        }
+    }
     xSemaphoreGive(s_weather.mutex);
     esp_err_t result = _weather_locate(session, epoch, &location, &failure);
     _weather_record_stack("location");
-    now = weather_service_port_now_seconds();
-    monotonic_now_ms = weather_service_port_now_milliseconds();
+    const int64_t now = weather_service_port_now_seconds();
+    const int64_t monotonic_now_ms = weather_service_port_now_milliseconds();
     if (!_weather_session_active(session, epoch))
     {
         return ESP_ERR_INVALID_STATE;
@@ -1150,7 +1148,7 @@ static esp_err_t _weather_prepare_location(weather_snapshot_node_t **staging,
         }
         LOG_W("location attempt failed: %s; retry in %u seconds",
               esp_err_to_name(result), (unsigned)delay);
-        return _weather_use_location_fallback(*staging, now, delay, failure);
+        return _weather_use_location_fallback(*staging, now, s_weather.location_retry_due_ms, failure);
     }
     xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
     const bool active = s_weather.lifecycle_epoch == epoch &&
@@ -1210,18 +1208,25 @@ static weather_service_fetch_result_t _weather_fetch_once(
         return fetch;
     }
     uint64_t cancel_generation = 0U;
-    result = _weather_http_admit(session, epoch, &cancel_generation);
+    weather_phone_location_t phone;
+    result = _weather_http_admit(session, epoch, &phone, &cancel_generation);
     if (result != ESP_OK)
     {
         fetch.error = result;
         return fetch;
     }
     weather_service_http_result_t response = {0};
+    /* Skip reverse geocoding only for a named phone location. The server
+       checks the key against the independently resolved request point. */
+    const weather_service_location_t *location = &node->snapshot.location;
+    const char *known_key = phone.version && location->available &&
+                            location->city[0] && location->location_key[0]
+                            ? location->location_key : NULL;
     result = weather_service_port_http_get(
                  url, s_weather.config.device_token,
                  _weather_kind_limit(kind), WEATHER_HTTP_TIMEOUT_MS,
-                 cancel_generation,
-                 &response);
+                 cancel_generation, phone.version ? &phone : NULL,
+                 known_key, &response);
     fetch.status_code = response.status_code;
     fetch.retry_after_seconds = response.retry_after_seconds;
     if (result != ESP_OK)
@@ -1262,9 +1267,12 @@ static weather_service_fetch_result_t _weather_fetch_once(
                             !_weather_location_same_identity(
                                 &node->snapshot.location,
                                 &s_weather.session_location);
-            if (scope_drifted)
+            if (s_weather.located_session == session)
             {
                 s_weather.session_location = node->snapshot.location;
+            }
+            if (scope_drifted)
+            {
                 ++s_weather.drift_attempt;
                 if (s_weather.drift_attempt <= 1U)
                 {
@@ -1318,75 +1326,123 @@ static weather_service_fetch_result_t _weather_fetch(
     return fetch;
 }
 
-static bool _weather_kind_due(weather_service_kind_t kind, int64_t now_ms,
-                              bool force)
+static int64_t _weather_kind_due_ms(weather_service_kind_t kind, bool anchor, bool force)
 {
-    if (s_weather.account_retry_due_ms > now_ms ||
-            (!force && s_weather.retry_due_ms[kind] > now_ms))
-    {
-        return false;
-    }
     if (force)
     {
-        return true;
+        return s_weather.account_retry_due_ms;
     }
-    return s_weather.next_due_ms[kind] == 0 ||
-           s_weather.next_due_ms[kind] <= now_ms;
+    int64_t due = s_weather.next_due_ms[kind];
+    if (anchor && due != INT64_MAX)
+    {
+        due = s_weather.pending_scope_attempted ? s_weather.retry_due_ms[kind] : 0;
+    }
+    else if (s_weather.retry_due_ms[kind] > due)
+    {
+        due = s_weather.retry_due_ms[kind];
+    }
+    return due > s_weather.account_retry_due_ms ? due : s_weather.account_retry_due_ms;
 }
 
-static bool _weather_any_kind_due_locked(int64_t now_ms, bool force)
+static int64_t _weather_network_due_locked(bool force)
 {
-    if (force || s_weather.pending_scope_session != 0U)
+    if (!s_weather.network_ready)
     {
-        return true;
+        return INT64_MAX;
     }
-    if (s_weather.location_retry_due_ms != 0 &&
-            s_weather.location_retry_due_ms <= now_ms)
+    if (s_weather.location_state_session != s_weather.network_session)
     {
-        return true;
+        return 0;
     }
+    if (s_weather.located_session != s_weather.network_session)
+    {
+        if (force)
+        {
+            return 0;
+        }
+        if (s_weather.location_auth_error)
+        {
+            return INT64_MAX;
+        }
+        const int64_t due = s_weather.phone_due_ms > s_weather.location_stabilize_due_ms ?
+                            s_weather.phone_due_ms : s_weather.location_stabilize_due_ms;
+        return due > s_weather.location_retry_due_ms ? due : s_weather.location_retry_due_ms;
+    }
+    if (s_weather.pending_scope_session == s_weather.network_session)
+    {
+        return _weather_kind_due_ms(WEATHER_SERVICE_KIND_CURRENT, true, force);
+    }
+    int64_t due = INT64_MAX;
     for (weather_service_kind_t kind = WEATHER_SERVICE_KIND_CURRENT;
             kind < WEATHER_SERVICE_KIND_COUNT; ++kind)
     {
-        if (_weather_kind_due(kind, now_ms, false))
+        const int64_t next = _weather_kind_due_ms(kind, false, force);
+        if (next < due)
         {
-            return true;
+            due = next;
         }
     }
-    return false;
+    return due;
 }
 
-static bool _weather_scope_current_due(int64_t now_ms, bool fresh_scope,
-                                       bool force)
+static void _weather_idle_status(int64_t now_ms, int64_t due_ms)
 {
-    /* The account deadline is global and always wins, matching
-       _weather_kind_due. A manual force then overrides the authentication
-       freeze and the failure backoff; otherwise the authentication freeze
-       wins, and only a scope that has not been anchored yet bypasses the
-       retry backoff. */
-    if (s_weather.account_retry_due_ms > now_ms)
+    xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
+    weather_service_state_t state = s_weather.status.state;
+    weather_service_failure_t failure = s_weather.status.failure;
+    int64_t retry_due_ms = 0;
+    const bool located = s_weather.located_session == s_weather.network_session;
+    if (!located && !s_weather.location_auth_error && s_weather.location_retry_due_ms == 0)
     {
-        return false;
+        state = WEATHER_SERVICE_STATE_LOCATING;
+        failure = WEATHER_SERVICE_FAILURE_NONE;
+        retry_due_ms = due_ms;
     }
-    if (force)
+    else if (s_weather.account_retry_due_ms > now_ms)
     {
-        return true;
+        state = WEATHER_SERVICE_STATE_RATE_LIMITED;
+        failure = WEATHER_SERVICE_FAILURE_RATE_LIMITED;
+        retry_due_ms = s_weather.account_retry_due_ms;
     }
-    if (s_weather.next_due_ms[WEATHER_SERVICE_KIND_CURRENT] == INT64_MAX)
+    else if (s_weather.location_auth_error ||
+             s_weather.next_due_ms[WEATHER_SERVICE_KIND_CURRENT] == INT64_MAX)
     {
-        return false;
+        state = WEATHER_SERVICE_STATE_AUTH_ERROR;
+        failure = WEATHER_SERVICE_FAILURE_AUTHENTICATION;
     }
-    if (fresh_scope || !s_weather.pending_scope_attempted)
+    else if (!located)
     {
-        return true;
+        state = s_weather.current != NULL && s_weather.current->snapshot.location.reused ?
+                WEATHER_SERVICE_STATE_DEGRADED : WEATHER_SERVICE_STATE_ERROR;
+        failure = WEATHER_SERVICE_FAILURE_LOCATION;
+        retry_due_ms = s_weather.location_retry_due_ms;
     }
-    return s_weather.retry_due_ms[WEATHER_SERVICE_KIND_CURRENT] <= now_ms;
+    else if (state != WEATHER_SERVICE_STATE_DEGRADED)
+    {
+        state = WEATHER_SERVICE_STATE_READY;
+        failure = WEATHER_SERVICE_FAILURE_NONE;
+        for (weather_service_kind_t kind = WEATHER_SERVICE_KIND_CURRENT;
+                kind < WEATHER_SERVICE_KIND_COUNT; ++kind)
+        {
+            if (s_weather.retry_due_ms[kind] > now_ms)
+            {
+                state = WEATHER_SERVICE_STATE_DEGRADED;
+                break;
+            }
+        }
+    }
+    xSemaphoreGive(s_weather.mutex);
+    if (_weather_status_set(state, failure, retry_due_ms))
+    {
+        _weather_publish(0U);
+    }
 }
 
 static void _weather_store_cache_if_due(int64_t now_ms, bool force)
 {
     xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
-    bool due = s_weather.cache_dirty &&
+    bool due = s_weather.cache_dirty && s_weather.current != NULL &&
+               !s_weather.current->phone_source &&
                (force || s_weather.last_cache_write_ms == 0 ||
                 now_ms - s_weather.last_cache_write_ms >=
                 WEATHER_CACHE_WRITE_MIN_MS);
@@ -1395,21 +1451,32 @@ static void _weather_store_cache_if_due(int64_t now_ms, bool force)
     {
         atomic_fetch_add_explicit(&node->references, 1U, memory_order_relaxed);
     }
-    uint64_t sequence = s_weather.cache_sequence + 1U;
+    uint64_t sequence = s_weather.cache_sequence;
+    const bool sequence_known = s_weather.cache_sequence_known;
     xSemaphoreGive(s_weather.mutex);
     if (!due || node == NULL)
     {
         return;
     }
-    esp_err_t result = weather_service_cache_store(
-                           s_weather.config.cache_directory,
-                           &node->snapshot, sequence);
+    /* Phone boots skip IP cache I/O. Recover ordering before the first IP
+       write after CLEAR or an optional cache failure at startup. */
+    esp_err_t result = ESP_OK;
+    if (!sequence_known)
+    {
+        result = weather_service_cache_load(s_weather.config.cache_directory, NULL, &sequence);
+    }
+    if (result == ESP_OK || result == ESP_ERR_NOT_FOUND)
+    {
+        result = weather_service_cache_store(s_weather.config.cache_directory,
+                                             &node->snapshot, ++sequence);
+    }
     if (result == ESP_OK)
     {
         xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
+        s_weather.cache_sequence = sequence;
+        s_weather.cache_sequence_known = true;
         if (s_weather.current == node)
         {
-            s_weather.cache_sequence = sequence;
             s_weather.last_cache_write_ms = now_ms;
             s_weather.cache_dirty = false;
         }
@@ -1438,74 +1505,83 @@ static esp_err_t _weather_publish_expired_metadata(uint64_t session,
 {
     int64_t now = weather_service_port_now_seconds();
     weather_snapshot_node_t *node = NULL;
+    weather_snapshot_node_t *previous = NULL;
+    *changed_mask = 0U;
     xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
-    const bool has_current = s_weather.current != NULL;
-    if (has_current)
+    if (s_weather.lifecycle_epoch == epoch && !s_weather.suspended && !s_weather.stopping &&
+            _weather_expiry_wait_seconds_locked(now) == 0)
     {
-        node = _weather_node_new(&s_weather.current->snapshot);
+        previous = s_weather.previous_phone;
+        if (previous != NULL)
+        {
+            s_weather.previous_phone = NULL;
+            ++s_weather.status.generation;
+            *changed_mask = WEATHER_SERVICE_DATA_LOCATION | WEATHER_SERVICE_DATA_CURRENT;
+        }
+        else
+        {
+            node = _weather_node_new(&s_weather.current->snapshot);
+        }
+    }
+    else
+    {
+        xSemaphoreGive(s_weather.mutex);
+        return ESP_OK;
     }
     xSemaphoreGive(s_weather.mutex);
+    if (previous != NULL)
+    {
+        _weather_node_release(previous);
+        _weather_publish(*changed_mask);
+        return ESP_OK;
+    }
     if (node == NULL)
     {
-        *changed_mask = 0U;
-        return has_current ? ESP_ERR_NO_MEM : ESP_OK;
+        return ESP_ERR_NO_MEM;
     }
-    uint32_t changed = _weather_mark_expired(&node->snapshot, now);
-    const int64_t next_due = _weather_next_expiry_seconds(&node->snapshot,
-        now);
-    esp_err_t result = ESP_OK;
-    if (changed != 0U)
-    {
-        result = _weather_swap(node, changed, session, epoch);
-        node = NULL;
-    }
-    _weather_node_release(node);
-    xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
-    s_weather.expiry_due_seconds = next_due;
-    xSemaphoreGive(s_weather.mutex);
-    *changed_mask = changed;
-    return result;
+    *changed_mask = _weather_mark_expired(&node->snapshot, now);
+    return _weather_swap(node, *changed_mask, session, epoch);
 }
 
 static uint32_t _weather_worker_wait_ms(void)
 {
     xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
-    const bool active = s_weather.config.configured &&
-                        !s_weather.suspended && !s_weather.stopping;
-    const int64_t expiry_due = s_weather.expiry_due_seconds;
-    const int64_t internal_retry_due_ms = s_weather.internal_retry_due_ms;
+    int64_t wait_ms = INT64_MAX;
+    if (s_weather.config.configured && !s_weather.suspended && !s_weather.stopping)
+    {
+        const int64_t now_ms = weather_service_port_now_milliseconds();
+        const int64_t expiry = _weather_expiry_wait_seconds_locked(weather_service_port_now_seconds());
+        const int64_t due = _weather_network_due_locked(s_weather.force_refresh);
+        if (due != INT64_MAX)
+        {
+            wait_ms = due - now_ms;
+        }
+        if (s_weather.status.state == WEATHER_SERVICE_STATE_RATE_LIMITED &&
+                s_weather.account_retry_due_ms - now_ms < wait_ms)
+        {
+            wait_ms = s_weather.account_retry_due_ms - now_ms;
+        }
+        const bool backing_off = s_weather.internal_retry_due_ms > now_ms && !s_weather.force_refresh;
+        if (backing_off)
+        {
+            wait_ms = s_weather.internal_retry_due_ms - now_ms;
+        }
+        if ((!backing_off || s_weather.previous_phone != NULL) &&
+                expiry <= INT64_MAX / 1000 && expiry * 1000 < wait_ms)
+        {
+            wait_ms = expiry * 1000;
+        }
+    }
     xSemaphoreGive(s_weather.mutex);
-    if (!active)
+    if (wait_ms == INT64_MAX)
     {
         return WEATHER_SERVICE_WAIT_FOREVER;
     }
-    const int64_t now = weather_service_port_now_seconds();
-    const int64_t monotonic_now_ms =
-        weather_service_port_now_milliseconds();
-    uint64_t wait_ms = 1000U;
-    if (internal_retry_due_ms > monotonic_now_ms)
+    if (wait_ms >= WEATHER_SERVICE_WAIT_FOREVER)
     {
-        wait_ms = (uint64_t)(internal_retry_due_ms - monotonic_now_ms);
+        return WEATHER_SERVICE_WAIT_FOREVER - 1U;
     }
-    if (expiry_due > 0 && now >= expiry_due)
-    {
-        if (internal_retry_due_ms <= monotonic_now_ms)
-        {
-            return 1U;
-        }
-        return wait_ms > 0U ? (uint32_t)wait_ms : 1U;
-    }
-    if (expiry_due > 0 && now > 0)
-    {
-        const uint64_t seconds = (uint64_t)(expiry_due - now);
-        const uint64_t expiry_ms = seconds > UINT64_MAX / 1000U ?
-                                   UINT64_MAX : seconds * 1000U;
-        if (expiry_ms < wait_ms)
-        {
-            wait_ms = expiry_ms;
-        }
-    }
-    return wait_ms > 0U ? (uint32_t)wait_ms : 1U;
+    return wait_ms > 0 ? (uint32_t)wait_ms : 1U;
 }
 
 static void _weather_force_restore(bool force)
@@ -1526,13 +1602,15 @@ static void _weather_run_cycle(bool force, uint64_t epoch)
 {
     int64_t wall_now = weather_service_port_now_seconds();
     int64_t monotonic_now_ms = weather_service_port_now_milliseconds();
-    weather_service_state_t previous_state;
-    weather_service_failure_t previous_failure;
     xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
-    previous_state = s_weather.status.state;
-    previous_failure = s_weather.status.failure;
-    const bool active = !s_weather.suspended && !s_weather.stopping &&
+    const bool active = s_weather.network_ready && !s_weather.suspended && !s_weather.stopping &&
                         s_weather.lifecycle_epoch == epoch;
+    const uint64_t cycle_session = s_weather.network_session;
+    if (active)
+    {
+        _weather_start_session_locked(cycle_session, monotonic_now_ms);
+    }
+    const int64_t due_ms = _weather_network_due_locked(force);
     xSemaphoreGive(s_weather.mutex);
     if (!active)
     {
@@ -1540,30 +1618,18 @@ static void _weather_run_cycle(bool force, uint64_t epoch)
     }
     if (!force && s_weather.internal_retry_due_ms > monotonic_now_ms)
     {
-        uint32_t remaining = _weather_deadline_remaining(
-                                 s_weather.internal_retry_due_ms,
-                                 monotonic_now_ms);
         if (_weather_status_set(WEATHER_SERVICE_STATE_ERROR,
-                                WEATHER_SERVICE_FAILURE_INTERNAL, remaining))
+                                WEATHER_SERVICE_FAILURE_INTERNAL, s_weather.internal_retry_due_ms))
         {
             _weather_publish(0U);
         }
         return;
     }
-    if (!force)
+    if (due_ms > monotonic_now_ms)
     {
-        xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
-        const bool can_skip = s_weather.current != NULL &&
-                              s_weather.current->snapshot.location.available &&
-                              s_weather.located_session != 0U &&
-                              s_weather.network_session == s_weather.located_session &&
-                              !_weather_any_kind_due_locked(monotonic_now_ms,
-                                  false);
-        xSemaphoreGive(s_weather.mutex);
-        if (can_skip)
-        {
-            return;
-        }
+        _weather_force_consume(force);
+        _weather_idle_status(monotonic_now_ms, due_ms);
+        return;
     }
     weather_snapshot_node_t *staging = _weather_clone_current();
     if (staging == NULL)
@@ -1572,10 +1638,9 @@ static void _weather_run_cycle(bool force, uint64_t epoch)
         _weather_schedule_internal_failure(monotonic_now_ms);
         return;
     }
-    uint64_t cycle_session = 0U;
     bool location_scope_changed = false;
     esp_err_t location_result = _weather_prepare_location(
-                                    &staging, force, &cycle_session,
+                                    &staging, cycle_session, epoch,
                                     &location_scope_changed);
     if (location_result != ESP_OK)
     {
@@ -1679,113 +1744,13 @@ static void _weather_run_cycle(bool force, uint64_t epoch)
         return;
     }
     bool refresh_all_for_location = new_location;
-    bool any_due = false;
-    if (new_location)
+    monotonic_now_ms = weather_service_port_now_milliseconds();
+    if (new_location && _weather_kind_due_ms(WEATHER_SERVICE_KIND_CURRENT, true, force) >
+            monotonic_now_ms)
     {
-        /* A fresh session scope must refresh current immediately. A scope
-           left pending by a failed anchor fetch or by a drifted weather
-           echo must respect the account deadline, the authentication
-           freeze, and the failure backoff instead of polling every worker
-           tick; the previous location's refresh deadline must not block it.
-           The account deadline always wins; a manual force only bypasses
-           the authentication freeze and the kind retry backoff. */
-        any_due = _weather_scope_current_due(monotonic_now_ms,
-                                             location_scope_changed, force);
-    }
-    else
-    {
-        for (weather_service_kind_t kind = WEATHER_SERVICE_KIND_CURRENT;
-                kind < WEATHER_SERVICE_KIND_COUNT; ++kind)
-        {
-            if (_weather_kind_due(kind, monotonic_now_ms, force))
-            {
-                any_due = true;
-                break;
-            }
-        }
-    }
-    if (!any_due)
-    {
-        if (force && s_weather.account_retry_due_ms > monotonic_now_ms)
-        {
-            _weather_force_consume(true);
-        }
-        weather_service_state_t idle_state =
-            staging->snapshot.location.reused ?
-            WEATHER_SERVICE_STATE_DEGRADED : WEATHER_SERVICE_STATE_READY;
-        weather_service_failure_t idle_failure =
-            staging->snapshot.location.reused ?
-            WEATHER_SERVICE_FAILURE_LOCATION : WEATHER_SERVICE_FAILURE_NONE;
-        uint32_t idle_retry_after = 0U;
-        if (staging->snapshot.location.reused &&
-                s_weather.location_retry_due_ms > monotonic_now_ms)
-        {
-            idle_retry_after = _weather_deadline_remaining(
-                                   s_weather.location_retry_due_ms,
-                                   monotonic_now_ms);
-        }
-        xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
-        const int64_t account_retry_due_ms = s_weather.account_retry_due_ms;
-        const bool idle_auth_error = s_weather.location_auth_error;
-        const bool current_frozen =
-            s_weather.next_due_ms[WEATHER_SERVICE_KIND_CURRENT] == INT64_MAX;
-        xSemaphoreGive(s_weather.mutex);
-        if (account_retry_due_ms > monotonic_now_ms)
-        {
-            idle_state = WEATHER_SERVICE_STATE_RATE_LIMITED;
-            idle_failure = WEATHER_SERVICE_FAILURE_RATE_LIMITED;
-            idle_retry_after = _weather_deadline_remaining(
-                                   account_retry_due_ms,
-                                   monotonic_now_ms);
-        }
-        else if (idle_auth_error || current_frozen || previous_state ==
-                 WEATHER_SERVICE_STATE_AUTH_ERROR)
-        {
-            /* The authentication freeze is authoritative even when an
-               intervening cycle (such as the locating state of a new
-               session) overwrote the published status. */
-            idle_state = WEATHER_SERVICE_STATE_AUTH_ERROR;
-            idle_failure = WEATHER_SERVICE_FAILURE_AUTHENTICATION;
-            idle_retry_after = 0U;
-        }
-        else
-        {
-            for (weather_service_kind_t kind = WEATHER_SERVICE_KIND_CURRENT;
-                    kind < WEATHER_SERVICE_KIND_COUNT; ++kind)
-            {
-                if (s_weather.retry_due_ms[kind] > monotonic_now_ms)
-                {
-                    idle_state = WEATHER_SERVICE_STATE_DEGRADED;
-                    idle_failure = previous_failure;
-                    break;
-                }
-            }
-        }
+        _weather_force_consume(force);
         _weather_node_release(staging);
-        uint32_t expired_changed = 0U;
-        if (s_weather.pending_scope_session == cycle_session)
-        {
-            /* The idle branch is the only path a frozen or backoff-limited
-               pending scope reaches; keep the retained snapshot's staleness
-               metadata current there as well. */
-            esp_err_t expired_result = _weather_publish_expired_metadata(
-                                           cycle_session, epoch,
-                                           &expired_changed);
-            if (expired_result == ESP_ERR_NO_MEM)
-            {
-                _weather_schedule_internal_failure(monotonic_now_ms);
-                return;
-            }
-            if (expired_result != ESP_OK)
-            {
-                _weather_force_restore(force);
-                return;
-            }
-        }
-        if (_weather_status_set(idle_state, idle_failure, idle_retry_after))
-        {
-            _weather_publish(expired_changed);
-        }
+        _weather_idle_status(monotonic_now_ms, 0);
         return;
     }
     _weather_force_consume(force);
@@ -1817,13 +1782,11 @@ static void _weather_run_cycle(bool force, uint64_t epoch)
     weather_service_failure_t final_failure =
         staging->snapshot.location.reused ? WEATHER_SERVICE_FAILURE_LOCATION :
         WEATHER_SERVICE_FAILURE_NONE;
-    uint32_t final_retry_after = 0U;
+    int64_t final_retry_due_ms = 0;
     if (staging->snapshot.location.reused &&
             s_weather.location_retry_due_ms > monotonic_now_ms)
     {
-        final_retry_after = _weather_deadline_remaining(
-                                s_weather.location_retry_due_ms,
-                                monotonic_now_ms);
+        final_retry_due_ms = s_weather.location_retry_due_ms;
     }
     for (weather_service_kind_t kind = WEATHER_SERVICE_KIND_CURRENT;
             kind < WEATHER_SERVICE_KIND_COUNT; ++kind)
@@ -1838,29 +1801,7 @@ static void _weather_run_cycle(bool force, uint64_t epoch)
             continue;
         }
         monotonic_now_ms = weather_service_port_now_milliseconds();
-        bool due = false;
-        if (refresh_all_for_location &&
-                kind == WEATHER_SERVICE_KIND_CURRENT)
-        {
-            /* The scope-anchor current fetch bypasses the previous
-               location's refresh deadline but honors account limiting,
-               the authentication freeze, and the failure backoff; the
-               account deadline always wins, while a manual force only
-               bypasses the freeze and the retry backoff. */
-            due = _weather_scope_current_due(monotonic_now_ms,
-                                             location_scope_changed, force);
-        }
-        else if (refresh_all_for_location)
-        {
-            /* Non-current kinds are deferred until the anchor succeeds and
-               then bypass their own due state inside the scope cycle. */
-            due = true;
-        }
-        else
-        {
-            due = _weather_kind_due(kind, monotonic_now_ms, force);
-        }
-        if (!due)
+        if (!refresh_all_for_location && _weather_kind_due_ms(kind, false, force) > monotonic_now_ms)
         {
             continue;
         }
@@ -2008,18 +1949,18 @@ static void _weather_run_cycle(bool force, uint64_t epoch)
                                         60U : fetch.retry_after_seconds;
             final_state = WEATHER_SERVICE_STATE_RATE_LIMITED;
             final_failure = failure;
-            final_retry_after = fetch.retry_after_seconds;
             xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
             s_weather.account_retry_due_ms = _weather_deadline_after(
                                                  monotonic_now_ms,
                                                  fetch.retry_after_seconds);
+            final_retry_due_ms = s_weather.account_retry_due_ms;
             xSemaphoreGive(s_weather.mutex);
         }
         else
         {
             final_state = WEATHER_SERVICE_STATE_DEGRADED;
             final_failure = failure;
-            final_retry_after = 0U;
+            final_retry_due_ms = 0;
         }
         if (failure == WEATHER_SERVICE_FAILURE_INTERNAL)
         {
@@ -2032,7 +1973,8 @@ static void _weather_run_cycle(bool force, uint64_t epoch)
             _weather_schedule_failure(kind, monotonic_now_ms,
                                       fetch.retry_after_seconds);
         }
-        if (failure == WEATHER_SERVICE_FAILURE_RATE_LIMITED ||
+        if (failure == WEATHER_SERVICE_FAILURE_INTERNAL ||
+                failure == WEATHER_SERVICE_FAILURE_RATE_LIMITED ||
                 fetch.scope_drifted ||
                 (new_location && kind == WEATHER_SERVICE_KIND_CURRENT))
         {
@@ -2090,7 +2032,7 @@ static void _weather_run_cycle(bool force, uint64_t epoch)
             LOG_I("weather update completed");
         }
     }
-    if (_weather_status_set(final_state, final_failure, final_retry_after))
+    if (_weather_status_set(final_state, final_failure, final_retry_due_ms))
     {
         _weather_publish(expired_changed);
     }
@@ -2102,13 +2044,14 @@ static void _weather_worker(void *context)
     uint32_t command = 0U;
     while (true)
     {
-        xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
-        const uint64_t epoch = s_weather.lifecycle_epoch;
-        xSemaphoreGive(s_weather.mutex);
         const uint32_t wait_ms = _weather_worker_wait_ms();
-        const TickType_t wait_ticks = wait_ms == WEATHER_SERVICE_WAIT_FOREVER ?
-                                      portMAX_DELAY : pdMS_TO_TICKS(wait_ms);
-        (void)xTaskNotifyWait(0U, UINT32_MAX, &command, wait_ticks);
+#ifdef WEATHER_SERVICE_TESTING
+        xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
+        s_weather.worker_wait_ms = wait_ms;
+        ++s_weather.worker_wait_count;
+        xSemaphoreGive(s_weather.mutex);
+#endif
+        (void)xTaskNotifyWait(0U, UINT32_MAX, &command, _weather_timeout_ticks(wait_ms));
         if ((command & WEATHER_CMD_STOP) != 0U)
         {
             break;
@@ -2118,26 +2061,31 @@ static void _weather_worker(void *context)
             xEventGroupSetBits(s_weather.events, WEATHER_EVENT_PAUSED);
         }
         xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
+        const uint64_t epoch = s_weather.lifecycle_epoch;
         bool suspended = s_weather.suspended;
+        const bool configured = s_weather.config.configured;
+        const bool network_ready = s_weather.network_ready;
+        const bool force = s_weather.force_refresh;
+        const bool defer_expiry = !force && s_weather.previous_phone == NULL &&
+                                  s_weather.internal_retry_due_ms > weather_service_port_now_milliseconds();
         xSemaphoreGive(s_weather.mutex);
         if (suspended)
         {
             command = 0U;
             continue;
         }
-        bool configured;
-        bool network_ready;
-        bool force;
-        xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
-        configured = s_weather.config.configured;
-        network_ready = s_weather.network_ready;
-        force = s_weather.force_refresh;
-        xSemaphoreGive(s_weather.mutex);
+        if ((command & WEATHER_CMD_LOCATION) != 0U)
+        {
+            _weather_publish(WEATHER_SERVICE_DATA_LOCATION | WEATHER_SERVICE_DATA_CURRENT |
+                             WEATHER_SERVICE_DATA_ALERTS | WEATHER_SERVICE_DATA_HOURLY |
+                             WEATHER_SERVICE_DATA_DAILY);
+        }
         uint32_t expired_changed = 0U;
-        const esp_err_t expired_result = _weather_publish_expired_metadata(
+        const esp_err_t expired_result = defer_expiry ? ESP_OK : _weather_publish_expired_metadata(
                                              0U, epoch, &expired_changed);
         if (expired_result == ESP_ERR_NO_MEM)
         {
+            _weather_force_consume(force);
             _weather_schedule_internal_failure(
                 weather_service_port_now_milliseconds());
             command = 0U;
@@ -2173,6 +2121,120 @@ static void _weather_worker(void *context)
     _weather_store_cache_if_due(weather_service_port_now_milliseconds(), true);
     xEventGroupSetBits(s_weather.events, WEATHER_EVENT_STOPPED);
     vTaskDeleteWithCaps(NULL);
+}
+
+static bool _weather_phone_valid(const weather_phone_location_t *phone)
+{
+    return phone->version == WEATHER_PHONE_VERSION &&
+           phone->latitude_e2 >= -9000 && phone->latitude_e2 <= 9000 &&
+           phone->longitude_e2 >= -18000 && phone->longitude_e2 <= 18000;
+}
+
+static esp_err_t _weather_phone_load(weather_phone_location_t *phone)
+{
+    size_t size = sizeof(*phone);
+    esp_err_t result = nv_storage_get_blob(WEATHER_PHONE_KEY, phone, &size);
+    if (result == ESP_ERR_NVS_NOT_FOUND)
+    {
+        *phone = (weather_phone_location_t)
+        {
+            0
+        };
+        return ESP_OK;
+    }
+    if (result == ESP_OK && (size != sizeof(*phone) || !_weather_phone_valid(phone)))
+    {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    return result;
+}
+
+esp_err_t weather_service_set_phone_location(bool set, int16_t latitude_e2,
+        int16_t longitude_e2)
+{
+    const weather_phone_location_t point = set ? (weather_phone_location_t)
+    {
+        .version = WEATHER_PHONE_VERSION,
+        .latitude_e2 = latitude_e2,
+        .longitude_e2 = longitude_e2,
+} :
+    (weather_phone_location_t)
+    {
+        0
+    };
+    if (set && !_weather_phone_valid(&point))
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    /* One lifecycle lock orders pre-start writes, restore, live changes and teardown. */
+    SemaphoreHandle_t lock = _weather_lifecycle_mutex_get();
+    if (lock == NULL || xSemaphoreTake(lock, portMAX_DELAY) != pdTRUE)
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+    weather_phone_location_t saved = {0};
+    esp_err_t result = ESP_OK;
+    if (!set)
+    {
+        result = nv_storage_erase_key(WEATHER_PHONE_KEY);
+        if (result == ESP_ERR_NVS_NOT_FOUND)
+        {
+            result = ESP_OK;
+        }
+    }
+    else
+    {
+        result = _weather_phone_load(&saved);
+        if (result == ESP_ERR_INVALID_RESPONSE || result == ESP_ERR_NVS_INVALID_LENGTH ||
+                (result == ESP_OK && memcmp(&point, &saved, sizeof(point)) != 0))
+        {
+            result = nv_storage_set_blob(WEATHER_PHONE_KEY, &point, sizeof(point));
+        }
+    }
+    weather_snapshot_node_t *previous = NULL;
+    if (result == ESP_OK && _weather_lifecycle_state_get() == WEATHER_LIFECYCLE_READY)
+    {
+        xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
+        bool changed = memcmp(&s_weather.phone, &point, sizeof(point)) != 0;
+        if (changed)
+        {
+            s_weather.phone_due_ms = set && s_weather.phone.version ?
+                                     s_weather.next_phone_change_ms : 0;
+            s_weather.phone = point;
+            ++s_weather.network_session;
+            ++s_weather.lifecycle_epoch;
+            if (set && s_weather.current != NULL && s_weather.current->phone_source &&
+                    s_weather.current->snapshot.current.meta.available &&
+                    !_weather_expired(&s_weather.current->snapshot.current.meta,
+                                      WEATHER_SERVICE_KIND_CURRENT, weather_service_port_now_seconds()))
+            {
+                s_weather.previous_phone = s_weather.current;
+            }
+            else if (!set || s_weather.current != NULL)
+            {
+                previous = s_weather.current ? s_weather.current : s_weather.previous_phone;
+                s_weather.previous_phone = NULL;
+            }
+            s_weather.current = NULL;
+            s_weather.cache_dirty = false;
+            ++s_weather.status.generation;
+            s_weather.status.available_mask = 0U;
+            s_weather.status.location_reused = false;
+            s_weather.session_location = (weather_service_location_t)
+            {
+                0
+            };
+        }
+        xSemaphoreGive(s_weather.mutex);
+        if (changed)
+        {
+            weather_service_port_cancel();
+            xTaskNotify(s_weather.worker, WEATHER_CMD_LOCATION, eSetBits);
+        }
+    }
+    xSemaphoreGive(lock);
+    _weather_node_release(previous);
+    return result;
 }
 
 esp_err_t weather_service_init(const weather_service_config_t *config)
@@ -2230,24 +2292,28 @@ esp_err_t weather_service_init(const weather_service_config_t *config)
                             .initialized = true,
                             .configured = copied.configured,
     };
-    if (copied.configured)
+    weather_phone_location_t restored = {0};
+    const esp_err_t restore_result = _weather_phone_load(&restored);
+    if (restore_result == ESP_OK)
+    {
+        s_weather.phone = restored;
+    }
+    else
+    {
+        LOG_W("weather point unavailable: %s", esp_err_to_name(restore_result));
+    }
+    if (copied.configured && !s_weather.phone.version)
     {
         weather_snapshot_node_t *cached = _weather_node_new(NULL);
-        if (cached == NULL)
+        const esp_err_t load = cached == NULL ? ESP_ERR_NO_MEM :
+                               weather_service_cache_load(copied.cache_directory, &cached->snapshot,
+                                   &s_weather.cache_sequence);
+        s_weather.cache_sequence_known = load == ESP_OK || load == ESP_ERR_NOT_FOUND;
+        if (load == ESP_OK)
         {
-            result = ESP_ERR_NO_MEM;
-            goto cleanup;
-        }
-        uint64_t sequence = 0U;
-        result = weather_service_cache_load(copied.cache_directory,
-                                            &cached->snapshot, &sequence);
-        if (result == ESP_OK)
-        {
-            _weather_mark_expired(&cached->snapshot,
-                                  weather_service_port_now_seconds());
+            _weather_mark_expired(&cached->snapshot, weather_service_port_now_seconds());
             cached->snapshot.location.reused = true;
             s_weather.current = cached;
-            s_weather.cache_sequence = sequence;
             s_weather.status.generation = cached->snapshot.generation;
             s_weather.status.available_mask = cached->snapshot.available_mask;
             s_weather.status.location_reused = true;
@@ -2255,13 +2321,10 @@ esp_err_t weather_service_init(const weather_service_config_t *config)
         else
         {
             _weather_node_release(cached);
-            if (result == ESP_ERR_NO_MEM || result == ESP_FAIL)
+            if (load != ESP_ERR_NOT_FOUND)
             {
-                LOG_W("cache load failed: %s", esp_err_to_name(result));
-                goto cleanup;
+                LOG_W("IP cache unavailable: %s", esp_err_to_name(load));
             }
-            LOG_D("weather cache not loaded: %s", esp_err_to_name(result));
-            result = ESP_OK;
         }
     }
     atomic_store_explicit(&s_weather.initialized, true, memory_order_release);
@@ -2363,6 +2426,8 @@ esp_err_t weather_service_deinit(uint32_t timeout_ms)
     weather_snapshot_node_t *current = s_weather.current;
     s_weather.current = NULL;
     _weather_node_release(current);
+    _weather_node_release(s_weather.previous_phone);
+    s_weather.previous_phone = NULL;
     vEventGroupDelete(s_weather.events);
     vSemaphoreDelete(s_weather.mutex);
     memset(s_weather.config.device_token, 0,
@@ -2445,6 +2510,7 @@ esp_err_t weather_service_set_network_ready(bool ready,
                   s_weather.ipv4_address != ipv4_address))
     {
         ++s_weather.network_session;
+        s_weather.location_auth_error = false;
         notify = true;
         cancel = s_weather.network_ready;
     }
@@ -2516,6 +2582,8 @@ esp_err_t weather_service_get_status(
     }
     xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
     *status = s_weather.status;
+    status->retry_after_seconds = _weather_deadline_remaining(
+                                      s_weather.status_retry_due_ms, weather_service_port_now_milliseconds());
     xSemaphoreGive(s_weather.mutex);
     _weather_lifecycle_leave();
     return ESP_OK;
@@ -2523,6 +2591,12 @@ esp_err_t weather_service_get_status(
 
 esp_err_t weather_service_snapshot_acquire(
     const weather_service_snapshot_t **snapshot)
+{
+    return weather_service_display_acquire(snapshot, NULL);
+}
+
+esp_err_t weather_service_display_acquire(
+    const weather_service_snapshot_t **snapshot, bool *previous_location)
 {
     if (snapshot == NULL)
     {
@@ -2534,6 +2608,16 @@ esp_err_t weather_service_snapshot_acquire(
     }
     xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
     weather_snapshot_node_t *node = s_weather.current;
+    if (previous_location != NULL)
+    {
+        *previous_location = s_weather.previous_phone != NULL &&
+                             !_weather_expired(&s_weather.previous_phone->snapshot.current.meta,
+                                               WEATHER_SERVICE_KIND_CURRENT, weather_service_port_now_seconds());
+        if (*previous_location)
+        {
+            node = s_weather.previous_phone;
+        }
+    }
     if (node != NULL)
     {
         atomic_fetch_add_explicit(&node->references, 1U, memory_order_relaxed);
@@ -2603,6 +2687,8 @@ bool weather_service_test_get_cycle_state(
         .retry_due_ms = retry_due_ms,
         .cache_dirty = s_weather.cache_dirty,
         .last_cache_write_ms = s_weather.last_cache_write_ms,
+        .worker_wait_ms = s_weather.worker_wait_ms,
+        .worker_wait_count = s_weather.worker_wait_count,
     };
     xSemaphoreGive(s_weather.mutex);
     return true;

@@ -8,6 +8,7 @@
 #include "freertos/task.h"
 
 #include "ble_link_service.h"
+#include "ble_runtime.h"
 #include "ble_link_session.h"
 #include "ble_runtime_test_hooks.h"
 #include "ble_gap_manager.h"
@@ -62,11 +63,8 @@ static void _wake(void *arg)
 }
 
 static esp_err_t _output(const uint8_t *value, size_t len,
-                         ble_link_service_tx_channel_t channel, bool is_last,
                          const ble_link_operation_identity_t *identity, void *arg)
 {
-    (void)channel;
-    (void)is_last;
     (void)arg;
     TEST_ASSERT_TRUE(identity != NULL);
     TEST_ASSERT_EQUAL(0U, identity->token);
@@ -128,15 +126,10 @@ static ble_link_service_facts_t _facts(void)
     ble_link_service_facts_t facts;
 
     memset(&facts, 0, sizeof(facts));
-    facts.active_boot_id = BOOT_ID;
     facts.connection_generation = 1U;
     facts.preferred_att_mtu = DEVICE_LINK_V1_REQUIRED_ATT_MTU;
-    facts.conn_handle = 7U;
     facts.encrypted = true;
     facts.secure_connections_bond_verified = true;
-    facts.identity_known = true;
-    facts.secure_connections_bond_verified = true;
-    facts.pairing_window_open = true;
     return facts;
 }
 
@@ -182,10 +175,9 @@ static void _reset(void)
     s_wake_calls = 0U;
     ble_link_session_init(BOOT_ID);
     s_session_generation = 0U;
-    ble_link_service_init(BOOT_ID, _output, NULL, NULL, 0U);
+    ble_link_service_init(_output, NULL);
     ble_link_service_set_v1_ops(&ops, NULL);
     ble_link_service_set_worker_wake(_wake, NULL);
-    ble_link_service_set_pairing_window(true);
     _connect(1U, 7U);
     ble_link_service_set_transport_admitted(1U, 7U, true);
 }
@@ -202,7 +194,7 @@ static void _execute_write(const uint8_t *value, size_t len)
     const ble_link_service_facts_t facts = _facts();
 
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_accept(
-                          &facts, BLE_LINK_SERVICE_RX_SESSION, value, len,
+                          &facts, value, len,
                           &work));
     TEST_ASSERT_TRUE(work != NULL);
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_execute(work));
@@ -222,6 +214,40 @@ static void test_get_info_response(void)
     TEST_ASSERT_EQUAL(DEVICE_LINK_V1_GET_INFO | DEVICE_LINK_V1_RESPONSE_MASK,
                       s_tx[0]);
     TEST_ASSERT_EQUAL(0x01U, s_tx[1]);
+}
+
+static esp_err_t _persist_location(bool set, int16_t latitude, int16_t longitude)
+{
+    if (set)
+    {
+        TEST_ASSERT_EQUAL(-1, latitude);
+        TEST_ASSERT_EQUAL(256, longitude);
+        return ESP_OK;
+    }
+    return ESP_FAIL;
+}
+
+static void test_location_during_scan(void)
+{
+    const uint8_t scan[] = {3, 1};
+    const uint8_t set[] = {10, 2, 255, 255, 0, 1};
+    const uint8_t clear[] = {11, 3};
+    _reset();
+    _execute_write(set, sizeof(set));
+    TEST_ASSERT_EQUAL(DEVICE_LINK_V1_STATUS_UNAVAILABLE, s_tx[2]);
+    _execute_write(scan, sizeof(scan));
+    ble_runtime_set_weather_location_handler(_persist_location);
+    _execute_write(set, sizeof(set));
+    TEST_ASSERT_EQUAL(3U, s_tx_len);
+    TEST_ASSERT_EQUAL(0x8a, s_tx[0]);
+    TEST_ASSERT_EQUAL(2U, s_tx[1]);
+    TEST_ASSERT_EQUAL(DEVICE_LINK_V1_STATUS_OK, s_tx[2]);
+    _execute_write(clear, sizeof(clear));
+    TEST_ASSERT_EQUAL(0x8b, s_tx[0]);
+    TEST_ASSERT_EQUAL(DEVICE_LINK_V1_STATUS_STORAGE, s_tx[2]);
+    TEST_ASSERT_EQUAL(1U, s_submit_calls);
+    TEST_ASSERT_EQUAL(ESP_FAIL, ble_link_service_clear_bound_location());
+    ble_runtime_set_weather_location_handler(NULL);
 }
 
 static void test_scan_occupies_slot_until_ack(void)
@@ -393,8 +419,7 @@ static void test_scan_without_owner_returns_internal(void)
     s_output_result = ESP_OK;
     ble_link_session_init(BOOT_ID);
     s_session_generation = 0U;
-    ble_link_service_init(BOOT_ID, _output, NULL, NULL, 0U);
-    ble_link_service_set_pairing_window(true);
+    ble_link_service_init(_output, NULL);
     _connect(1U, 7U);
     ble_link_service_set_transport_admitted(1U, 7U, true);
     _execute_write(scan, sizeof(scan));
@@ -416,7 +441,7 @@ static void test_execute_output_failure_unblocks_writes(void)
     _reset();
     s_output_result = ESP_ERR_INVALID_STATE;
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_accept(
-                          &facts, BLE_LINK_SERVICE_RX_SESSION, scan,
+                          &facts, scan,
                           sizeof(scan), &work));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, ble_link_service_execute(work));
     ble_link_service_release_work(work);
@@ -431,7 +456,7 @@ static void test_execute_rechecks_transport_admission(void)
 
     _reset();
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_accept(
-                          &facts, BLE_LINK_SERVICE_RX_SESSION, scan,
+                          &facts, scan,
                           sizeof(scan), &work));
     ble_link_service_set_transport_admitted(1U, 7U, false);
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE,
@@ -451,7 +476,7 @@ static void test_stale_transport_update_is_ignored(void)
     ble_link_service_set_transport_admitted(2U, 7U, false);
     ble_link_service_set_transport_admitted(1U, 8U, false);
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_accept(
-                          &facts, BLE_LINK_SERVICE_RX_SESSION, scan,
+                          &facts, scan,
                           sizeof(scan), &work));
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_execute(work));
     TEST_ASSERT_EQUAL(1U, s_submit_calls);
@@ -486,6 +511,9 @@ static void test_submit_failure_returns_internal_without_slot(void)
     const uint8_t query[] = { DEVICE_LINK_V1_GET_OPERATION, 0x03U };
 
     _reset();
+    s_submit_result = DEVICE_LINK_V1_STATUS_BUSY;
+    _execute_write(scan, sizeof(scan));
+    TEST_ASSERT_EQUAL(DEVICE_LINK_V1_STATUS_BUSY, s_tx[2]);
     s_submit_result = DEVICE_LINK_V1_STATUS_INTERNAL;
     _execute_write(scan, sizeof(scan));
     TEST_ASSERT_TRUE(s_tx_len >= 3U);
@@ -524,21 +552,21 @@ static void test_stale_work_does_not_release_new_reservation(void)
 
     _reset();
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_accept(
-                          &facts, BLE_LINK_SERVICE_RX_SESSION, request,
+                          &facts, request,
                           sizeof(request), &old_work));
     ble_link_service_reset();
     _connect(2U, 9U);
     ble_link_service_set_transport_admitted(2U, 9U, true);
     facts.connection_generation = 2U;
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_accept(
-                          &facts, BLE_LINK_SERVICE_RX_SESSION, request,
+                          &facts, request,
                           sizeof(request), &new_work));
     TEST_ASSERT_TRUE(ble_link_service_write_blocked());
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_execute(old_work));
     ble_link_service_release_work(old_work);
     TEST_ASSERT_TRUE(ble_link_service_write_blocked());
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, ble_link_service_accept(
-                          &facts, BLE_LINK_SERVICE_RX_SESSION, request,
+                          &facts, request,
                           sizeof(request), &third));
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_execute(new_work));
     ble_link_service_release_work(new_work);
@@ -555,7 +583,7 @@ static void test_stale_generation_is_dropped(void)
 
     _reset();
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_accept(
-                          &facts, BLE_LINK_SERVICE_RX_SESSION, scan,
+                          &facts, scan,
                           sizeof(scan), &work));
     _connect(2U, 7U);
     s_tx_calls = 0U;
@@ -575,11 +603,11 @@ static void test_accept_blocks_second_write_until_confirmed(void)
 
     _reset();
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_accept(
-                          &facts, BLE_LINK_SERVICE_RX_SESSION, scan,
+                          &facts, scan,
                           sizeof(scan), &work));
     TEST_ASSERT_TRUE(ble_link_service_write_blocked());
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, ble_link_service_accept(
-                          &facts, BLE_LINK_SERVICE_RX_SESSION, info,
+                          &facts, info,
                           sizeof(info), &blocked));
     TEST_ASSERT_TRUE(blocked == NULL);
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_execute(work));
@@ -597,12 +625,12 @@ static void test_release_without_execute_unblocks_writes(void)
 
     _reset();
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_accept(
-                          &facts, BLE_LINK_SERVICE_RX_SESSION, scan,
+                          &facts, scan,
                           sizeof(scan), &work));
     ble_link_service_release_work(work);
     TEST_ASSERT_TRUE(!ble_link_service_write_blocked());
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_accept(
-                          &facts, BLE_LINK_SERVICE_RX_SESSION, scan,
+                          &facts, scan,
                           sizeof(scan), &work));
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_execute(work));
     ble_link_service_release_work(work);
@@ -623,7 +651,7 @@ static void test_pump_skips_event_while_write_reserved(void)
     snapshot.profile_ssid_length = 4U;
     ble_link_service_observe_snapshot(&snapshot);
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_accept(
-                          &facts, BLE_LINK_SERVICE_RX_SESSION, request,
+                          &facts, request,
                           sizeof(request), &work));
     TEST_ASSERT_TRUE(ble_link_service_write_blocked());
     s_tx_calls = 0U;
@@ -644,7 +672,7 @@ static void test_pump_skips_event_while_write_reserved(void)
     _confirm_tx();
     TEST_ASSERT_TRUE(!ble_link_service_write_blocked());
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_accept(
-                          &facts, BLE_LINK_SERVICE_RX_SESSION, request,
+                          &facts, request,
                           sizeof(request), &work));
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_execute(work));
     ble_link_service_release_work(work);
@@ -662,7 +690,7 @@ static void test_execute_does_not_overwrite_in_flight_tx(void)
 
     _reset();
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_accept(
-                          &facts, BLE_LINK_SERVICE_RX_SESSION, scan,
+                          &facts, scan,
                           sizeof(scan), &work));
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_execute(work));
     first_opcode = s_tx[0];
@@ -692,7 +720,7 @@ static void test_restart_drops_old_connection_work(void)
     const ble_link_service_facts_t facts = _facts();
 
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_accept(
-                          &facts, BLE_LINK_SERVICE_RX_SESSION,
+                          &facts,
                           request, sizeof(request), &work));
     ble_link_service_reset();
     ble_gap_manager_init();
@@ -715,7 +743,7 @@ static esp_err_t _write_unconfirmed(
     ble_link_work_t *work = NULL;
 
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_accept(
-                          facts, BLE_LINK_SERVICE_RX_SESSION, value, len, &work));
+                          facts, value, len, &work));
     const esp_err_t result = ble_link_service_execute(work);
 
     ble_link_service_release_work(work);
@@ -820,7 +848,7 @@ static void test_completion_validates_identity_without_side_effects(void)
     ble_link_work_t *work = NULL;
 
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_accept(
-                          &facts, BLE_LINK_SERVICE_RX_SESSION, info,
+                          &facts, info,
                           sizeof(info), &work));
     TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND,
                       ble_link_service_tx_completed(&current, ESP_OK));
@@ -929,7 +957,7 @@ static void test_preoutput_failure_rejects_selected_event(void)
     device_link_v1_snapshot_t snapshot = { 0 };
 
     _reset();
-    ble_link_service_init(BOOT_ID, NULL, NULL, NULL, 0U);
+    ble_link_service_init(NULL, NULL);
     _connect(1U, 7U);
     ble_link_service_set_transport_admitted(1U, 7U, true);
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE,
@@ -955,7 +983,7 @@ static void test_preoutput_failure_rejects_selected_event(void)
     ble_link_work_t *work = NULL;
 
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_accept(
-                          &facts, BLE_LINK_SERVICE_RX_SESSION, status,
+                          &facts, status,
                           sizeof(status), &work));
     /* Admission captured MTU 498; shrink the live transport before execution
      * so GET_STATUS still encodes the full, legitimate 32-byte SSID response. */
@@ -1240,7 +1268,7 @@ static void test_connect_requires_active_session_and_rejects_stale_identity(void
                       ble_link_service_set_att_mtu(2U, 7U, 498U));
     ble_link_service_set_transport_admitted(2U, 7U, true);
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_accept(
-                          &facts, BLE_LINK_SERVICE_RX_SESSION, info,
+                          &facts, info,
                           sizeof(info), &work));
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_execute(work));
     ble_link_service_release_work(work);
@@ -1307,7 +1335,7 @@ static void test_new_connection_resets_transport_and_does_not_replay(void)
     TEST_ASSERT_EQUAL(1U, s_tx_calls);
     facts.connection_generation = 2U;
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_accept(
-                          &facts, BLE_LINK_SERVICE_RX_SESSION, info,
+                          &facts, info,
                           sizeof(info), &work));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, ble_link_service_execute(work));
     ble_link_service_release_work(work);
@@ -1322,6 +1350,7 @@ int main(void)
 {
     test_restart_drops_old_connection_work();
     test_get_info_response();
+    test_location_during_scan();
     test_scan_occupies_slot_until_ack();
     test_numeric_comparison_offer();
     test_numeric_comparison_disconnect_wakes_owner();

@@ -15,36 +15,22 @@
 extern "C" {
 #endif
 
+/** @brief Erase the bound peer's weather override before releasing the pairing gate.
+ * @return ESP_OK on durable deletion or absence, otherwise retry while gated.
+ */
+esp_err_t ble_link_service_clear_bound_location(void);
+
 #define BLE_LINK_SERVICE_WORK_SLOTS 4U
-#define BLE_LINK_SERVICE_MAX_SUBSCRIBERS 1U
-
-typedef enum
-{
-    BLE_LINK_SERVICE_TX_SESSION = 0,
-} ble_link_service_tx_channel_t;
-
-typedef enum
-{
-    BLE_LINK_SERVICE_RX_SESSION = 0,
-} ble_link_service_rx_channel_t;
-
 typedef esp_err_t (*ble_link_service_output_t)(
     const uint8_t *value, size_t len,
-    ble_link_service_tx_channel_t channel, bool is_last,
     const ble_link_operation_identity_t *identity, void *arg);
 
 typedef struct ble_link_service_facts
 {
-    uint64_t active_boot_id;
     uint32_t connection_generation;
     uint32_t preferred_att_mtu;
-    uint16_t conn_handle;
     bool encrypted;
-    bool identity_known;
     bool secure_connections_bond_verified;
-    bool pairing_window_open;
-    uint8_t peer_addr_type;
-    uint8_t peer_addr[6];
 } ble_link_service_facts_t;
 
 typedef struct ble_link_v1_owner_ops
@@ -68,15 +54,10 @@ typedef struct ble_link_work ble_link_work_t;
 typedef esp_err_t (*ble_link_work_submit_fn)(ble_link_work_t *work, void *arg);
 typedef void (*ble_link_service_wake_fn_t)(void *arg);
 
-esp_err_t ble_link_service_set_domain_descriptors(
-    const void *domains, size_t domain_count);
-
-void ble_link_service_init(
-    uint64_t boot_id, ble_link_service_output_t output, void *arg,
-    const void *security, size_t max_pending_frames);
+/** @brief Initialize the single-indication transport with its output callback. */
+void ble_link_service_init(ble_link_service_output_t output, void *arg);
 void ble_link_service_reset(void);
 void ble_link_service_set_v1_ops(const ble_link_v1_owner_ops_t *ops, void *arg);
-void ble_link_service_set_pairing_window(bool open);
 
 /**
  * @brief Update current server_tx indication admission.
@@ -98,7 +79,6 @@ esp_err_t ble_link_service_complete_operation(
 
 esp_err_t ble_link_service_accept(
     const ble_link_service_facts_t *facts,
-    ble_link_service_rx_channel_t channel,
     const uint8_t *value, size_t len,
     ble_link_work_t **out_work);
 esp_err_t ble_link_service_execute(ble_link_work_t *work);

@@ -304,7 +304,7 @@ bool device_link_v1_att_value_length_valid(size_t length)
 bool device_link_v1_opcode_known(uint8_t opcode)
 {
     return opcode >= DEVICE_LINK_V1_GET_INFO &&
-           opcode <= DEVICE_LINK_V1_ACK_OPERATION;
+           opcode <= DEVICE_LINK_V1_CLEAR_WEATHER_LOCATION;
 }
 
 bool device_link_v1_opcode_occupies_slot(uint8_t opcode)
@@ -362,6 +362,22 @@ device_link_v1_decode_t device_link_v1_decode_request(
         {
             return DEVICE_LINK_V1_DECODE_INVALID_ARGUMENT;
         }
+        return DEVICE_LINK_V1_DECODE_OK;
+    }
+    if (opcode == DEVICE_LINK_V1_SET_WEATHER_LOCATION)
+    {
+        if (length != offset + 4U)
+        {
+            return DEVICE_LINK_V1_DECODE_INVALID_ARGUMENT;
+        }
+        const int16_t lat = (int16_t)((uint16_t)value[2] | ((uint16_t)value[3] << 8U));
+        const int16_t lon = (int16_t)((uint16_t)value[4] | ((uint16_t)value[5] << 8U));
+        if (lat < -9000 || lat > 9000 || lon < -18000 || lon > 18000)
+        {
+            return DEVICE_LINK_V1_DECODE_INVALID_ARGUMENT;
+        }
+        request->payload.location.latitude_e2 = lat;
+        request->payload.location.longitude_e2 = lon;
         return DEVICE_LINK_V1_DECODE_OK;
     }
     if (opcode == DEVICE_LINK_V1_ACK_OPERATION)

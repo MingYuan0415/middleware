@@ -9,6 +9,8 @@ idf_component_register(
     REQUIRES
         event_bus
     PRIV_REQUIRES
+        nv_storage
+        nvs_flash
         mt_log
         esp_http_client
         esp_timer

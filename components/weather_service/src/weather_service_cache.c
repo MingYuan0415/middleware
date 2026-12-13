@@ -18,7 +18,7 @@
 #include <unistd.h>
 
 #define WEATHER_CACHE_MAGIC        UINT32_C(0x3157544D)
-#define WEATHER_CACHE_VERSION      2U
+#define WEATHER_CACHE_VERSION      3U
 #define WEATHER_CACHE_HEADER_BYTES 24U
 
 typedef struct weather_cache_writer
@@ -207,14 +207,6 @@ static void _weather_cache_encode_location(weather_cache_writer_t *writer,
                               sizeof(location->timezone));
     _weather_cache_put_string(writer, location->provider,
                               sizeof(location->provider));
-    /* Two padding slots preserve the legacy latitude/longitude layout so
-       v1 files written before coordinate removal remain readable. The
-       location_key and the district display name are intentionally not
-       persisted: every new network session re-locates and refreshes the
-       weather scope, so a cached location without them only exists until
-       the first refresh, and the v1 wire format stays stable. */
-    _weather_cache_put_u16(writer, 0U);
-    _weather_cache_put_u16(writer, 0U);
     _weather_cache_put_u64(writer, (uint64_t)location->acquired_at);
     _weather_cache_put_u8(writer, location->available ? 1U : 0U);
     _weather_cache_put_u8(writer, location->reused ? 1U : 0U);
@@ -232,8 +224,6 @@ static void _weather_cache_decode_location(weather_cache_reader_t *reader,
                               sizeof(location->timezone));
     _weather_cache_get_string(reader, location->provider,
                               sizeof(location->provider));
-    (void)_weather_cache_get_u16(reader);
-    (void)_weather_cache_get_u16(reader);
     location->acquired_at = (int64_t)_weather_cache_get_u64(reader);
     location->available = _weather_cache_get_u8(reader) != 0U;
     location->reused = _weather_cache_get_u8(reader) != 0U;
@@ -583,7 +573,7 @@ static bool _weather_cache_full_write(int descriptor, const uint8_t *data,
 }
 
 static esp_err_t _weather_cache_read_slot(const char *path,
-        weather_service_snapshot_t *snapshot, uint64_t *sequence)
+        weather_service_snapshot_t *snapshot, uint64_t *sequence, bool header_only)
 {
     int descriptor = open(path, O_RDONLY);
     if (descriptor < 0)
@@ -601,6 +591,11 @@ static esp_err_t _weather_cache_read_slot(const char *path,
     {
         goto exit;
     }
+    if (header_only)
+    {
+        result = ESP_OK;
+        goto exit;
+    }
     payload = _weather_cache_allocate(payload_size);
     if (payload == NULL)
     {
@@ -611,7 +606,7 @@ static esp_err_t _weather_cache_read_slot(const char *path,
     if (!_weather_cache_full_read(descriptor, payload, payload_size) ||
             read(descriptor, &trailing, sizeof(trailing)) != 0 ||
             _weather_cache_crc32(payload, payload_size) != expected_crc ||
-            !_weather_cache_decode(payload, payload_size, snapshot))
+            (snapshot != NULL && !_weather_cache_decode(payload, payload_size, snapshot)))
     {
         goto exit;
     }
@@ -626,7 +621,7 @@ exit:
 esp_err_t weather_service_cache_load(const char *directory,
                                      weather_service_snapshot_t *snapshot, uint64_t *sequence)
 {
-    if (directory == NULL || snapshot == NULL || sequence == NULL)
+    if (directory == NULL || sequence == NULL)
     {
         return ESP_ERR_INVALID_ARG;
     }
@@ -641,48 +636,34 @@ esp_err_t weather_service_cache_load(const char *directory,
     {
         return ESP_ERR_INVALID_SIZE;
     }
-    weather_service_snapshot_t *first = _weather_cache_allocate(sizeof(*first));
-    weather_service_snapshot_t *second = _weather_cache_allocate(sizeof(*second));
-    if (first == NULL || second == NULL)
+    /* Order by header, then validate one payload at a time in the caller's
+       destination. A damaged newer slot must not hide a usable older one. */
+    const char *paths[] = {path_a, path_b};
+    uint64_t order[2] = {0};
+    esp_err_t results[2];
+    for (unsigned i = 0; i < 2; ++i)
     {
-        _weather_cache_release(first);
-        _weather_cache_release(second);
+        results[i] = _weather_cache_read_slot(paths[i], NULL, &order[i], true);
+    }
+    const unsigned first = order[1] > order[0] ? 1U : 0U;
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        const unsigned slot = first ^ i;
+        if (results[slot] == ESP_OK)
+        {
+            results[slot] = _weather_cache_read_slot(paths[slot], snapshot, &order[slot], false);
+            if (results[slot] == ESP_OK)
+            {
+                *sequence = order[slot];
+                return ESP_OK;
+            }
+        }
+    }
+    if (results[0] == ESP_ERR_NO_MEM || results[1] == ESP_ERR_NO_MEM)
+    {
         return ESP_ERR_NO_MEM;
     }
-    uint64_t first_sequence = 0U;
-    uint64_t second_sequence = 0U;
-    esp_err_t first_result = _weather_cache_read_slot(path_a, first,
-        &first_sequence);
-    esp_err_t second_result = _weather_cache_read_slot(path_b, second,
-        &second_sequence);
-    esp_err_t result = ESP_ERR_NOT_FOUND;
-    if (first_result == ESP_OK || second_result == ESP_OK)
-    {
-        if (second_result == ESP_OK &&
-                (first_result != ESP_OK || second_sequence > first_sequence))
-        {
-            *snapshot = *second;
-            *sequence = second_sequence;
-        }
-        else
-        {
-            *snapshot = *first;
-            *sequence = first_sequence;
-        }
-        result = ESP_OK;
-    }
-    else if (first_result == ESP_ERR_NO_MEM ||
-             second_result == ESP_ERR_NO_MEM)
-    {
-        result = ESP_ERR_NO_MEM;
-    }
-    else if (first_result == ESP_FAIL || second_result == ESP_FAIL)
-    {
-        result = ESP_FAIL;
-    }
-    _weather_cache_release(second);
-    _weather_cache_release(first);
-    return result;
+    return results[0] == ESP_FAIL || results[1] == ESP_FAIL ? ESP_FAIL : ESP_ERR_NOT_FOUND;
 }
 
 static esp_err_t _weather_cache_ensure_directory(const char *directory)

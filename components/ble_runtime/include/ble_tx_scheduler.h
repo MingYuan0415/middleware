@@ -104,7 +104,7 @@ void ble_tx_scheduler_deinit(void);
  * sent when the in-flight frame completes through
  * ble_tx_scheduler_handle_notify_tx().
  *
- * The caller freezes generation, Security 2 epoch, flow, kind, and connection
+ * The caller freezes generation, flow, kind, and connection
  * in @p identity. Its token must be zero; the scheduler assigns the unique
  * nonzero frame token before the operation becomes visible to the port.
  *

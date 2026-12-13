@@ -27,14 +27,14 @@ builds with ESP-IDF 6.1.x.
 | `time_service` | Maintains the configured local time zone (product default `CST-8`), RTC/calendar alarm bridging, clock trustworthiness, and system-level asynchronous SNTP sync | `event_bus`, `nv_storage`, network stack, etc. (private) |
 | `connectivity_manager` | Sole owner of the production Wi-Fi policy; keeps several saved networks, runs one scan-first bounded connection cycle, foreground preemption, and standby coordination. The radio is initialized lazily and has no auto-connect switch. With no saved network the switch still powers the radio, scans once the user asks, and turns the radio off again when no connection completes within five minutes. | `event_bus`; `nv_storage`, `wifi_service` (private) |
 | `wifi_service` | Single-radio asynchronous execution layer; serially handles scan, connect, disconnect, and radio suspend, and does not persist STA credentials | `event_bus`; ESP-IDF Wi-Fi/network components (private) |
-| `ble_runtime` | Sole low-level owner of the NimBLE host, static GATT, GAP/ADV, Device Link v1 transport, immutable async identity, and TX/deadline scheduling | `bt`, `device_link`; `nvs_flash`, `nv_storage`, `freertos`, `mt_log` (private); `esp_hosted` on P4 |
+| `ble_runtime` | Sole low-level owner of the NimBLE host, static GATT, GAP/ADV, Device Link 1.1 transport, immutable async identity, and TX/deadline scheduling | `bt`, `device_link`; `nvs_flash`, `nv_storage`, `freertos`, `mt_log` (private); `esp_hosted` on P4 |
 | `device_link_service` | Serially owns the binding window, Numeric Comparison confirmation, app state, and the factory-reset startup gate | `ble_runtime`, `device_link`, `connectivity_manager`, `wifi_service`, `event_bus`, `nv_storage`; `nvs_flash`, `freertos`, `mt_log` (private) |
 | `factory_reset_service` | Holds the versioned factory-reset journal; reboots only after the marker is persisted, and clears the marker after all reset domains and the advertising precondition converge | `nv_storage`; `mt_log` (private) |
 | `onboarding_service` | Persists the first-boot onboarding state (PENDING / DEFERRED / COMPLETED) through `nv_storage` | `nv_storage`, `nvs_flash` |
-| `weather_service` | Completes one city-level location per IPv4 session (`/api/v1/location`), using the server-issued opaque `location_key` as the location scope identity; sequentially updates real-time, alert, hourly, and daily data, and provides PSRAM immutable snapshots and an A/B offline cache | `event_bus`; HTTP, cJSON, FreeRTOS, heap (private) |
+| `weather_service` | Restores a phone location from NVS or uses IP inference. Publishes immutable weather snapshots and caches IP results in A/B files. | `event_bus`, NVS, HTTP, cJSON, FreeRTOS, heap |
 | `music_service` | Owns QQ Music QR login, personal/recommended/collected playlist catalog, song URL/lyrics/cover acquisition, a bounded editable playback queue, and MP3/AAC/FLAC streaming playback through the exclusive `audio_service` lease; publishes immutable snapshots and a small player status | `event_bus`; HTTP, cJSON, esp_audio_codec, esp_new_jpeg, NVS, audio_service, time_service and FreeRTOS (private) |
 | `chore_service` | Single background chore worker: any task may submit one-shot or periodic jobs (fixed slot pool, cooperative cancellation, no catch-up after suspend), used for short bounded work that is inconvenient to run on the GUI worker or in the calling context; LVGL calls and long blocking are forbidden | `mt_log`, `esp_timer`, `freertos`, `heap` (private) |
-| `device_link` | Device Link v1 fixed-binary codec and single-slot operation engine; does not own NimBLE | none |
+| `device_link` | Device Link 1.1 fixed-binary codec and single-slot operation engine; does not own NimBLE | none |
 
 ## Directory Layout
 
@@ -114,24 +114,8 @@ and the UI dispatcher have stopped.
   the worker polls the active-low RTC_INT on a fixed 100 ms period and publishes
   `TIME_SERVICE_MSG_SUB_TYPE_RTC_ALARM` sequence events with flags `0`.
 - `connectivity_manager` is the sole owner of Wi-Fi profiles and the scan-first
-  bounded connection cycle; `wifi_service` is initialized lazily. `request_sync_profile()` accepts
-  credentials with a non-zero client sync ID; the same ID with the same
-  credentials is idempotent, the same ID with different credentials conflicts,
-  and a new profile replaces the old one only after both IPv4 and the durable
-  store succeed. The password is never read back; when the storage result is
-  ambiguous the old profile is retained and a recoverable storage/internal error
-  is returned. The Device Link wire codec enforces the v1 credential profile
-  before submission: `OPEN` requires an empty password, `PERSONAL` requires
-  8..63 printable ASCII bytes, and `UNSUPPORTED` goes straight to
-  `INVALID_ARGUMENT`; the manager policy itself accepts 1..64 for direct app
-  callers. Admission errors map by the `allowed_statuses` frozen per method
-  (manager not running/shutdown window always `UNAVAILABLE`, queue full maps to
-  `RESOURCE_EXHAUSTED` only for `start_scan`/`set_credentials`, and
-  `start_scan`/`disconnect`/`reconnect_saved` synchronously return `BUSY` while
-  an operation is in flight). If a manager terminal state arrives before Core v2
-  table admission, the completion bridge parks it in a deferred slot with
-  capacity 1 and TTL 1 s
-  and merges it on admission, so the slot never leaks as a permanent PENDING.
+  bounded connection cycle. The radio starts on demand. Device Link saves a
+  network through `request_save_profile()`. CONNECT starts a separate operation.
 - `device_link_service`'s worker is the logical owner of ACLs, Numeric
   Comparison confirmation, `command_rx`/`server_tx` delivery, and cleanup
   obligations. Production queues and TX completions wake through task
@@ -143,9 +127,8 @@ and the UI dispatcher have stopped.
 - provisional/orphan/replacement cleanup is retained by the owner with
   100/200/400/800/1000 ms backoff, and ports merge on the physical target with a
   fixed `4 + 1 overflow` capacity to avoid loss when the queue is full. Pending
-  cleanup rejects new ACLs; live terminal cleanup retains the session/control
-  write fence and a host-serialized terminate retry, the public `link_state`
-  remains readable, and advertising resumes only after every cleanup has
+  cleanup rejects new ACLs. Terminal cleanup blocks writes and retries
+  termination on the host. Advertising resumes after cleanup has
   drained. Peer-store deletion uses a single explicit delete, per-type readback,
   and a full host-run sticky error, so a persistence failure cannot be passed
   off as success by RAM absence in the same run; deinit preserves revoke/cleanup
@@ -160,7 +143,7 @@ and the UI dispatcher have stopped.
   the effective open holds only when the hold mask is empty; a rejected ACL
   closes the gate first inside the CONNECT host callback and then retains the
   termination obligation.
-- Device Link v1 uses LE Secure Connections Numeric Comparison; binding
+- Device Link 1.1 uses LE Secure Connections Numeric Comparison; binding
   replacement clears the bond locally before pairing again. `SET_CREDENTIALS`
   only persists and does not connect.
 - `time_service_set_network_ready()` is a non-blocking level notification.
@@ -169,18 +152,10 @@ and the UI dispatcher have stopped.
   wake it waits for Wi-Fi to reconnect and obtain a new IPv4 before syncing. The
   app's "sync now" may issue one additional request while online; closing the
   page does not cancel the system request.
-- `weather_service` keeps location, HTTPS, JSON, retry, and caching entirely in
-  a PSRAM worker. Location is requested once per IPv4 session; a manual refresh
-  does not re-locate. The `location_key` carried in weather responses is an
-  opaque scope identity the server derives on a 0.1° grid: constant within the
-  same grid and never exposing coordinates; a key change clears the old data set
-  and triggers a full refresh with "real-time first", avoiding stale or mixed
-  snapshots across grids. The optional `district` name is a display field
-  (present when localization succeeds, never echoed back from the device
-  header) and does not participate in location identity; the cache does not
-  persist the key or district to disk, and they are re-established by session
-  location after a reboot. The UI only acquires/releases immutable snapshots,
-  and events carry only generation, state, and the changed mask.
+- `weather_service` starts a location session on IPv4 or position changes.
+  The server's `location_key` identifies the lookup scope. A new scope refreshes
+  current weather before other datasets. Only IP snapshots reach the disk cache.
+  See [weather_service](components/weather_service/README.md) for retention.
 - `chore_service` jobs are short bounded callbacks: they run on a single worker,
   serially; `run` must poll the cancellation token and return promptly, and must
   not call LVGL, issue synchronous HTTP, or wait indefinitely. After a
@@ -342,7 +317,7 @@ cmake --build /tmp/mt-chore
 ctest --test-dir /tmp/mt-chore --output-on-failure
 ```
 
-Run the Device Link v1 codec and slot engine suite:
+Run the Device Link 1.1 codec and slot engine suite:
 
 ```sh
 cmake -S components/device_link/tests/host -B /tmp/mt-device-link -G Ninja \

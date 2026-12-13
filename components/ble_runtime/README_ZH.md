@@ -3,7 +3,7 @@
 # ble_runtime
 
 `ble_runtime` 是 ESP-IDF NimBLE 主机生命周期与 `ble_hs_cfg` 的唯一所有者。
-它提供 GAP 接纳、广播、静态 GATT 数据库、Device Link v1 传输、数字比较
+它提供 GAP 接纳、广播、静态 GATT 数据库、Device Link 1.1 传输、数字比较
 （Numeric Comparison）以及持久 bond 存储的协调。其他组件必须使用其公共 API，
 而不是直接调用 `nimble_port_*` 或修改 `ble_hs_cfg`。
 
@@ -13,6 +13,9 @@
 发布应用事件。
 
 ## 宿主生命周期
+
+产品服务在每次服务初始化时准备链路引擎和所有者回调，蓝牙关闭启动时也一样。
+启动 GATT 时接入传输层，保留操作记录和 Wi-Fi 快照。
 
 `ble_runtime_host_port_t` 注入 init/start、配对闸门同步、peer 存储重置、stop 与
 deinit。宿主同步在允许广播或配对之前审计已恢复的 NVS 记录。stop 在专用 worker
@@ -56,15 +59,18 @@ MTU/CCCD 事实不要求加密；命令接纳仍要求既有的 bond 传输安�
 但从未到达该边界的全新配对保留清理。格式错误或窗口不合格的 bond 会被删除，
 其 ACL 被终止。
 
-## Device Link v1 GATT
+## Device Link 1.1 GATT
 
 数据库包含一个服务与两个特征：
 
 - `command_rx`：已认证的 Write Request。
 - `server_tx`：已认证的 Indicate，CCCD 值为 `02 00`。
 
-没有应用层 Security 2 握手，v1 中也没有旧的 `link_state`、`control_rx` 或
-`control_tx` 特征。链路认证完全由已绑定的 Secure Connections 传输提供。
+两个特征均使用已绑定的 LE Secure Connections 传输认证。
+
+产品在 host 启动前通过 `ble_runtime_set_weather_location_handler()` 注册处理函数。
+Device Link worker 保留请求，在传输锁外提交位置，新 ACL 无法收到上一连接的响应。
+清理绑定时，先清除位置再开放接纳。
 
 首选且必需的 ATT MTU 为 498，产生 495 字节的特征值。每次 Write 包含一个完整
 的 v1 帧；没有应用层分片重组。路由闸门在分派应用工作之前检查加密、已验证的

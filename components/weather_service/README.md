@@ -18,11 +18,50 @@ Public header `include/weather_service.h`:
 - `weather_service_notify_time_changed()`: asks the worker to re-evaluate
   snapshot freshness after time synchronization.
 - `weather_service_get_status()`: small status snapshot.
+- `weather_service_set_phone_location()` persists or clears the phone point.
 - `weather_service_snapshot_acquire()` / `snapshot_release()`: reference-counted
   acquire or release of the immutable full snapshot.
+- `weather_service_display_acquire()` also accepts a previous-location flag.
+  Release every acquired snapshot with `weather_service_snapshot_release()`.
 - `weather_service_is_available()`: whether the public API is available.
 - Publishes the SNAPSHOT subtype of `WEATHER_SERVICE_MSG` (coalescible UI
   notification).
+
+## Phone location
+
+`weather_service_set_phone_location()` commits the WGS84 point in hundredths of a
+degree under `weather.point` in NVS. The point survives disconnect and reboot
+without expiration. An identical point needs no write. CLEAR, loss of the
+binding and factory reset erase the point. Startup restores it before HTTP.
+
+The location request and all four weather requests use the same
+`X-MT-Location-Latitude`, `X-MT-Location-Longitude` and `X-MT-Location-Provider`
+headers. The provider is `android`. Without a point the server infers location
+from IP. Weather replies with the same nonempty location key fill missing
+city, district and region fields for the session. Once a phone location has
+both a city and a key, subsequent weather requests include
+`X-MT-Known-Location-Key`. The server skips reverse geocoding only on an exact
+key match. The location request, IP requests and requests without a city
+omit this hint.
+
+Changing the point cancels in-flight work. The worker coalesces automatic phone
+updates for up to five minutes. An accepted manual refresh fetches the latest
+point immediately and consumes the pending deadline. The local manual interval
+and upstream Retry-After still apply.
+
+Until the new reading arrives, display consumers can
+pass a non-null flag to `weather_service_display_acquire()`. When the flag is
+true, show only the previous place and current conditions and label them as
+previous. Forecasts and alerts use only the new location. Phone snapshots stay
+in RAM. The service releases the previous reading and notifies displays on
+CLEAR, replacement, or when the reading is more than six hours old measured
+from `current.meta.fetched_at`, even offline. Invalid or future fetch times
+also expire the reading. Acquired references remain valid until released.
+
+The v3 A/B disk cache holds only IP snapshots. Startup with a phone point skips
+cache loading. The first IP write recovers the sequence if necessary. Reads
+try the newest header first, validate one payload at a time and fall back to
+the other slot. Cache failures leave online refresh available.
 
 ## Configuration and Dependencies
 
@@ -30,7 +69,7 @@ Public header `include/weather_service.h`:
   `WEATHER_SERVICE_MAX_RESPONSE_BYTES` (default 262144).
 - `idf_component.yml`: `idf: ">=5.5"`, `espressif/cjson: "^1.7.19"`.
 - CMake: `REQUIRES event_bus`;
-  `PRIV_REQUIRES mt_log esp_http_client esp_timer mbedtls espressif__cjson freertos heap`.
+  `PRIV_REQUIRES nv_storage nvs_flash mt_log esp_http_client esp_timer mbedtls espressif__cjson freertos heap`.
 - At runtime it is supplied by `weather_service_config_t` (server URL, device
   token, cache directory, refresh period, `allow_private_http`).
 
@@ -51,10 +90,17 @@ Public header `include/weather_service.h`:
   discarded instead of committing into a resumed or reinitialized service.
 - `fetched_at` records device receipt time. Local expiry deadlines run without a
   network refresh, including while connectivity is unavailable.
+- The worker sleeps until a notification or the next location, refresh, retry
+  or expiry deadline. Status reads compute `retry_after_seconds` from the
+  monotonic deadline. Countdown changes alone do not publish events. Idle
+  wakeups and pending phone updates need no snapshot allocation.
 
 ## Test Boundary
 
-- `tests/host` exists and covers parsing, caching, and the state machine.
+- `tests/host` covers phone point persistence and clearing, name enrichment,
+  the optional location key, manual refresh during coalescing, previous reading
+  expiry and ownership, worker waits, idle allocations, corrupt A/B slots and
+  online recovery from cache failures.
 - Host coverage includes async HTTPS polling and cancellation, private HTTP
   mode selection, response/parse lifecycle races, offline expiry, and device
   receipt timestamps. Cancellation interrupts an active connected client;

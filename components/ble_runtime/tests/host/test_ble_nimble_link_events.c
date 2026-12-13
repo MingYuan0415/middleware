@@ -344,8 +344,9 @@ static void _reset(void)
     EQ(ESP_OK, ble_tx_scheduler_init(&scheduler));
     const ble_link_gatt_config_t config =
     {
-        .boot_id = BOOT_ID, .att_mtu = 23U, .tx_queue_depth = 8U,
+        .boot_id = BOOT_ID, .att_mtu = 23U,
     };
+    ble_link_gatt_prepare_owner();
     EQ(ESP_OK, ble_link_gatt_init(&config));
     EQ(ESP_OK, ble_gatt_registry_assign_handle(s_rx_uuid, RX_HANDLE));
     EQ(ESP_OK, ble_gatt_registry_assign_handle(s_tx_uuid, TX_HANDLE));
@@ -353,7 +354,6 @@ static void _reset(void)
     ble_link_gatt_set_work_submit(NULL, NULL);
     ble_link_service_set_v1_ops(&s_owner_ops, NULL);
     ble_link_service_set_worker_wake(_wake, NULL);
-    ble_link_service_set_pairing_window(true);
     ble_link_session_set_pairing_window(true);
 }
 

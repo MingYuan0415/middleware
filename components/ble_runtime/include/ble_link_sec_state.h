@@ -25,7 +25,7 @@ typedef enum
 } ble_link_sec_action_t;
 
 /**
- * @brief Per-connection Security 2 admission facts.
+ * @brief Per-connection bond admission facts.
  *
  * Pure accumulator: the port feeds GAP events in arrival order; the
  * reducer converges to the same terminal actions regardless of whether

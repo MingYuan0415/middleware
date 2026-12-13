@@ -263,6 +263,16 @@ typedef struct weather_service_config
     bool allow_private_http;
 } weather_service_config_t;
 
+/**
+ * @brief Commit the phone location or clear it, including before worker startup.
+ * @param set True to store a WGS84 point, false to resume IP inference.
+ * @param latitude_e2 Signed hundredths of a degree, -9000 to 9000.
+ * @param longitude_e2 Signed hundredths of a degree, -18000 to 18000.
+ * @return ESP_OK on durable success, otherwise a validation or storage error.
+ */
+esp_err_t weather_service_set_phone_location(bool set, int16_t latitude_e2,
+        int16_t longitude_e2);
+
 /** @brief Initialize the singleton weather worker and load its cache. */
 esp_err_t weather_service_init(const weather_service_config_t *config);
 
@@ -317,7 +327,15 @@ esp_err_t weather_service_get_status(
 esp_err_t weather_service_snapshot_acquire(
     const weather_service_snapshot_t **snapshot);
 
-/** @brief Release one pointer returned by weather_service_snapshot_acquire(). */
+/**
+ * @brief Acquire a display snapshot. A non-null previous_location opts into
+ * the last phone reading during a point change. When true, label it as previous
+ * and use only its location and current conditions. Release as a normal snapshot.
+ */
+esp_err_t weather_service_display_acquire(
+    const weather_service_snapshot_t **snapshot, bool *previous_location);
+
+/** @brief Release a snapshot acquired for current data or display. */
 void weather_service_snapshot_release(
     const weather_service_snapshot_t *snapshot);
 

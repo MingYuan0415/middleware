@@ -243,7 +243,8 @@ endif()
 foreach(test_name IN LISTS BLE_RUNTIME_TESTS)
     set_tests_properties(${test_name} PROPERTIES TIMEOUT 10)
 endforeach()
-set_tests_properties(ble_wifi_recovery PROPERTIES TIMEOUT 20)
+add_test(NAME ble_wifi_cold_enable COMMAND test_ble_wifi_recovery disabled)
+set_tests_properties(ble_wifi_recovery ble_wifi_cold_enable PROPERTIES TIMEOUT 20)
 
 add_test(NAME ble_runtime_idf_assumptions COMMAND
     sh "${COMPONENT}/scripts/check_idf_assumptions.sh")

@@ -8,6 +8,8 @@
 
 atomic_bool fake_cleanup_pending;
 atomic_bool fake_revoke_pending;
+atomic_uint fake_location_clears;
+atomic_bool fake_location_fail;
 atomic_bool fake_delay_adv;
 atomic_int fake_drain_result;
 atomic_int fake_revoke_result;
@@ -47,6 +49,8 @@ void fake_lifecycle_reset(void)
     assert(!atomic_load(&s_port_initialized));
     atomic_store(&fake_cleanup_pending, false);
     atomic_store(&fake_revoke_pending, false);
+    atomic_store(&fake_location_clears, 0U);
+    atomic_store(&fake_location_fail, false);
     atomic_store(&fake_delay_adv, false);
     atomic_store(&fake_drain_result, ESP_OK);
     atomic_store(&fake_revoke_result, ESP_OK);
@@ -251,16 +255,17 @@ esp_err_t ble_link_service_pump_tx(void)
 {
     return ESP_OK;
 }
-esp_err_t ble_link_service_set_domain_descriptors(const void *domains, size_t count)
+esp_err_t ble_link_service_clear_bound_location(void)
 {
-    (void)domains;
-    (void)count;
-    return ESP_OK;
+    assert(atomic_load(&fake_revoke_pending));
+    atomic_fetch_add(&fake_location_clears, 1U);
+    return atomic_exchange(&fake_location_fail, false) ? ESP_FAIL : ESP_OK;
 }
-void ble_link_service_set_pairing_window(bool open)
+
+void ble_link_gatt_prepare_owner(void)
 {
-    (void)open;
 }
+
 void ble_link_service_set_worker_wake(ble_link_service_wake_fn_t wake, void *arg)
 {
     s_wake = wake;
@@ -332,11 +337,6 @@ void device_link_wifi_adapter_set_firmware(uint8_t a, uint8_t b, uint8_t c)
     (void)a;
     (void)b;
     (void)c;
-}
-esp_err_t device_link_wifi_adapter_get_descriptor(const void **descriptor)
-{
-    *descriptor = NULL;
-    return ESP_OK;
 }
 esp_err_t device_link_wifi_adapter_bridge_start(void)
 {

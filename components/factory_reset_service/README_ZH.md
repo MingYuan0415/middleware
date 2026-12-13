@@ -11,9 +11,8 @@
 启动时把有效的 `factory.reset` 标记视为一条 fail-closed 义务。根运行时在允许
 网络或广播启动之前，幂等地清除每个重置域：
 
-1. 在 Connectivity Manager 初始化之前清除持久化 Wi-Fi 档位；
-2. 以 `FACTORY_RESET_GATED` 模式启动 Device Link，使授权、验证器、
-   bond/CCCD 与易失传输状态在广播暂停期间收敛；
+1. 联网前清除手机天气位置和 Wi-Fi 档案；
+2. 以 `FACTORY_RESET_GATED` 模式启动 Device Link，在广播暂停时清除绑定与 CCCD；
 3. 在标记仍然持久且广播保持暂停时，获取持久化的慢速、非可绑定广播租约；
 4. 只有这些重置域与广播前置条件均报告成功后，才清除全局标记；
 5. 释放 Device Link 启动闸门，然后继续平台与网络启动。

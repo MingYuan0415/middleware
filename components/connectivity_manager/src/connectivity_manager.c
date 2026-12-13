@@ -2,7 +2,6 @@
 #include "mt_log.h"
 
 #include "connectivity_manager.h"
-#include "connectivity_manager_digest.h"
 
 #include <stdatomic.h>
 #include <string.h>
@@ -36,12 +35,7 @@
 #define CONNECTIVITY_MANAGER_RADIO_INIT_WAIT_MS 5000U
 #define CONNECTIVITY_MANAGER_PROFILE_KEY    "wifi_profile"
 #define CONNECTIVITY_MANAGER_PROFILE_MAGIC  UINT32_C(0x57465031)
-#define CONNECTIVITY_MANAGER_PROFILE_VERSION UINT16_C(5)
-#define CONNECTIVITY_MANAGER_PROFILE_V4_VERSION UINT16_C(4)
-#define CONNECTIVITY_MANAGER_PROFILE_V3_VERSION UINT16_C(3)
-#define CONNECTIVITY_MANAGER_PROFILE_V2_VERSION UINT16_C(2)
-#define CONNECTIVITY_MANAGER_PROFILE_V1_VERSION UINT16_C(1)
-#define CONNECTIVITY_MANAGER_SYNC_DIGEST_BYTES 32U
+#define CONNECTIVITY_MANAGER_PROFILE_VERSION UINT16_C(6)
 /* The on-flash record always reserves five entry slots and one active index, so
  * a record written by a build with more profiles stays structurally readable. */
 #define CONNECTIVITY_MANAGER_PERSISTED_PROFILES 5U
@@ -75,7 +69,6 @@ typedef enum
     MANAGER_COMMAND_INIT = 0,
     MANAGER_COMMAND_SCAN,
     MANAGER_COMMAND_CONNECT,
-    MANAGER_COMMAND_SYNC_PROFILE,
     MANAGER_COMMAND_SAVE_PROFILE,
     MANAGER_COMMAND_DISCONNECT,
     MANAGER_COMMAND_RECONNECT,
@@ -141,81 +134,9 @@ typedef struct manager_profile
     uint8_t wifi_enabled;
     uint8_t reserved[3];
     uint64_t profile_revision;
-    uint64_t last_client_sync_id;
-    uint8_t last_sync_identity[CONNECTIVITY_MANAGER_SYNC_DIGEST_BYTES];
-    uint8_t sync_window_valid;
-    uint8_t sync_reserved[7];
     manager_profile_entry_t
     entries[CONNECTIVITY_MANAGER_PERSISTED_PROFILES];
 } manager_profile_t;
-
-/** @brief Persisted multi-profile record retained for v4 migration. */
-typedef struct manager_profile_v4
-{
-    uint32_t magic;
-    uint16_t version;
-    uint8_t count;
-    uint8_t active_index;
-    uint8_t auto_connect;
-    uint8_t reserved[3];
-    uint64_t profile_revision;
-    uint64_t last_client_sync_id;
-    uint8_t last_sync_identity[CONNECTIVITY_MANAGER_SYNC_DIGEST_BYTES];
-    uint8_t sync_window_valid;
-    uint8_t sync_reserved[7];
-    manager_profile_entry_t
-    entries[CONNECTIVITY_MANAGER_PERSISTED_PROFILES];
-} manager_profile_v4_t;
-
-/** @brief Persisted single-profile record retained for v3 migration. */
-typedef struct manager_profile_v3
-{
-    uint32_t magic;
-    uint16_t version;
-    uint8_t security;
-    uint8_t auto_connect;
-    uint8_t ssid_length;
-    uint8_t password_length;
-    uint8_t reserved[2];
-    uint8_t ssid[CONNECTIVITY_MANAGER_SSID_MAX_BYTES];
-    uint8_t password[CONNECTIVITY_MANAGER_PASSWORD_MAX_BYTES + 1U];
-    uint8_t trailing_reserved[3];
-    uint64_t profile_revision;
-    uint64_t last_client_sync_id;
-    uint8_t last_sync_identity[CONNECTIVITY_MANAGER_SYNC_DIGEST_BYTES];
-    uint8_t sync_window_valid;
-    uint8_t sync_reserved[7];
-} manager_profile_v3_t;
-
-typedef struct manager_profile_v2
-{
-    uint32_t magic;
-    uint16_t version;
-    uint8_t security;
-    uint8_t auto_connect;
-    uint8_t ssid_length;
-    uint8_t password_length;
-    uint8_t reserved[2];
-    uint8_t ssid[CONNECTIVITY_MANAGER_SSID_MAX_BYTES];
-    uint8_t password[CONNECTIVITY_MANAGER_PASSWORD_MAX_BYTES + 1U];
-    uint8_t trailing_reserved[3];
-    uint64_t profile_revision;
-    uint64_t last_client_sync_id;
-} manager_profile_v2_t;
-
-typedef struct manager_profile_v1
-{
-    uint32_t magic;
-    uint16_t version;
-    uint8_t security;
-    uint8_t auto_connect;
-    uint8_t ssid_length;
-    uint8_t password_length;
-    uint8_t reserved[2];
-    uint8_t ssid[CONNECTIVITY_MANAGER_SSID_MAX_BYTES];
-    uint8_t password[CONNECTIVITY_MANAGER_PASSWORD_MAX_BYTES + 1U];
-    uint8_t trailing_reserved[3];
-} manager_profile_v1_t;
 
 typedef struct manager_command
 {
@@ -224,7 +145,6 @@ typedef struct manager_command
     uint64_t control_generation;
     uint32_t timeout_ms;
     bool enabled;
-    uint64_t client_sync_id;
     manager_profile_entry_t credentials;
 } manager_command_t;
 
@@ -275,16 +195,10 @@ typedef struct manager_worker
     bool pending_removal_drops_link;
     uint64_t profile_revision;
     uint8_t wifi_enabled;
-    uint64_t last_client_sync_id;
-    uint8_t last_sync_identity[CONNECTIVITY_MANAGER_SYNC_DIGEST_BYTES];
-    uint8_t sync_window_valid;
     /* Round-robin attempt over the saved networks. */
     uint8_t attempt_active;
     uint8_t attempt_position;
     uint8_t attempt_ordinal;
-    bool active_sync;
-    connectivity_manager_client_sync_id_t active_client_sync_id;
-    uint8_t active_sync_identity[CONNECTIVITY_MANAGER_SYNC_DIGEST_BYTES];
     bool radio_initialized;
     bool suspended;
     bool cycle_active;
@@ -366,7 +280,6 @@ static atomic_int s_manager_lifecycle = MANAGER_LIFECYCLE_OFFLINE;
 static atomic_uint s_manager_api_users = 0U;
 static atomic_bool s_manager_deinit_active = false;
 
-static esp_err_t _manager_profile_store(const manager_worker_t *worker);
 static void _manager_apply_pending_removal(manager_worker_t *worker,
         connectivity_manager_operation_id_t operation_id);
 static void _manager_touch_profile(manager_worker_t *worker, uint8_t index);
@@ -379,16 +292,8 @@ _Static_assert(CONNECTIVITY_MANAGER_PASSWORD_MAX_BYTES ==
                WIFI_SERVICE_PASSWORD_MAX_BYTES, "password limits must match");
 _Static_assert(CONNECTIVITY_MANAGER_MAX_SCAN_RECORDS ==
                WIFI_SERVICE_MAX_SCAN_RECORDS, "scan limits must match");
-_Static_assert(sizeof(manager_profile_t) == 592U,
-               "Wi-Fi profile v5 record size changed");
-_Static_assert(sizeof(manager_profile_v4_t) == 592U,
-               "Wi-Fi profile v4 record size changed");
-_Static_assert(sizeof(manager_profile_v3_t) == 168U,
-               "Wi-Fi profile v3 record size changed");
-_Static_assert(sizeof(manager_profile_v2_t) == 128U,
-               "Wi-Fi profile v2 record size changed");
-_Static_assert(sizeof(manager_profile_v1_t) == 112U,
-               "Wi-Fi profile v1 record size changed");
+_Static_assert(sizeof(manager_profile_t) == 544U,
+               "Wi-Fi profile v6 record size changed");
 _Static_assert(CONNECTIVITY_MANAGER_MAX_PROFILES ==
                CONNECTIVITY_MANAGER_PERSISTED_PROFILES,
                "the in-RAM list and the persisted record share one width");
@@ -838,33 +743,15 @@ static bool _manager_entry_valid(const manager_profile_entry_t *entry)
                entry->trailing_reserved, sizeof(entry->trailing_reserved));
 }
 
-static bool _manager_sync_fields_valid(uint64_t last_client_sync_id,
-                                       const uint8_t identity[],
-                                       uint8_t sync_window_valid)
-{
-    const bool digest_zero = _manager_bytes_are_zero(
-                                 identity, CONNECTIVITY_MANAGER_SYNC_DIGEST_BYTES);
-
-    return sync_window_valid != 0U ?
-           last_client_sync_id != 0U && !digest_zero :
-           last_client_sync_id == 0U && digest_zero;
-}
-
 static bool _manager_profile_valid(const manager_profile_t *profile)
 {
     if (profile->magic != CONNECTIVITY_MANAGER_PROFILE_MAGIC ||
             profile->version != CONNECTIVITY_MANAGER_PROFILE_VERSION ||
             profile->profile_revision == 0U ||
             profile->wifi_enabled > 1U ||
-            profile->sync_window_valid > 1U ||
             profile->count > CONNECTIVITY_MANAGER_PERSISTED_PROFILES ||
             !_manager_bytes_are_zero(profile->reserved,
-                                     sizeof(profile->reserved)) ||
-            !_manager_bytes_are_zero(profile->sync_reserved,
-                                     sizeof(profile->sync_reserved)) ||
-            !_manager_sync_fields_valid(profile->last_client_sync_id,
-                                        profile->last_sync_identity,
-                                        profile->sync_window_valid))
+                                     sizeof(profile->reserved)))
     {
         return false;
     }
@@ -890,109 +777,6 @@ static bool _manager_profile_valid(const manager_profile_t *profile)
     return true;
 }
 
-static bool _manager_profile_v2_valid(const manager_profile_v2_t *profile)
-{
-    return profile->magic == CONNECTIVITY_MANAGER_PROFILE_MAGIC &&
-           profile->version == CONNECTIVITY_MANAGER_PROFILE_V2_VERSION &&
-           profile->profile_revision != 0U &&
-           profile->auto_connect <= 1U &&
-           _manager_bytes_are_zero(profile->reserved, 2U) &&
-           _manager_bytes_are_zero(profile->trailing_reserved,
-                                   sizeof(profile->trailing_reserved)) &&
-           _manager_entry_payload_valid(
-               profile->security, profile->ssid_length,
-               profile->password_length, 0U, profile->ssid, profile->password,
-               profile->trailing_reserved, 0U);
-}
-
-static bool _manager_profile_v1_valid(const manager_profile_v1_t *profile)
-{
-    return profile->magic == CONNECTIVITY_MANAGER_PROFILE_MAGIC &&
-           profile->version == CONNECTIVITY_MANAGER_PROFILE_V1_VERSION &&
-           profile->auto_connect <= 1U &&
-           _manager_bytes_are_zero(profile->reserved, 2U) &&
-           _manager_bytes_are_zero(profile->trailing_reserved,
-                                   sizeof(profile->trailing_reserved)) &&
-           _manager_entry_payload_valid(
-               profile->security, profile->ssid_length,
-               profile->password_length, 0U, profile->ssid, profile->password,
-               profile->trailing_reserved, 0U);
-}
-
-static bool _manager_profile_v3_valid(const manager_profile_v3_t *profile)
-{
-    return profile->magic == CONNECTIVITY_MANAGER_PROFILE_MAGIC &&
-           profile->version == CONNECTIVITY_MANAGER_PROFILE_V3_VERSION &&
-           profile->profile_revision != 0U &&
-           profile->auto_connect <= 1U &&
-           profile->sync_window_valid <= 1U &&
-           _manager_bytes_are_zero(profile->reserved, 2U) &&
-           _manager_bytes_are_zero(profile->trailing_reserved,
-                                   sizeof(profile->trailing_reserved)) &&
-           _manager_bytes_are_zero(profile->sync_reserved,
-                                   sizeof(profile->sync_reserved)) &&
-           _manager_entry_payload_valid(
-               profile->security, profile->ssid_length,
-               profile->password_length, 0U, profile->ssid, profile->password,
-               profile->trailing_reserved, 0U) &&
-           _manager_sync_fields_valid(profile->last_client_sync_id,
-                                      profile->last_sync_identity,
-                                      profile->sync_window_valid);
-}
-
-static bool _manager_profile_v4_valid(const manager_profile_v4_t *profile)
-{
-    if (profile->magic != CONNECTIVITY_MANAGER_PROFILE_MAGIC ||
-            profile->version != CONNECTIVITY_MANAGER_PROFILE_V4_VERSION ||
-            profile->profile_revision == 0U ||
-            profile->auto_connect > 1U ||
-            profile->sync_window_valid > 1U ||
-            profile->count > CONNECTIVITY_MANAGER_PERSISTED_PROFILES ||
-            !_manager_bytes_are_zero(profile->reserved,
-                                     sizeof(profile->reserved)) ||
-            !_manager_bytes_are_zero(profile->sync_reserved,
-                                     sizeof(profile->sync_reserved)) ||
-            !_manager_sync_fields_valid(profile->last_client_sync_id,
-                                        profile->last_sync_identity,
-                                        profile->sync_window_valid))
-    {
-        return false;
-    }
-    if (profile->count == 0U)
-    {
-        return profile->active_index == CONNECTIVITY_MANAGER_NO_ACTIVE_PROFILE;
-    }
-    if (profile->active_index >= profile->count)
-    {
-        return false;
-    }
-    for (size_t index = 0U; index < CONNECTIVITY_MANAGER_PERSISTED_PROFILES;
-            ++index)
-    {
-        const bool occupied = index < profile->count;
-
-        if (occupied != _manager_entry_valid(&profile->entries[index]))
-        {
-            return false;
-        }
-    }
-    return true;
-}
-
-static void _manager_entry_from_payload(
-    manager_profile_entry_t *entry, uint8_t security, uint8_t ssid_length,
-    uint8_t password_length,
-    const uint8_t ssid[CONNECTIVITY_MANAGER_SSID_MAX_BYTES],
-    const uint8_t password[CONNECTIVITY_MANAGER_PASSWORD_MAX_BYTES + 1U])
-{
-    memset(entry, 0, sizeof(*entry));
-    entry->security = security;
-    entry->ssid_length = ssid_length;
-    entry->password_length = password_length;
-    memcpy(entry->ssid, ssid, sizeof(entry->ssid));
-    memcpy(entry->password, password, sizeof(entry->password));
-}
-
 static void _manager_worker_clear_profiles(manager_worker_t *worker)
 {
     _manager_secure_zero(worker->profiles, sizeof(worker->profiles));
@@ -1000,10 +784,6 @@ static void _manager_worker_clear_profiles(manager_worker_t *worker)
     worker->active_index = CONNECTIVITY_MANAGER_NO_ACTIVE_PROFILE;
     worker->profile_revision = 0U;
     worker->wifi_enabled = 0U;
-    worker->last_client_sync_id = 0U;
-    worker->sync_window_valid = 0U;
-    _manager_secure_zero(worker->last_sync_identity,
-                         sizeof(worker->last_sync_identity));
     worker->attempt_active = 0U;
     worker->attempt_position = 0U;
     for (size_t index = 0U; index < CONNECTIVITY_MANAGER_PERSISTED_PROFILES;
@@ -1041,113 +821,9 @@ static esp_err_t _manager_profile_load(manager_worker_t *worker)
         _manager_secure_zero(raw, sizeof(raw));
         return result;
     }
-    bool migration_required = false;
-
-    if (size == sizeof(manager_profile_v1_t))
-    {
-        manager_profile_v1_t legacy;
-
-        memcpy(&legacy, raw, sizeof(legacy));
-        if (!_manager_profile_v1_valid(&legacy))
-        {
-            _manager_secure_zero(&legacy, sizeof(legacy));
-            _manager_secure_zero(raw, sizeof(raw));
-            return ESP_ERR_INVALID_RESPONSE;
-        }
-        profile.magic = CONNECTIVITY_MANAGER_PROFILE_MAGIC;
-        profile.version = CONNECTIVITY_MANAGER_PROFILE_VERSION;
-        profile.count = 1U;
-        profile.active_index = 0U;
-        profile.wifi_enabled = legacy.auto_connect;
-        profile.profile_revision = CONNECTIVITY_MANAGER_PROFILE_REVISION_INITIAL;
-        _manager_entry_from_payload(&profile.entries[0], legacy.security,
-                                    legacy.ssid_length, legacy.password_length,
-                                    legacy.ssid, legacy.password);
-        _manager_secure_zero(&legacy, sizeof(legacy));
-        migration_required = true;
-    }
-    else if (size == sizeof(manager_profile_v2_t))
-    {
-        manager_profile_v2_t legacy;
-
-        memcpy(&legacy, raw, sizeof(legacy));
-        if (!_manager_profile_v2_valid(&legacy))
-        {
-            _manager_secure_zero(&legacy, sizeof(legacy));
-            _manager_secure_zero(&profile, sizeof(profile));
-            _manager_secure_zero(raw, sizeof(raw));
-            return ESP_ERR_INVALID_RESPONSE;
-        }
-        profile.magic = CONNECTIVITY_MANAGER_PROFILE_MAGIC;
-        profile.version = CONNECTIVITY_MANAGER_PROFILE_VERSION;
-        profile.count = 1U;
-        profile.active_index = 0U;
-        profile.wifi_enabled = legacy.auto_connect;
-        profile.profile_revision = legacy.profile_revision;
-        _manager_entry_from_payload(&profile.entries[0], legacy.security,
-                                    legacy.ssid_length, legacy.password_length,
-                                    legacy.ssid, legacy.password);
-        _manager_secure_zero(&legacy, sizeof(legacy));
-        migration_required = true;
-    }
-    else if (size == sizeof(manager_profile_v3_t))
-    {
-        manager_profile_v3_t legacy;
-
-        memcpy(&legacy, raw, sizeof(legacy));
-        if (!_manager_profile_v3_valid(&legacy))
-        {
-            _manager_secure_zero(&legacy, sizeof(legacy));
-            _manager_secure_zero(&profile, sizeof(profile));
-            _manager_secure_zero(raw, sizeof(raw));
-            return ESP_ERR_INVALID_RESPONSE;
-        }
-        profile.magic = CONNECTIVITY_MANAGER_PROFILE_MAGIC;
-        profile.version = CONNECTIVITY_MANAGER_PROFILE_VERSION;
-        profile.count = 1U;
-        profile.active_index = 0U;
-        profile.wifi_enabled = legacy.auto_connect;
-        profile.profile_revision = legacy.profile_revision;
-        profile.last_client_sync_id = legacy.last_client_sync_id;
-        profile.sync_window_valid = legacy.sync_window_valid;
-        memcpy(profile.last_sync_identity, legacy.last_sync_identity,
-               sizeof(profile.last_sync_identity));
-        _manager_entry_from_payload(&profile.entries[0], legacy.security,
-                                    legacy.ssid_length, legacy.password_length,
-                                    legacy.ssid, legacy.password);
-        _manager_secure_zero(&legacy, sizeof(legacy));
-        migration_required = true;
-    }
-    else if (size == sizeof(profile))
+    if (size == sizeof(profile))
     {
         memcpy(&profile, raw, sizeof(profile));
-        if (profile.version == CONNECTIVITY_MANAGER_PROFILE_V4_VERSION)
-        {
-            manager_profile_v4_t legacy;
-
-            memcpy(&legacy, raw, sizeof(legacy));
-            if (!_manager_profile_v4_valid(&legacy))
-            {
-                _manager_secure_zero(&legacy, sizeof(legacy));
-                _manager_secure_zero(&profile, sizeof(profile));
-                _manager_secure_zero(raw, sizeof(raw));
-                return ESP_ERR_INVALID_RESPONSE;
-            }
-            memset(&profile, 0, sizeof(profile));
-            profile.magic = CONNECTIVITY_MANAGER_PROFILE_MAGIC;
-            profile.version = CONNECTIVITY_MANAGER_PROFILE_VERSION;
-            profile.count = legacy.count;
-            profile.active_index = legacy.active_index;
-            profile.wifi_enabled = legacy.auto_connect;
-            profile.profile_revision = legacy.profile_revision;
-            profile.last_client_sync_id = legacy.last_client_sync_id;
-            profile.sync_window_valid = legacy.sync_window_valid;
-            memcpy(profile.last_sync_identity, legacy.last_sync_identity,
-                   sizeof(profile.last_sync_identity));
-            memcpy(profile.entries, legacy.entries, sizeof(profile.entries));
-            _manager_secure_zero(&legacy, sizeof(legacy));
-            migration_required = true;
-        }
     }
     else
     {
@@ -1169,10 +845,6 @@ static esp_err_t _manager_profile_load(manager_worker_t *worker)
                            profile.active_index;
     worker->wifi_enabled = profile.wifi_enabled;
     worker->profile_revision = profile.profile_revision;
-    worker->last_client_sync_id = profile.last_client_sync_id;
-    worker->sync_window_valid = profile.sync_window_valid;
-    memcpy(worker->last_sync_identity, profile.last_sync_identity,
-           sizeof(worker->last_sync_identity));
     for (size_t index = 0U; index < worker->profile_count; ++index)
     {
         worker->profiles[index] = profile.entries[index];
@@ -1184,18 +856,6 @@ static esp_err_t _manager_profile_load(manager_worker_t *worker)
         worker->wifi_enabled = 0U;
     }
     worker->target_reconnectable = worker->profile_count > 0U;
-    if (migration_required)
-    {
-        result = _manager_profile_store(worker);
-        if (result != ESP_OK)
-        {
-            /* The upgraded record never reached flash, so the RAM list must not
-             * claim to be loaded; the original bytes stay intact. */
-            _manager_worker_clear_profiles(worker);
-            worker->target_reconnectable = false;
-            return result;
-        }
-    }
     return ESP_OK;
 }
 
@@ -1221,10 +881,6 @@ static esp_err_t _manager_profile_store(const manager_worker_t *worker)
                           worker->active_index;
     record.wifi_enabled = worker->wifi_enabled;
     record.profile_revision = worker->profile_revision;
-    record.last_client_sync_id = worker->last_client_sync_id;
-    record.sync_window_valid = worker->sync_window_valid;
-    memcpy(record.last_sync_identity, worker->last_sync_identity,
-           sizeof(record.last_sync_identity));
     for (size_t index = 0U; index < worker->profile_count; ++index)
     {
         record.entries[index] = worker->profiles[index];
@@ -1234,53 +890,6 @@ static esp_err_t _manager_profile_store(const manager_worker_t *worker)
                                  sizeof(record));
 
     _manager_secure_zero(&record, sizeof(record));
-    return result;
-}
-
-static esp_err_t _manager_profile_sync_identity(
-    const manager_profile_entry_t *profile, bool auto_connect,
-    uint8_t digest[CONNECTIVITY_MANAGER_SYNC_DIGEST_BYTES])
-{
-    static const uint8_t domain[] =
-        "device-link.wifi.v1.set-credentials";
-    uint8_t canonical[sizeof(domain) + 5U +
-                      CONNECTIVITY_MANAGER_SSID_MAX_BYTES +
-                      CONNECTIVITY_MANAGER_PASSWORD_MAX_BYTES];
-    size_t offset = 0U;
-
-    if (profile == NULL || digest == NULL)
-    {
-        return ESP_ERR_INVALID_ARG;
-    }
-    uint8_t wire_security = 0U;
-
-    switch ((connectivity_manager_security_t)profile->security)
-    {
-    case CONNECTIVITY_MANAGER_SECURITY_OPEN:
-        wire_security = 1U;
-        break;
-    case CONNECTIVITY_MANAGER_SECURITY_PERSONAL:
-        wire_security = 2U;
-        break;
-    case CONNECTIVITY_MANAGER_SECURITY_UNSUPPORTED:
-    default:
-        return ESP_ERR_INVALID_ARG;
-    }
-    memcpy(&canonical[offset], domain, sizeof(domain));
-    offset += sizeof(domain);
-    canonical[offset++] = 1U;
-    canonical[offset++] = wire_security;
-    canonical[offset++] = auto_connect ? 1U : 0U;
-    canonical[offset++] = profile->ssid_length;
-    memcpy(&canonical[offset], profile->ssid, profile->ssid_length);
-    offset += profile->ssid_length;
-    canonical[offset++] = profile->password_length;
-    memcpy(&canonical[offset], profile->password, profile->password_length);
-    offset += profile->password_length;
-    const esp_err_t result = connectivity_manager_digest_sha256(
-                                 canonical, offset, digest);
-
-    _manager_secure_zero(canonical, sizeof(canonical));
     return result;
 }
 
@@ -1458,7 +1067,6 @@ static void _manager_cache_status(manager_worker_t *worker)
         published.operation_id = 0U;
         published.operation_complete = false;
         published.operation_canceled = false;
-        published.operation_conflict = false;
         _manager_publish_status(worker, &published,
                                 EVENT_BUS_PUBLISH_FLAG_UI_LATEST);
         terminal.generation = _manager_next_generation();
@@ -1470,14 +1078,12 @@ static void _manager_cache_status(manager_worker_t *worker)
         worker->status.operation_id = worker->operation_id;
         worker->status.operation_complete = false;
         worker->status.operation_canceled = false;
-        worker->status.operation_conflict = false;
     }
     else
     {
         worker->status.operation_id = 0U;
         worker->status.operation_complete = false;
         worker->status.operation_canceled = false;
-        worker->status.operation_conflict = false;
     }
     _manager_publish_status(worker, &worker->status,
                             EVENT_BUS_PUBLISH_FLAG_UI_LATEST);
@@ -1496,11 +1102,8 @@ static void _manager_publish_status_terminal(
     terminal.operation_id = operation_id;
     terminal.operation_complete = true;
     terminal.operation_canceled = result == ESP_ERR_NOT_FINISHED;
-    terminal.operation_conflict =
-        failure == CONNECTIVITY_MANAGER_FAILURE_CONFLICT;
     terminal.last_error = result;
-    terminal.failure = terminal.operation_conflict ?
-                       CONNECTIVITY_MANAGER_FAILURE_NONE : failure;
+    terminal.failure = failure;
     terminal.generation = _manager_next_generation();
     _manager_cache_status_snapshot(worker, &terminal);
     manager_terminal_event_t event =
@@ -1524,7 +1127,6 @@ static void _manager_publish_status_terminal(
     worker->status.operation_id = operation_id;
     worker->status.operation_complete = true;
     worker->status.operation_canceled = terminal.operation_canceled;
-    worker->status.operation_conflict = terminal.operation_conflict;
     worker->status.last_error = result;
     worker->status.failure = terminal.failure;
     _manager_report_stack_minimum_free(worker);
@@ -1693,9 +1295,6 @@ static void _manager_set_target_status(manager_worker_t *worker)
     worker->status.profile_revision = worker->profile_count > 0U ?
                                       worker->profile_revision :
                                       CONNECTIVITY_MANAGER_PROFILE_REVISION_INITIAL;
-    worker->status.applied_client_sync_id = worker->profile_count > 0U &&
-                                            worker->sync_window_valid != 0U ?
-                                            worker->last_client_sync_id : 0U;
     const manager_profile_entry_t *target = _manager_target_profile(worker);
     /* A sweep moves `target` across saved entries, but the reported SSID stays
      * on the selected profile: that is what Device Link's `profile_ssid` means,
@@ -1765,10 +1364,6 @@ static void _manager_clear_active_operation(manager_worker_t *worker)
     worker->service_operation_id = 0U;
     worker->active_cancel_requested = false;
     worker->connect_resume_pending = false;
-    worker->active_sync = false;
-    worker->active_client_sync_id = 0U;
-    _manager_secure_zero(worker->active_sync_identity,
-                         sizeof(worker->active_sync_identity));
 }
 
 static void _manager_complete_status_operation(
@@ -1799,7 +1394,6 @@ static unsigned _manager_command_priority(manager_command_type_t type)
         return 3U;
     case MANAGER_COMMAND_CONNECT:
     case MANAGER_COMMAND_CONNECT_NETWORK:
-    case MANAGER_COMMAND_SYNC_PROFILE:
     case MANAGER_COMMAND_SAVE_PROFILE:
     case MANAGER_COMMAND_RECONNECT:
     case MANAGER_COMMAND_POWER_ON:
@@ -2269,34 +1863,19 @@ static void _manager_handle_connected(manager_worker_t *worker,
             worker->target_candidate)
     {
         manager_profile_entry_t saved = worker->target;
-        const uint64_t sync_id = worker->active_sync ?
-                                 worker->active_client_sync_id : 0U;
-        const uint8_t sync_valid = worker->active_sync ? 1U : 0U;
         const uint8_t previous_count = worker->profile_count;
         const uint8_t previous_active = worker->active_index;
         const uint64_t previous_revision = worker->profile_revision;
-        const uint64_t previous_sync_id = worker->last_client_sync_id;
-        const uint8_t previous_sync_valid = worker->sync_window_valid;
-        uint8_t previous_identity[CONNECTIVITY_MANAGER_SYNC_DIGEST_BYTES];
         uint8_t previous_order[CONNECTIVITY_MANAGER_PERSISTED_PROFILES];
         /* The replaced entry is the only one a failed write may need to undo. */
         manager_profile_entry_t replaced;
         uint8_t replaced_index = CONNECTIVITY_MANAGER_NO_ACTIVE_PROFILE;
-        uint8_t identity[CONNECTIVITY_MANAGER_SYNC_DIGEST_BYTES];
         esp_err_t result = ESP_OK;
         connectivity_manager_failure_t persistence_failure =
             CONNECTIVITY_MANAGER_FAILURE_STORAGE;
 
-        memset(identity, 0, sizeof(identity));
-        memset(previous_identity, 0, sizeof(previous_identity));
         memset(&replaced, 0, sizeof(replaced));
-        memcpy(previous_identity, worker->last_sync_identity,
-               sizeof(previous_identity));
         memcpy(previous_order, worker->attempt_order, sizeof(previous_order));
-        if (worker->active_sync)
-        {
-            memcpy(identity, worker->active_sync_identity, sizeof(identity));
-        }
         if (worker->profile_revision == UINT64_MAX)
         {
             result = ESP_ERR_INVALID_STATE;
@@ -2329,10 +1908,6 @@ static void _manager_handle_connected(manager_worker_t *worker,
         }
         if (result == ESP_OK)
         {
-            worker->last_client_sync_id = sync_id;
-            worker->sync_window_valid = sync_valid;
-            memcpy(worker->last_sync_identity, identity,
-                   sizeof(worker->last_sync_identity));
             ++worker->profile_revision;
             _manager_touch_profile(worker, worker->active_index);
             result = _manager_profile_store(worker);
@@ -2354,10 +1929,6 @@ static void _manager_handle_connected(manager_worker_t *worker,
             worker->profile_count = previous_count;
             worker->active_index = previous_active;
             worker->profile_revision = previous_revision;
-            worker->last_client_sync_id = previous_sync_id;
-            worker->sync_window_valid = previous_sync_valid;
-            memcpy(worker->last_sync_identity, previous_identity,
-                   sizeof(worker->last_sync_identity));
             memcpy(worker->attempt_order, previous_order,
                    sizeof(worker->attempt_order));
             if (replaced_index != CONNECTIVITY_MANAGER_NO_ACTIVE_PROFILE)
@@ -2375,8 +1946,6 @@ static void _manager_handle_connected(manager_worker_t *worker,
         }
         _manager_secure_zero(&replaced, sizeof(replaced));
         _manager_secure_zero(previous_order, sizeof(previous_order));
-        _manager_secure_zero(previous_identity, sizeof(previous_identity));
-        _manager_secure_zero(identity, sizeof(identity));
         _manager_secure_zero(&saved, sizeof(saved));
     }
     else if (connected_index != CONNECTIVITY_MANAGER_NO_ACTIVE_PROFILE)
@@ -2894,7 +2463,6 @@ static void _manager_cycle_start(manager_worker_t *worker,
     worker->status.operation_id = operation_id;
     worker->status.operation_complete = false;
     worker->status.operation_canceled = false;
-    worker->status.operation_conflict = false;
     worker->cycle_operation_id = operation_id;
     worker->cycle_start_index = start_index;
     if (worker->wifi_enabled == 0U)
@@ -3120,87 +2688,12 @@ static void _manager_command_connect(manager_worker_t *worker,
     worker->target_candidate = true;
     worker->target_persisted = false;
     worker->target_reconnectable = true;
-    worker->active_sync = false;
-    worker->active_client_sync_id = 0U;
-    _manager_secure_zero(worker->active_sync_identity,
-                         sizeof(worker->active_sync_identity));
     worker->retry_count = 0U;
     worker->wifi_enabled = 1U;
     worker->status.manual_hold = false;
     const esp_err_t start_result = _manager_start_connect(
                                        worker, command->operation_id,
                                        MANAGER_COMMAND_CONNECT);
-    if (start_result != ESP_OK)
-    {
-        _manager_cycle_finish_failure(
-            worker, start_result,
-            CONNECTIVITY_MANAGER_FAILURE_RADIO_UNAVAILABLE);
-    }
-}
-
-static void _manager_command_sync_profile(
-    manager_worker_t *worker, const manager_command_t *command)
-{
-    const manager_defer_result_t defer_result =
-        _manager_defer_foreground(worker, command);
-    if (defer_result != MANAGER_DEFER_NONE)
-    {
-        return;
-    }
-    uint8_t identity[CONNECTIVITY_MANAGER_SYNC_DIGEST_BYTES];
-    esp_err_t identity_result = _manager_profile_sync_identity(
-                                    &command->credentials, false, identity);
-
-    if (identity_result != ESP_OK)
-    {
-        worker->status.last_error = identity_result;
-        worker->status.failure = CONNECTIVITY_MANAGER_FAILURE_INTERNAL;
-        _manager_publish_status_terminal(
-            worker, command->operation_id, identity_result,
-            CONNECTIVITY_MANAGER_FAILURE_INTERNAL);
-        _manager_secure_zero(identity, sizeof(identity));
-        return;
-    }
-    if (worker->profile_count > 0U && worker->sync_window_valid != 0U &&
-            worker->last_client_sync_id == command->client_sync_id)
-    {
-        if (memcmp(worker->last_sync_identity, identity,
-                   sizeof(identity)) != 0)
-        {
-            worker->status.last_error = ESP_ERR_INVALID_STATE;
-            worker->status.failure = CONNECTIVITY_MANAGER_FAILURE_NONE;
-            _manager_publish_status_terminal(
-                worker, command->operation_id, ESP_ERR_INVALID_STATE,
-                CONNECTIVITY_MANAGER_FAILURE_CONFLICT);
-            _manager_secure_zero(identity, sizeof(identity));
-            return;
-        }
-        _manager_set_target_status(worker);
-        _manager_publish_status_terminal(
-            worker, command->operation_id, ESP_OK,
-            CONNECTIVITY_MANAGER_FAILURE_NONE);
-        _manager_secure_zero(identity, sizeof(identity));
-        return;
-    }
-    worker->retry_pending = false;
-    worker->retry_count = 0U;
-    _manager_attempt_end(worker);
-    _manager_secure_zero(&worker->target, sizeof(worker->target));
-    worker->target = command->credentials;
-    worker->target_valid = true;
-    worker->target_candidate = true;
-    worker->target_persisted = false;
-    worker->target_reconnectable = true;
-    worker->active_sync = true;
-    worker->active_client_sync_id = command->client_sync_id;
-    memcpy(worker->active_sync_identity, identity,
-           sizeof(worker->active_sync_identity));
-    _manager_secure_zero(identity, sizeof(identity));
-    worker->wifi_enabled = 1U;
-    worker->status.manual_hold = false;
-    const esp_err_t start_result = _manager_start_connect(
-                                       worker, command->operation_id,
-                                       MANAGER_COMMAND_SYNC_PROFILE);
     if (start_result != ESP_OK)
     {
         _manager_cycle_finish_failure(
@@ -4316,9 +3809,6 @@ static void _manager_process_command(manager_worker_t *worker,
     case MANAGER_COMMAND_CONNECT:
         _manager_command_connect(worker, command);
         break;
-    case MANAGER_COMMAND_SYNC_PROFILE:
-        _manager_command_sync_profile(worker, command);
-        break;
     case MANAGER_COMMAND_SAVE_PROFILE:
         _manager_command_save_profile(worker, command);
         break;
@@ -4989,24 +4479,6 @@ esp_err_t connectivity_manager_request_connect(
     manager_command_t command;
     memset(&command, 0, sizeof(command));
     command.type = MANAGER_COMMAND_CONNECT;
-    _manager_entry_from_credentials(&command.credentials, credentials);
-    return _manager_submit(&command, out_operation_id);
-}
-
-esp_err_t connectivity_manager_request_sync_profile(
-    const connectivity_manager_credentials_t *credentials,
-    connectivity_manager_client_sync_id_t client_sync_id,
-    connectivity_manager_operation_id_t *out_operation_id)
-{
-    if (!_manager_credentials_valid(credentials) || client_sync_id == 0U ||
-            out_operation_id == NULL)
-    {
-        return ESP_ERR_INVALID_ARG;
-    }
-    manager_command_t command;
-    memset(&command, 0, sizeof(command));
-    command.type = MANAGER_COMMAND_SYNC_PROFILE;
-    command.client_sync_id = client_sync_id;
     _manager_entry_from_credentials(&command.credentials, credentials);
     return _manager_submit(&command, out_operation_id);
 }

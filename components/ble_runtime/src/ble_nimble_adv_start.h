@@ -21,7 +21,7 @@ typedef struct ble_nimble_adv_start_ops
 } ble_nimble_adv_start_ops_t;
 
 /**
- * @brief Encode the frozen Device Link v1 legacy advertising payload.
+ * @brief Encode the Device Link 1.1 legacy advertising payload.
  *
  * Bindable is intentionally ignored because it controls only the pairing
  * gate. The output contains Flags, the complete 128-bit service UUID, and an

@@ -82,7 +82,7 @@ device_link_v1_status_t device_link_v1_engine_get_operation(
  * SCAN success rebuilds the snapshot from the pre-operation state.
  * SET_CREDENTIALS success keeps that state and installs the admitted SSID.
  * A NONE failure that still cannot satisfy success postconditions becomes
- * INTERNAL.
+ * INTERNAL. A newer observed generation retains the live Wi-Fi state.
  *
  * @return false when the id, phase, failure, or snapshot is illegal.
  */

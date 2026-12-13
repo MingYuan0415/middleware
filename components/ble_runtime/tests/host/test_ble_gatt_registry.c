@@ -55,23 +55,23 @@ static int _dummy_access(uint16_t conn_handle, uint16_t attr_handle,
 
 static const uint8_t s_service_uuid[16] =
 {
-    0xa3, 0x4e, 0x85, 0x57, 0x11, 0x3d, 0x8a, 0xa2,
-    0x59, 0x4e, 0xbb, 0xb4, 0x92, 0x31, 0x20, 0x3e,
+    0x31, 0x6a, 0x7b, 0x2f, 0x4c, 0x9c, 0x04, 0x9c,
+    0x44, 0x4f, 0xf6, 0x65, 0x10, 0x8c, 0x2a, 0x8f,
 };
-static const uint8_t s_transfer_uuid[16] =
+static const uint8_t s_other_service_uuid[16] =
 {
-    0x3a, 0x88, 0x03, 0x4c, 0xf6, 0xb8, 0x62, 0xb5,
-    0x9c, 0x4a, 0x40, 0x1e, 0xc7, 0x5a, 0x73, 0x11,
+    0x01, 0x42, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60,
+    0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0,
 };
-static const uint8_t s_link_state_uuid[16] =
+static const uint8_t s_read_uuid[16] =
 {
-    0xa2, 0xf0, 0xcd, 0xfc, 0xe0, 0xe6, 0x5c, 0xb8,
-    0xd8, 0x4d, 0x4c, 0xcb, 0x43, 0xe6, 0x01, 0x48,
+    0x02, 0x42, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60,
+    0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0,
 };
-static const uint8_t s_session_rx_uuid[16] =
+static const uint8_t s_write_uuid[16] =
 {
-    0x05, 0x2a, 0xaf, 0xd2, 0x5f, 0xec, 0xa1, 0x83,
-    0x2c, 0x40, 0xac, 0xbe, 0x10, 0x57, 0xe8, 0x2b,
+    0x03, 0x42, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60,
+    0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0,
 };
 static const uint8_t s_unknown_uuid[16] =
 {
@@ -82,15 +82,15 @@ static const uint8_t s_unknown_uuid[16] =
 static const ble_gatt_registry_characteristic_t s_link_chrs[] =
 {
     {
-        .uuid = s_link_state_uuid,
+        .uuid = s_read_uuid,
         .properties = BLE_GATT_REGISTRY_PROP_READ |
         BLE_GATT_REGISTRY_PROP_NOTIFY,
         .read_admission = BLE_GATT_REGISTRY_ADMISSION_PUBLIC_MINIMUM,
-        .tx_admission = BLE_GATT_REGISTRY_ADMISSION_AUTHORIZED,
+        .tx_admission = BLE_GATT_REGISTRY_ADMISSION_ENCRYPTED_SC_BOND,
         .access_cb = _dummy_access,
     },
     {
-        .uuid = s_session_rx_uuid,
+        .uuid = s_write_uuid,
         .properties = BLE_GATT_REGISTRY_PROP_WRITE,
         .write_admission = BLE_GATT_REGISTRY_ADMISSION_ENCRYPTED_SC_BOND,
         .access_cb = _dummy_access,
@@ -113,7 +113,7 @@ static void test_register_lookup_and_seal(void)
     TEST_ASSERT_EQUAL(ESP_OK, ble_gatt_registry_seal());
     TEST_ASSERT_TRUE(ble_gatt_registry_is_sealed());
     TEST_ASSERT_EQUAL(ESP_OK,
-                      ble_gatt_registry_lookup_by_uuid(s_link_state_uuid,
+                      ble_gatt_registry_lookup_by_uuid(s_read_uuid,
                               &found));
     TEST_ASSERT_TRUE(found == &s_link_chrs[0]);
     TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND,
@@ -130,16 +130,16 @@ static void test_handle_assignment_after_seal(void)
     TEST_ASSERT_EQUAL(ESP_OK, ble_gatt_registry_register(&s_link_service));
     TEST_ASSERT_EQUAL(ESP_OK, ble_gatt_registry_seal());
     TEST_ASSERT_EQUAL(ESP_OK,
-                      ble_gatt_registry_assign_handle(s_link_state_uuid, 5U));
+                      ble_gatt_registry_assign_handle(s_read_uuid, 5U));
     TEST_ASSERT_EQUAL(ESP_OK,
-                      ble_gatt_registry_assign_handle(s_session_rx_uuid, 7U));
+                      ble_gatt_registry_assign_handle(s_write_uuid, 7U));
     TEST_ASSERT_EQUAL(ESP_OK,
                       ble_gatt_registry_lookup_by_handle(7U, &found));
     TEST_ASSERT_TRUE(found == &s_link_chrs[1]);
     TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND,
                       ble_gatt_registry_lookup_by_handle(9U, &found));
     TEST_ASSERT_EQUAL(ESP_OK,
-                      ble_gatt_registry_get_assigned_handle(s_link_state_uuid,
+                      ble_gatt_registry_get_assigned_handle(s_read_uuid,
                               &assigned));
     TEST_ASSERT_EQUAL(5U, assigned);
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
@@ -153,19 +153,19 @@ static void test_handle_reassignment_and_idempotence(void)
     ble_gatt_registry_init();
     TEST_ASSERT_EQUAL(ESP_OK, ble_gatt_registry_register(&s_link_service));
     TEST_ASSERT_EQUAL(ESP_OK,
-                      ble_gatt_registry_assign_handle(s_link_state_uuid, 5U));
+                      ble_gatt_registry_assign_handle(s_read_uuid, 5U));
     TEST_ASSERT_EQUAL(ESP_OK,
-                      ble_gatt_registry_assign_handle(s_link_state_uuid, 5U));
+                      ble_gatt_registry_assign_handle(s_read_uuid, 5U));
     TEST_ASSERT_EQUAL(ESP_OK,
-                      ble_gatt_registry_assign_handle(s_link_state_uuid, 9U));
+                      ble_gatt_registry_assign_handle(s_read_uuid, 9U));
     TEST_ASSERT_EQUAL(ESP_OK,
-                      ble_gatt_registry_get_assigned_handle(s_link_state_uuid,
+                      ble_gatt_registry_get_assigned_handle(s_read_uuid,
                               &assigned));
     TEST_ASSERT_EQUAL(9U, assigned);
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE,
-                      ble_gatt_registry_assign_handle(s_session_rx_uuid, 9U));
+                      ble_gatt_registry_assign_handle(s_write_uuid, 9U));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
-                      ble_gatt_registry_assign_handle(s_session_rx_uuid, 0U));
+                      ble_gatt_registry_assign_handle(s_write_uuid, 0U));
 }
 
 static void test_duplicate_registration_rejected_atomically(void)
@@ -178,7 +178,7 @@ static void test_duplicate_registration_rejected_atomically(void)
     static const ble_gatt_registry_characteristic_t duplicate_chrs[] =
     {
         {
-            .uuid = s_link_state_uuid,
+            .uuid = s_read_uuid,
             .properties = BLE_GATT_REGISTRY_PROP_READ,
             .read_admission = BLE_GATT_REGISTRY_ADMISSION_PUBLIC_MINIMUM,
             .access_cb = _dummy_access,
@@ -186,7 +186,7 @@ static void test_duplicate_registration_rejected_atomically(void)
     };
     static const ble_gatt_registry_service_t duplicate_service =
     {
-        .uuid = s_session_rx_uuid,
+        .uuid = s_write_uuid,
         .characteristics = duplicate_chrs,
         .characteristic_count = 1U,
     };
@@ -219,7 +219,7 @@ static void test_partial_registration_rolls_back(void)
     };
     static const ble_gatt_registry_service_t bad_service =
     {
-        .uuid = s_transfer_uuid,
+        .uuid = s_other_service_uuid,
         .characteristics = bad_chrs,
         .characteristic_count = 2U,
     };
@@ -261,7 +261,7 @@ static void test_intra_service_duplicate_rejected(void)
     };
     static const ble_gatt_registry_service_t dup_service =
     {
-        .uuid = s_transfer_uuid,
+        .uuid = s_other_service_uuid,
         .characteristics = dup_chrs,
         .characteristic_count = 2U,
     };
@@ -288,7 +288,7 @@ static void test_oversized_count_rejected(void)
     };
     static const ble_gatt_registry_service_t huge_service =
     {
-        .uuid = s_transfer_uuid,
+        .uuid = s_other_service_uuid,
         .characteristics = &single_chr,
         .characteristic_count = (size_t) -1,
     };
@@ -326,10 +326,10 @@ static void test_invalid_arguments_rejected(void)
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
                       ble_gatt_registry_lookup_by_handle(1U, NULL));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
-                      ble_gatt_registry_lookup_by_uuid(s_link_state_uuid,
+                      ble_gatt_registry_lookup_by_uuid(s_read_uuid,
                               NULL));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
-                      ble_gatt_registry_get_assigned_handle(s_link_state_uuid,
+                      ble_gatt_registry_get_assigned_handle(s_read_uuid,
                               NULL));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
                       ble_gatt_registry_assign_handle(NULL, 1U));
@@ -373,20 +373,20 @@ static void test_restart_clear_handles_reassigns(void)
     ble_gatt_registry_init();
     TEST_ASSERT_EQUAL(ESP_OK, ble_gatt_registry_register(&s_link_service));
     TEST_ASSERT_EQUAL(ESP_OK,
-                      ble_gatt_registry_assign_handle(s_link_state_uuid, 5U));
+                      ble_gatt_registry_assign_handle(s_read_uuid, 5U));
     TEST_ASSERT_EQUAL(ESP_OK,
-                      ble_gatt_registry_assign_handle(s_session_rx_uuid, 7U));
+                      ble_gatt_registry_assign_handle(s_write_uuid, 7U));
     ble_gatt_registry_clear_handles();
     TEST_ASSERT_EQUAL(ESP_OK,
-                      ble_gatt_registry_assign_handle(s_link_state_uuid, 7U));
+                      ble_gatt_registry_assign_handle(s_read_uuid, 7U));
     TEST_ASSERT_EQUAL(ESP_OK,
-                      ble_gatt_registry_assign_handle(s_session_rx_uuid, 5U));
+                      ble_gatt_registry_assign_handle(s_write_uuid, 5U));
     TEST_ASSERT_EQUAL(ESP_OK,
-                      ble_gatt_registry_get_assigned_handle(s_link_state_uuid,
+                      ble_gatt_registry_get_assigned_handle(s_read_uuid,
                               &assigned));
     TEST_ASSERT_EQUAL(7U, assigned);
     TEST_ASSERT_EQUAL(ESP_OK,
-                      ble_gatt_registry_get_assigned_handle(s_session_rx_uuid,
+                      ble_gatt_registry_get_assigned_handle(s_write_uuid,
                               &assigned));
     TEST_ASSERT_EQUAL(5U, assigned);
     TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND,
@@ -400,10 +400,6 @@ static void test_admission_requires_encryption(void)
                           BLE_GATT_REGISTRY_ADMISSION_PUBLIC_MINIMUM));
     TEST_ASSERT_TRUE(ble_gatt_registry_admission_requires_encryption(
                          BLE_GATT_REGISTRY_ADMISSION_ENCRYPTED_SC_BOND));
-    TEST_ASSERT_TRUE(ble_gatt_registry_admission_requires_encryption(
-                         BLE_GATT_REGISTRY_ADMISSION_AUTHORIZED));
-    TEST_ASSERT_TRUE(ble_gatt_registry_admission_requires_encryption(
-                         BLE_GATT_REGISTRY_ADMISSION_AUTHORIZED_TRANSFER));
 }
 
 int main(void)

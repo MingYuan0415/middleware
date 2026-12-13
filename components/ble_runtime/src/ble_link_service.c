@@ -5,6 +5,7 @@
 #include "freertos/task.h"
 
 #include "ble_link_service.h"
+#include "ble_runtime.h"
 #include "ble_link_session.h"
 
 #define DBG_TAG "ble_link_service"
@@ -25,7 +26,6 @@ struct ble_link_work
 typedef struct ble_link_service
 {
     bool initialized;
-    uint64_t boot_id;
     ble_link_service_output_t output;
     void *output_arg;
     ble_link_v1_owner_ops_t owner_ops;
@@ -37,7 +37,7 @@ typedef struct ble_link_service
     uint16_t att_mtu;
     bool rx_reserved;
     ble_link_work_t *rx_owner;
-    bool pairing_window_open;
+
     bool confirmation_pending;
     bool connection_valid;
     bool transport_admitted;
@@ -50,6 +50,14 @@ typedef struct ble_link_service
 } ble_link_service_t;
 
 static ble_link_service_t s_service;
+static ble_runtime_weather_location_fn_t s_location_handler;
+static bool s_location_busy;
+
+void ble_runtime_set_weather_location_handler(ble_runtime_weather_location_fn_t handler)
+{
+    s_location_handler = handler;
+}
+
 /* Boot lifetime: service init/reset and ACL teardown must never reuse tokens. */
 static uint64_t s_confirmation_counter;
 static SemaphoreHandle_t s_lock;
@@ -201,6 +209,7 @@ static size_t _ble_link_service_handle_admitted(
     case DEVICE_LINK_V1_FORGET:
         if (s_service.owner_ops.submit_operation == NULL)
         {
+            LOG_W("Wi-Fi owner unavailable opcode=%u", (unsigned)request->opcode);
             device_link_v1_engine_arm_response(&s_service.engine,
                                                request->request_id, false, false);
             return device_link_v1_encode_response(
@@ -225,9 +234,13 @@ static size_t _ble_link_service_handle_admitted(
             if (submitted != DEVICE_LINK_V1_STATUS_ACCEPTED)
             {
                 (void)device_link_v1_engine_rollback(&s_service.engine);
-                status = (submitted == DEVICE_LINK_V1_STATUS_INVALID_ARGUMENT) ?
-                         DEVICE_LINK_V1_STATUS_INVALID_ARGUMENT :
-                         DEVICE_LINK_V1_STATUS_INTERNAL;
+                const bool missing = submitted == DEVICE_LINK_V1_STATUS_NOT_FOUND &&
+                                     (request->opcode == DEVICE_LINK_V1_CONNECT ||
+                                      request->opcode == DEVICE_LINK_V1_FORGET);
+                status = (missing || submitted == DEVICE_LINK_V1_STATUS_BUSY ||
+                          submitted == DEVICE_LINK_V1_STATUS_INVALID_ARGUMENT) ?
+                         submitted : DEVICE_LINK_V1_STATUS_INTERNAL;
+                LOG_W("Wi-Fi submit rejected opcode=%u status=%u", (unsigned)request->opcode, (unsigned)status);
             }
             else
             {
@@ -288,7 +301,7 @@ static esp_err_t _ble_link_service_submit_tx(const uint8_t *value, size_t length
     };
 
     s_service.tx_identity = identity;
-    result = s_service.output(value, length, BLE_LINK_SERVICE_TX_SESSION, true,
+    result = s_service.output(value, length,
                               &identity, s_service.output_arg);
     if (result != ESP_OK &&
             ble_link_operation_identity_equal(&identity, &s_service.tx_identity))
@@ -336,22 +349,10 @@ static esp_err_t _ble_link_service_pump_locked(void)
     return _ble_link_service_submit_tx(value, length);
 }
 
-esp_err_t ble_link_service_set_domain_descriptors(
-    const void *domains, size_t domain_count)
-{
-    (void)domains;
-    (void)domain_count;
-    return ESP_OK;
-}
-
-void ble_link_service_init(
-    uint64_t boot_id, ble_link_service_output_t output, void *arg,
-    const void *security, size_t max_pending_frames)
+void ble_link_service_init(ble_link_service_output_t output, void *arg)
 {
     device_link_v1_snapshot_t snapshot;
 
-    (void)security;
-    (void)max_pending_frames;
     if (s_lock == NULL)
     {
         s_lock = xSemaphoreCreateRecursiveMutexStatic(&s_lock_control);
@@ -362,7 +363,6 @@ void ble_link_service_init(
     snapshot.state = DEVICE_LINK_V1_WIFI_IDLE;
     snapshot.failure = DEVICE_LINK_V1_WIFI_FAILURE_NONE;
     s_service.initialized = true;
-    s_service.boot_id = boot_id;
     s_service.output = output;
     s_service.output_arg = arg;
     s_service.att_mtu = DEVICE_LINK_V1_MINIMUM_ATT_MTU;
@@ -395,13 +395,6 @@ void ble_link_service_set_v1_ops(const ble_link_v1_owner_ops_t *ops, void *arg)
         memset(&s_service.owner_ops, 0, sizeof(s_service.owner_ops));
     }
     s_service.owner_arg = arg;
-    _ble_link_service_unlock();
-}
-
-void ble_link_service_set_pairing_window(bool open)
-{
-    _ble_link_service_lock();
-    s_service.pairing_window_open = open;
     _ble_link_service_unlock();
 }
 
@@ -443,11 +436,9 @@ esp_err_t ble_link_service_complete_operation(
 
 esp_err_t ble_link_service_accept(
     const ble_link_service_facts_t *facts,
-    ble_link_service_rx_channel_t channel,
     const uint8_t *value, size_t len,
     ble_link_work_t **out_work)
 {
-    (void)channel;
     if (facts == NULL || value == NULL || out_work == NULL ||
             len > DEVICE_LINK_V1_MAX_ATT_VALUE_BYTES)
     {
@@ -482,6 +473,27 @@ esp_err_t ble_link_service_accept(
     *out_work = work;
     _ble_link_service_unlock();
     return ESP_OK;
+}
+
+esp_err_t ble_link_service_clear_bound_location(void)
+{
+    if (s_location_handler == NULL)
+    {
+        return ESP_OK;
+    }
+    _ble_link_service_lock();
+    if (s_location_busy)
+    {
+        _ble_link_service_unlock();
+        return ESP_ERR_NOT_FINISHED;
+    }
+    s_location_busy = true;
+    _ble_link_service_unlock();
+    const esp_err_t result = s_location_handler(false, 0, 0);
+    _ble_link_service_lock();
+    s_location_busy = false;
+    _ble_link_service_unlock();
+    return result;
 }
 
 esp_err_t ble_link_service_execute(ble_link_work_t *work)
@@ -537,6 +549,34 @@ esp_err_t ble_link_service_execute(ble_link_work_t *work)
     {
         length = _ble_link_service_encode_app_error(&route, response,
             sizeof(response));
+    }
+    else if (route.request.opcode == DEVICE_LINK_V1_SET_WEATHER_LOCATION ||
+             route.request.opcode == DEVICE_LINK_V1_CLEAR_WEATHER_LOCATION)
+    {
+        device_link_v1_status_t status = DEVICE_LINK_V1_STATUS_UNAVAILABLE;
+        if (s_location_handler != NULL && !s_location_busy)
+        {
+            /* Keep the RX reservation while the owner commits outside the link lock. */
+            s_location_busy = true;
+            _ble_link_service_unlock();
+            const esp_err_t stored = s_location_handler(
+                                         route.request.opcode == DEVICE_LINK_V1_SET_WEATHER_LOCATION,
+                                         route.request.payload.location.latitude_e2,
+                                         route.request.payload.location.longitude_e2);
+            _ble_link_service_lock();
+            s_location_busy = false;
+            if (s_service.rx_owner != work || !s_service.connection_valid ||
+                    work->generation != s_service.connection_generation ||
+                    !s_service.transport_admitted)
+            {
+                _ble_link_service_clear_reservation(work);
+                _ble_link_service_unlock();
+                return ESP_OK;
+            }
+            status = stored == ESP_OK ? DEVICE_LINK_V1_STATUS_OK : DEVICE_LINK_V1_STATUS_STORAGE;
+        }
+        length = device_link_v1_encode_response(route.request.opcode,
+                                                route.request.request_id, status, NULL, response, sizeof(response));
     }
     else
     {

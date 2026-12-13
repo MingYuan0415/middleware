@@ -11,7 +11,6 @@
 #include "connectivity_manager.h"
 #include "device_link_wifi_adapter.h"
 
-#include "device_link_service_test_hooks.h"
 #include "event_bus.h"
 
 #define DBG_TAG "dl_wifi"
@@ -91,7 +90,6 @@ static device_link_v1_wifi_failure_t _device_link_wifi_map_failure(
         return DEVICE_LINK_V1_WIFI_FAILURE_RADIO;
     case CONNECTIVITY_MANAGER_FAILURE_STORAGE:
         return DEVICE_LINK_V1_WIFI_FAILURE_STORAGE;
-    case CONNECTIVITY_MANAGER_FAILURE_CONFLICT:
     case CONNECTIVITY_MANAGER_FAILURE_INTERNAL:
     default:
         return DEVICE_LINK_V1_WIFI_FAILURE_INTERNAL;
@@ -103,7 +101,10 @@ static void _device_link_wifi_map_snapshot(
     device_link_v1_snapshot_t *out)
 {
     memset(out, 0, sizeof(*out));
-    if (!status->available || !status->radio_available)
+    out->generation = status->generation;
+    /* A deferred or intentionally stopped driver can still accept commands. */
+    if (!status->available || status->failure == CONNECTIVITY_MANAGER_FAILURE_RADIO_UNAVAILABLE ||
+            (!status->radio_available && status->state != CONNECTIVITY_MANAGER_STATE_IDLE))
     {
         out->state = DEVICE_LINK_V1_WIFI_UNAVAILABLE;
         out->failure = DEVICE_LINK_V1_WIFI_FAILURE_RADIO;
@@ -279,19 +280,21 @@ static void _device_link_wifi_on_status(
     device_link_v1_snapshot_t snapshot;
 
     _device_link_wifi_lock();
-    if (s_bridge.status_seen &&
-            status->generation <= s_bridge.last_status_generation)
+    /* A queued terminal can arrive after a newer ordinary status. Order the
+       live snapshot by generation and the completion by its operation ID. */
+    const bool newer = !s_bridge.status_seen || status->generation > s_bridge.last_status_generation;
+    if (newer)
     {
-        _device_link_wifi_unlock();
-        _device_link_wifi_try_complete_terminal();
-        return;
+        s_bridge.status_seen = true;
+        s_bridge.saved_profile = status->saved_profile;
+        s_bridge.last_status_generation = status->generation;
     }
-    s_bridge.status_seen = true;
-    s_bridge.saved_profile = status->saved_profile;
-    s_bridge.last_status_generation = status->generation;
     _device_link_wifi_unlock();
     _device_link_wifi_map_snapshot(status, &snapshot);
-    ble_link_service_observe_snapshot(&snapshot);
+    if (newer)
+    {
+        ble_link_service_observe_snapshot(&snapshot);
+    }
     if (!status->operation_complete)
     {
         _device_link_wifi_try_complete_terminal();
@@ -312,17 +315,14 @@ static void _device_link_wifi_on_status(
     const uint32_t ble_operation_id = s_bridge.ble_operation_id;
     const device_link_v1_operation_t operation = s_bridge.operation;
 
-    if (status->operation_canceled ||
-            status->last_error == ESP_ERR_NOT_FINISHED)
+    if (status->operation_canceled || status->last_error == ESP_ERR_NOT_FINISHED ||
+            status->last_error == ESP_ERR_TIMEOUT)
     {
         failure = DEVICE_LINK_V1_WIFI_FAILURE_TIMEOUT;
     }
-    else if ((operation == DEVICE_LINK_V1_OPERATION_CONNECT ||
-              operation == DEVICE_LINK_V1_OPERATION_DISCONNECT) &&
-             failure == DEVICE_LINK_V1_WIFI_FAILURE_STORAGE)
+    else if (!device_link_v1_failure_allowed(operation, failure) ||
+             (status->last_error != ESP_OK && failure == DEVICE_LINK_V1_WIFI_FAILURE_NONE))
     {
-        /* STORAGE is not a legal terminal failure for DISCONNECT; report the
-         * bridge's internal classification instead of retrying forever. */
         failure = DEVICE_LINK_V1_WIFI_FAILURE_INTERNAL;
     }
     s_bridge.terminal_pending = true;
@@ -396,6 +396,8 @@ static void _device_link_wifi_on_scan(
     memset(&status, 0, sizeof(status));
     (void)connectivity_manager_get_status(&status);
     _device_link_wifi_map_snapshot(&status, &snapshot);
+    /* Scan and status publications share the manager's generation counter. */
+    snapshot.generation = scan->generation;
     if (scan->operation_canceled ||
             scan->last_error == ESP_ERR_NOT_FINISHED ||
             scan->last_error == ESP_ERR_TIMEOUT)
@@ -405,7 +407,8 @@ static void _device_link_wifi_on_scan(
     }
     else if (scan->last_error != ESP_OK)
     {
-        failure = DEVICE_LINK_V1_WIFI_FAILURE_RADIO;
+        failure = scan->last_error == ESP_ERR_NO_MEM || scan->last_error == ESP_ERR_INVALID_ARG ?
+                  DEVICE_LINK_V1_WIFI_FAILURE_INTERNAL : DEVICE_LINK_V1_WIFI_FAILURE_RADIO;
         count = 0U;
     }
     else
@@ -550,7 +553,8 @@ device_link_v1_status_t device_link_wifi_adapter_submit(
     if (result != ESP_OK)
     {
         _device_link_wifi_unlock();
-        return DEVICE_LINK_V1_STATUS_INTERNAL;
+        LOG_W("manager rejected op=%u id=%u err=%d", (unsigned)operation, (unsigned)operation_id, (int)result);
+        return result == ESP_ERR_NO_MEM ? DEVICE_LINK_V1_STATUS_BUSY : DEVICE_LINK_V1_STATUS_INTERNAL;
     }
     s_bridge.terminal_pending = false;
     s_bridge.terminal_completing = false;
@@ -562,22 +566,6 @@ device_link_v1_status_t device_link_wifi_adapter_submit(
     s_bridge.operation = operation;
     _device_link_wifi_unlock();
     return DEVICE_LINK_V1_STATUS_ACCEPTED;
-}
-
-#ifdef UNIT_TEST_HOST
-void device_link_wifi_adapter_test_set_descriptor_result(esp_err_t result)
-{
-    (void)result;
-}
-#endif
-
-esp_err_t device_link_wifi_adapter_get_descriptor(const void **descriptor)
-{
-    if (descriptor != NULL)
-    {
-        *descriptor = NULL;
-    }
-    return ESP_OK;
 }
 
 esp_err_t device_link_wifi_adapter_bridge_start(void)
@@ -601,7 +589,6 @@ esp_err_t device_link_wifi_adapter_bridge_start(void)
             return ESP_ERR_NO_MEM;
         }
     }
-    ble_link_service_set_v1_ops(&ops, NULL);
     const esp_err_t result = event_bus_subscribe(
                                  CONNECTIVITY_MANAGER_MSG, EVENT_BUS_SUB_TYPE_ANY,
                                  _device_link_wifi_event, NULL, EVENT_BUS_DISPATCH_PUBLISHER,
@@ -611,6 +598,7 @@ esp_err_t device_link_wifi_adapter_bridge_start(void)
     {
         return result;
     }
+    ble_link_service_set_v1_ops(&ops, NULL);
     s_bridge.started = true;
     connectivity_manager_status_snapshot_t status;
 

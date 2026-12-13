@@ -13,6 +13,8 @@ typedef struct weather_service_test_cycle_state
     int64_t retry_due_ms;
     bool cache_dirty;
     int64_t last_cache_write_ms;
+    uint32_t worker_wait_ms;
+    unsigned worker_wait_count;
 } weather_service_test_cycle_state_t;
 
 bool weather_service_test_get_cycle_state(

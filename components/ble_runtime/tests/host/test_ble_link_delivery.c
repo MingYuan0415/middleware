@@ -275,10 +275,10 @@ static void _reset(void)
     {
         .boot_id = BOOT_ID,
         .att_mtu = 23U,
-        .tx_queue_depth = 8U,
     };
 
     TEST_ASSERT_EQUAL(ESP_OK, ble_tx_scheduler_init(&s_scheduler_config));
+    ble_link_gatt_prepare_owner();
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_gatt_init(&config));
     TEST_ASSERT_EQUAL(ESP_OK, ble_gatt_registry_assign_handle(
                           s_command_rx_uuid, RX_HANDLE));

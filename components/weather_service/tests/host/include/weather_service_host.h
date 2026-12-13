@@ -8,6 +8,11 @@
 
 /** @brief Reset all weather worker fakes to successful defaults. */
 void weather_host_reset(void);
+extern bool weather_host_storage_error;
+extern unsigned weather_host_commits;
+unsigned weather_host_phone_requests(void);
+/** @brief Count phone weather requests carrying a resolved location key. */
+unsigned weather_host_known_location_requests(void);
 
 /** @brief Set the fake wall clock used by refresh policy. */
 void weather_host_set_now(int64_t now);

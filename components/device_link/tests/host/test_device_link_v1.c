@@ -60,7 +60,22 @@ static void _test_invalid_requests(void)
     const uint8_t rid_zero[] = {0x01, 0x00};
     const uint8_t trailing[] = {0x01, 0x01, 0x00};
     const uint8_t msb[] = {0x81, 0x01};
-    const uint8_t unknown[] = {0x0a, 0x0a};
+    uint8_t set[] = {0x0a, 1, 0xd8, 0xdc, 0x50, 0x46};
+    const uint8_t clear[] = {0x0b, 2, 0};
+    device_link_v1_request_t decoded;
+    assert(device_link_v1_decode_request(set, sizeof(set), &decoded) == DEVICE_LINK_V1_DECODE_OK);
+    assert(decoded.payload.location.latitude_e2 == -9000 && decoded.payload.location.longitude_e2 == 18000);
+    set[2]--;
+    assert(device_link_v1_decode_request(set, sizeof(set), &decoded) == DEVICE_LINK_V1_DECODE_INVALID_ARGUMENT);
+    set[2]++;
+    set[4]++;
+    assert(device_link_v1_decode_request(set, sizeof(set), &decoded) == DEVICE_LINK_V1_DECODE_INVALID_ARGUMENT);
+    set[4]--;
+    assert(device_link_v1_decode_request(set, 5, &decoded) == DEVICE_LINK_V1_DECODE_INVALID_ARGUMENT);
+    assert(device_link_v1_decode_request(clear, 2, &decoded) == DEVICE_LINK_V1_DECODE_OK);
+    assert(device_link_v1_decode_request(clear, 3, &decoded) == DEVICE_LINK_V1_DECODE_INVALID_ARGUMENT);
+    assert(!device_link_v1_opcode_occupies_slot(0x0a) && !device_link_v1_opcode_occupies_slot(0x0b));
+    const uint8_t unknown[] = {0x0c, 0x0a};
     const uint8_t reserved[] = {0x70, 0x0b};
     const uint8_t empty_ssid[] = {0x04, 0x04, 0x00, 0x00, 0x01};
     const uint8_t open_password[] = {0x04, 0x04, 0x01, 'A', 0x01, 'x', 0x01};
@@ -73,7 +88,7 @@ static void _test_invalid_requests(void)
                                          &request) == DEVICE_LINK_V1_DECODE_ATT_VALUE_NOT_ALLOWED);
     assert(device_link_v1_decode_request(unknown, sizeof(unknown),
                                          &request) == DEVICE_LINK_V1_DECODE_UNKNOWN_OPCODE);
-    assert(request.offending_opcode == 0x0aU);
+    assert(request.offending_opcode == 0x0cU);
     assert(device_link_v1_decode_request(reserved, sizeof(reserved),
                                          &request) == DEVICE_LINK_V1_DECODE_UNKNOWN_OPCODE);
     assert(device_link_v1_decode_request(empty_ssid, sizeof(empty_ssid),
@@ -111,7 +126,7 @@ static void _test_encodings(void)
     record.failure = DEVICE_LINK_V1_WIFI_FAILURE_NONE;
     _expect_hex("get-info-response", out,
                 device_link_v1_encode_info_response(1U, &info, out, sizeof(out)),
-                "810100010002030401f201");
+                "810100010102030401f201");
     _expect_hex("get-status-response", out,
                 device_link_v1_encode_status_response(2U, &snapshot, out,
                         sizeof(out)),
@@ -215,7 +230,7 @@ static void _test_routing(void)
     assert(result.kind == DEVICE_LINK_V1_ROUTE_ATT);
     assert(result.att_error == DEVICE_LINK_V1_ATT_TX_INDICATION_PENDING);
 
-    _fill_route(&input, 10U, 10U, 23U, 2U);
+    _fill_route(&input, 12U, 10U, 23U, 2U);
     device_link_v1_route_write(&input, &result);
     assert(result.kind == DEVICE_LINK_V1_ROUTE_APP);
     assert(result.status == DEVICE_LINK_V1_STATUS_UNSUPPORTED);

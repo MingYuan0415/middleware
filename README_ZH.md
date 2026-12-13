@@ -22,14 +22,14 @@
 | `time_service` | 维护配置的本地时区（产品默认 `CST-8`）、RTC/日历 alarm 桥接、时钟可信度和系统级异步 SNTP 同步 | `event_bus`、`nv_storage`、网络栈等（私有） |
 | `connectivity_manager` | 生产 Wi-Fi 策略唯一所有者；管理多个已保存网络与一次扫描优先的有界连接周期、前台抢占和待机协调。射频按需初始化，没有自动连接开关。无已保存网络时开关仍可上电、按用户请求扫描；五分钟内未完成连接则自动关闭射频 | `event_bus`；`nv_storage`、`wifi_service`（私有） |
 | `wifi_service` | 单射频异步执行层；串行处理扫描、连接、断开和射频挂起，不持久化 STA 凭据 | `event_bus`；ESP-IDF Wi-Fi/网络组件（私有） |
-| `ble_runtime` | NimBLE host、静态 GATT、GAP/ADV、Device Link v1 transport、不可变异步身份和 TX/deadline 调度的唯一底层 owner | `bt`、`device_link`；`nvs_flash`、`nv_storage`、`freertos`、`mt_log`（私有）；P4 使用 `esp_hosted` |
+| `ble_runtime` | NimBLE host、静态 GATT、GAP/ADV、Device Link 1.1 transport、不可变异步身份和 TX/deadline 调度的唯一底层 owner | `bt`、`device_link`；`nvs_flash`、`nv_storage`、`freertos`、`mt_log`（私有）；P4 使用 `esp_hosted` |
 | `device_link_service` | 串行拥有绑定窗口、Numeric Comparison 确认、应用状态和 factory-reset startup gate | `ble_runtime`、`device_link`、`connectivity_manager`、`wifi_service`、`event_bus`、`nv_storage`；`nvs_flash`、`freertos`、`mt_log`（私有） |
 | `factory_reset_service` | 持有版本化恢复出厂 journal；marker 持久化后才重启，并在全部 reset domain 与广告前置条件收敛后清除 marker | `nv_storage`；`mt_log`（私有） |
 | `onboarding_service` | 通过 `nv_storage` 持久化首次引导状态（PENDING / DEFERRED / COMPLETED） | `nv_storage`、`nvs_flash` |
-| `weather_service` | 每个 IPv4 会话完成一次城市级定位（`/api/v1/location`），以服务端下发的 opaque `location_key` 作为位置作用域身份；顺序更新实时、预警、逐小时和逐日数据，并提供 PSRAM 不可变快照及 A/B 离线缓存 | `event_bus`；HTTP、cJSON、FreeRTOS、heap（私有） |
+| `weather_service` | 从 NVS 恢复手机位置或使用 IP 定位，发布不可变快照并对 IP 结果执行 A/B 缓存。 | `event_bus`、NVS、HTTP、cJSON、FreeRTOS、heap |
 | `music_service` | 负责 QQ 音乐扫码登录、个人/推荐/收藏歌单、歌曲 URL/歌词/封面获取，以及有界可编辑播放队列与通过 `audio_service` 独占租约播放 MP3/AAC/FLAC 流；发布不可变快照与小体积播放状态 | `event_bus`；HTTP、cJSON、esp_audio_codec、esp_new_jpeg、NVS、audio_service、time_service 与 FreeRTOS（私有） |
 | `chore_service` | 单一后台杂活 worker：任意任务可提交一次性或周期 job（固定槽位池、协作式取消、挂起后不追补），用于不便在 GUI worker 或调用上下文执行的短时有界工作；禁止 LVGL 调用与长阻塞 | `mt_log`、`esp_timer`、`freertos`、`heap`（私有） |
-| `device_link` | Device Link v1 fixed-binary 编解码与单 slot 操作引擎；不拥有 NimBLE | 无 |
+| `device_link` | Device Link 1.1 fixed-binary 编解码与单 slot 操作引擎；不拥有 NimBLE | 无 |
 
 ## 目录结构
 
@@ -61,13 +61,13 @@ idf_component_register(SRCS "app.c" REQUIRES connectivity_manager event_bus)
 - 介质故障按「确认」处理，而非一次失败即卸载：`sd_storage_service_usage_report_fault()` 先累计计数，只有连续两次上报之间没有任何成功的介质访问（容量查询、内容变更、格式化、重新挂载）才置 `faulted` 并推进代际。单次瞬时超时（抢占、接触不良、时钟变化）因此不会升级成「存储卡未挂载」，用户无需手动重新挂载。
 - `power_service` 的 `poll_irq` 返回已消费的 AXP2101 latched status。非零状态以 `POWER_SERVICE_MSG_SUB_TYPE_IRQ` 和 `power_service_irq_event_t` 发布；该边沿事件使用 flags `0`，不会被 `EVENT_BUS_PUBLISH_FLAG_UI_LATEST` 覆盖。遥测快照仍按独立周期更新。
 - `time_service` 的 RTC 表要求 alarm 功能要么全部不提供，要么完整提供 configure/disable/get_status/clear/poll_interrupt。`time_service_alarm_*` 管理重复 UTC 日历 alarm；worker 以固定 100 ms 周期轮询低有效 RTC_INT，并用 flags `0` 发布 `TIME_SERVICE_MSG_SUB_TYPE_RTC_ALARM` sequence 事件。
-- `connectivity_manager` 是 Wi-Fi profile 和扫描优先有界连接周期的唯一 owner；`wifi_service` 按需初始化。`connectivity_manager_request_sync_profile()` 以非零 client sync ID 接受凭据；相同 ID/相同凭据幂等，相同 ID/不同凭据冲突，新 profile 只有 IPv4 和 durable store 都成功后替换旧 profile。密码永不读回；存储结果不明确时保留旧 profile 并返回可恢复的 storage/internal 错误。Device Link 的 wire codec 在提交前执行 v1 凭据规则：`OPEN` 要求空密码、`PERSONAL` 要求 8..63 个可打印 ASCII 字节、`UNSUPPORTED` 直接 `INVALID_ARGUMENT`；manager 策略本身对直接 App 调用接受 1..64。接纳错误按各方法冻结的 `allowed_statuses` 映射（manager 未运行/停机窗口一律 `UNAVAILABLE`，队列满仅 `start_scan`/`set_credentials` 映射 `RESOURCE_EXHAUSTED`，`start_scan`/`disconnect`/`reconnect_saved` 在有在途操作时同步返回 `BUSY`）。manager 终态若先于 Core v2 table 接纳到达，completion bridge 以容量 1、TTL 1 s 的 deferred 槽暂存并在接纳时合并，槽位不会泄漏为永久 PENDING。
+- `connectivity_manager` 管理 Wi-Fi 档案与扫描优先的有界连接周期。无线电按需启动。Device Link 通过 `request_save_profile()` 保存网络，CONNECT 单独发起连接。
 - `device_link_service` worker 是 ACL、Numeric Comparison 确认、`command_rx`/`server_tx` 投递和清理义务的逻辑 owner。生产队列和 TX completion 通过 task notification 唤醒；worker 按最近绝对 deadline 等待并在每个循环出口 sweep。所有迟到事件以 `{generation, flow_id, token, kind, conn_handle}` 过滤。本地撤销入队不代表完成；worker 在 revoke journal 消失前保持广告暂停并按 100 ms 周期继续推进。
-- provisional/orphan/replacement cleanup 由 owner 按 100/200/400/800/1000 ms 退避保留，port 以固定 `4 + 1 overflow` 容量和物理目标合并避免队列满丢失。pending cleanup 拒绝新 ACL；live terminal cleanup 保留 session/control write fence 和 host-serialized terminate retry，公开 `link_state` 仍可读，广告仅在所有 cleanup 清空后恢复。peer-store 删除采用单次 explicit delete、逐类型 readback 和完整 host-run sticky error，持久化失败不能被同 run 的 RAM absence 冒充成功；deinit 通过双 host barrier 的 fixed-point drain 保留 revoke/cleanup 义务。
+- provisional/orphan/replacement cleanup 由 owner 按 100/200/400/800/1000 ms 退避保留，port 以固定 `4 + 1 overflow` 容量和物理目标合并避免队列满丢失。pending cleanup 拒绝新 ACL；live terminal cleanup 保留 命令写入限制并在 host 串行重试终止操作，广告仅在所有 cleanup 清空后恢复。peer-store 删除采用单次 explicit delete、逐类型 readback 和完整 host-run sticky error，持久化失败不能被同 run 的 RAM absence 冒充成功；deinit 通过双 host barrier 的 fixed-point drain 保留 revoke/cleanup 义务。
 - `ble_runtime` 的 TX scheduler 以固定 `queue_depth + 1` credit 覆盖 queued、in-flight 和待投递 completion，每个成功提交只产生一个终态。ADV START/STOP 失败保留 generation-scoped obligation，并按 100/200/400/800/1000 ms 退避；普通窗口取消使用不受 ADV 队列容量影响的通知唤醒。pairing gate 的 requested-open 与 cleanup/rejected/revoke/drain hold 独立，effective open 仅在 hold mask 为空时成立；被拒绝 ACL 在 CONNECT host callback 内先关 gate 再保留终止义务。
-- Device Link v1 使用 LE Secure Connections Numeric Comparison；绑定替换为本地清 bond 后再配对。`SET_CREDENTIALS` 只持久化不连接。
+- Device Link 1.1 使用 LE Secure Connections Numeric Comparison；绑定替换为本地清 bond 后再配对。`SET_CREDENTIALS` 只持久化不连接。
 - `time_service_set_network_ready()` 是非阻塞电平通知。每个 IPv4 联网周期只启动一次系统 SNTP，首次成功更新后立即停止；掉线和待机也会停止，唤醒后等待 Wi-Fi 重连取得新 IPv4 再同步。应用的“立即校时”可在在线时另行发起一次请求，页面关闭不取消系统请求。
-- `weather_service` 将定位、HTTPS、JSON、重试和缓存全部留在 PSRAM worker 中。每个 IPv4 会话只请求一次定位；手动刷新不重复定位。天气响应携带的 `location_key` 是服务端按 0.1° 网格派生的不透明作用域标识：同一网格恒定、不暴露坐标，key 变化即清空旧数据集并按“实时优先”全量刷新，避免跨网格的陈旧或混合快照；可选的 `district` 区县名为显示字段（本地化成功时出现、永不从设备头回显），不参与位置身份判定；缓存不落盘 key 与 district，重启后由会话定位重新建立。UI 只 acquire/release 不可变快照，事件仅携带 generation、状态和 changed mask。
+- `weather_service` 在 IPv4 或位置变化时发起定位会话。服务端 `location_key` 标识查询范围。切换范围时先刷新实况，再刷新其他数据集。仅 IP 定位快照写入磁盘，保留策略见 [weather_service](components/weather_service/README_ZH.md)。
 - `chore_service` 的 job 是短时有界回调：运行在单 worker 上，串行执行；`run` 须主动轮询取消令牌并及时返回，不得调用 LVGL、发起同步 HTTP 或无限等待。`submit` 成功后参数所有权转移给服务，`release` 在完成、取消或关闭后于 worker 上恰好执行一次；`cancel` 是协作式静默等待（返回即保证 `release` 已执行），拒绝 worker 自身调用。周期 job 从完成时刻固定延迟调度，挂起期间到期不追补，唤醒后最多立即补一次。`suspend`/`resume` 遵循仓库 PAUSE/RESUME 握手（超时回滚），整笔事务由独立生命周期锁串行，杜绝相反命令合并与 ack 互擦；停机会用 STOPPED 位唤醒在途挂起/恢复等待者，不会死锁。job 类 API 可在任意任务调用且与 `deinit` 并发安全：进程生命周期的接纳门先原子关闭、排空在途调用，新实例以新 epoch 重开接纳并沿用单调槽位代际，旧句柄永不指向新实例；仅 init 与并发 deinit 要求调用方串行化。休眠协调中该服务最先挂起、最后恢复。
 - `recorder_service` 的公开 start/pause/resume/stop/play/delete 只接纳命令并立即返回；实际文件系统和音频 I/O 在 Recorder 专属 worker 串行执行。不得把录音或播放主循环提交到 `chore_service`；Chore 仅用于短时、有明确上限的索引、容量和元数据任务。
 
@@ -150,7 +150,7 @@ cmake --build /tmp/mt-chore
 ctest --test-dir /tmp/mt-chore --output-on-failure
 ```
 
-运行 Device Link v1 codec 和 slot 引擎套件：
+运行 Device Link 1.1 codec 和 slot 引擎套件：
 
 ```sh
 cmake -S components/device_link/tests/host -B /tmp/mt-device-link -G Ninja \

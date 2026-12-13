@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 #define DEVICE_LINK_V1_PROTOCOL_MAJOR 1U
-#define DEVICE_LINK_V1_PROTOCOL_MINOR 0U
+#define DEVICE_LINK_V1_PROTOCOL_MINOR 1U
 #define DEVICE_LINK_V1_REQUIRED_ATT_MTU 498U
 #define DEVICE_LINK_V1_MINIMUM_ATT_MTU 23U
 #define DEVICE_LINK_V1_MAX_ATT_VALUE_BYTES 495U
@@ -59,6 +59,8 @@ typedef enum device_link_v1_opcode
     DEVICE_LINK_V1_FORGET = 7,
     DEVICE_LINK_V1_GET_OPERATION = 8,
     DEVICE_LINK_V1_ACK_OPERATION = 9,
+    DEVICE_LINK_V1_SET_WEATHER_LOCATION = 10,
+    DEVICE_LINK_V1_CLEAR_WEATHER_LOCATION = 11,
 } device_link_v1_opcode_t;
 
 typedef enum device_link_v1_event
@@ -149,6 +151,7 @@ typedef struct device_link_v1_snapshot
     device_link_v1_wifi_failure_t failure;
     uint8_t profile_ssid[DEVICE_LINK_V1_MAX_SSID_BYTES];
     uint8_t profile_ssid_length;
+    uint64_t generation; /**< Local manager ordering only. Excluded from wire fields. */
 } device_link_v1_snapshot_t;
 
 typedef struct device_link_v1_credentials
@@ -186,6 +189,11 @@ typedef struct device_link_v1_request
     union
     {
         device_link_v1_credentials_t credentials;
+        struct
+        {
+            int16_t latitude_e2;
+            int16_t longitude_e2;
+        } location;
         uint32_t operation_id;
     } payload;
 } device_link_v1_request_t;

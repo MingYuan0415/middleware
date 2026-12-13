@@ -86,8 +86,8 @@ static void _reset(void)
     s_config.connection_generation = GEN;
     s_config.conn_handle = 7U;
     s_config.att_mtu = 23U;
-    s_config.tx_queue_depth = 32U;
     TEST_ASSERT_EQUAL(ESP_OK, ble_tx_scheduler_init(&s_scheduler_config));
+    ble_link_gatt_prepare_owner();
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_gatt_init(&s_config));
     const uint8_t addr[6] = {0};
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_session_handle_event(
@@ -120,8 +120,8 @@ static void test_registers_two_characteristics(void)
     TEST_ASSERT_EQUAL(ESP_OK, ble_gatt_registry_assign_handle(
                           server_tx, 0x12U));
     ble_link_gatt_update_handles();
-    TEST_ASSERT_EQUAL(0x10U, ble_link_gatt_session_rx_handle());
-    TEST_ASSERT_EQUAL(0x12U, ble_link_gatt_session_tx_handle());
+    TEST_ASSERT_EQUAL(0x10U, ble_link_gatt_command_rx_handle());
+    TEST_ASSERT_EQUAL(0x12U, ble_link_gatt_server_tx_handle());
 }
 
 static void test_att_mtu_clamps_to_profile(void)

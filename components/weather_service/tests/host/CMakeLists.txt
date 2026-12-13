@@ -77,6 +77,7 @@ add_executable(weather_service_worker_test
     "${INTEGRATION_HOST}/host_freertos.c"
     "${WEATHER_DIR}/src/weather_service.c")
 target_include_directories(weather_service_worker_test PRIVATE
+    "${WEATHER_DIR}/../nv_storage/include"
     "${CMAKE_CURRENT_LIST_DIR}"
     include
     "${INTEGRATION_HOST}/include"

@@ -14,9 +14,8 @@ Startup treats a valid `factory.reset` marker as a fail-closed obligation. The
 root runtime clears each reset domain idempotently before it permits network or
 advertising startup:
 
-1. clear the persisted Wi-Fi profile before Connectivity Manager init;
-2. start Device Link in `FACTORY_RESET_GATED` mode so authorization, verifier,
-   bond/CCCD, and volatile transfer state converge while advertising is paused;
+1. clear the persisted phone weather location and Wi-Fi profiles before network startup
+2. start Device Link in `FACTORY_RESET_GATED` mode and clear bonds and CCCDs while advertising is paused
 3. acquire the persistent slow, non-bindable advertising lease while the
    marker is still durable and advertising remains paused;
 4. clear the global marker only after those reset domains and advertising

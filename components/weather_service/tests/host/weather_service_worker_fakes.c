@@ -1,4 +1,7 @@
 #include "weather_service_host.h"
+#include "nv_storage.h"
+#include "nvs.h"
+#include <assert.h>
 
 #include "esp_heap_caps.h"
 #include "event_bus.h"
@@ -528,11 +531,87 @@ bool weather_host_last_event(weather_service_event_t *event)
     return true;
 }
 
+static weather_phone_location_t s_durable;
+unsigned weather_host_commits;
+bool weather_host_storage_error;
+static atomic_uint s_phone_requests;
+static atomic_uint s_known_location_requests;
+
+unsigned weather_host_known_location_requests(void)
+{
+    return atomic_load(&s_known_location_requests);
+}
+
+unsigned weather_host_phone_requests(void)
+{
+    return atomic_load(&s_phone_requests);
+}
+
+esp_err_t nv_storage_set_blob(const char *key, const void *data, size_t length)
+{
+    assert(strcmp(key, "weather.point") == 0 && length == sizeof(s_durable));
+    if (weather_host_storage_error)
+    {
+        return ESP_FAIL;
+    }
+    memcpy(&s_durable, data, length);
+    ++weather_host_commits;
+    return ESP_OK;
+}
+
+esp_err_t nv_storage_get_blob(const char *key, void *output, size_t *size)
+{
+    assert(strcmp(key, "weather.point") == 0 && *size == sizeof(s_durable));
+    if (weather_host_storage_error && s_durable.version)
+    {
+        return ESP_FAIL;
+    }
+    if (!s_durable.version)
+    {
+        return ESP_ERR_NVS_NOT_FOUND;
+    }
+    memcpy(output, &s_durable, *size);
+    return ESP_OK;
+}
+
+esp_err_t nv_storage_erase_key(const char *key)
+{
+    assert(strcmp(key, "weather.point") == 0);
+    if (weather_host_storage_error)
+    {
+        return ESP_FAIL;
+    }
+    if (!s_durable.version)
+    {
+        return ESP_ERR_NVS_NOT_FOUND;
+    }
+    s_durable = (weather_phone_location_t)
+    {
+        0
+    };
+    ++weather_host_commits;
+    return ESP_OK;
+}
+
 esp_err_t weather_service_port_http_get(
     const char *url, const char *token, size_t response_limit,
     uint32_t timeout_ms, uint64_t cancel_generation,
+    const weather_phone_location_t *phone, const char *known_location_key,
     weather_service_http_result_t *result)
 {
+    if (known_location_key != NULL)
+    {
+        assert(phone != NULL && strlen(known_location_key) == 16U);
+        assert(strstr(url, "/weather/") != NULL);
+        assert(strcmp(known_location_key, s_fake_location.location_key) == 0);
+        atomic_fetch_add(&s_known_location_requests, 1U);
+    }
+    if (phone != NULL)
+    {
+        assert((phone->latitude_e2 == -1 && phone->longitude_e2 == 18000) ||
+               (phone->latitude_e2 == 0 && phone->longitude_e2 == 0));
+        atomic_fetch_add(&s_phone_requests, 1U);
+    }
     (void)response_limit;
     (void)timeout_ms;
     memset(result, 0, sizeof(*result));
@@ -804,7 +883,10 @@ esp_err_t weather_service_cache_load(const char *directory,
     esp_err_t result = atomic_load(&s_cache_load_result);
     if (result == ESP_OK)
     {
-        *snapshot = s_cached_snapshot;
+        if (snapshot != NULL)
+        {
+            *snapshot = s_cached_snapshot;
+        }
         *sequence = 7U;
     }
     return result;
@@ -815,7 +897,10 @@ esp_err_t weather_service_cache_store(const char *directory,
 {
     (void)directory;
     (void)snapshot;
-    (void)sequence;
+    if (atomic_load(&s_cache_load_result) == ESP_OK)
+    {
+        assert(sequence > 7U);
+    }
     atomic_fetch_add(&s_cache_writes, 1U);
     return ESP_OK;
 }

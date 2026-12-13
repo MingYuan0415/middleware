@@ -532,8 +532,41 @@ static void _test_pending_state_survives_selected_completion(void)
     }
 }
 
+static void _test_delayed_completion_preserves_live_status(void)
+{
+    for (unsigned save = 0U; save < 2U; ++save)
+    {
+        device_link_v1_engine_t engine;
+        device_link_v1_snapshot_t terminal = _idle();
+        device_link_v1_snapshot_t current = _home_connected();
+        _boot(&engine, &terminal);
+        if (save)
+        {
+            _start_set_credentials(&engine, 42U, DEVICE_LINK_V1_STATUS_ACCEPTED);
+        }
+        else
+        {
+            _start_id(&engine, DEVICE_LINK_V1_OPERATION_SCAN, 42U, DEVICE_LINK_V1_STATUS_ACCEPTED);
+        }
+        current.generation = 7U;
+        device_link_v1_engine_observe_snapshot(&engine, &current);
+        current.generation = 9U;
+        device_link_v1_engine_observe_snapshot(&engine, &current);
+        terminal.generation = 8U;
+        device_link_v1_engine_observe_snapshot(&engine, &terminal);
+        assert(device_link_v1_engine_complete(&engine, 42U, DEVICE_LINK_V1_WIFI_FAILURE_NONE,
+                                              NULL, 0U, &terminal));
+        assert(engine.record.phase == DEVICE_LINK_V1_OPERATION_SUCCEEDED);
+        assert(device_link_v1_snapshot_equal(&engine.current_snapshot, &current));
+        assert(device_link_v1_snapshot_equal(&engine.ordinary_snapshot, &current));
+        _emit_ordinary_then_terminal(&engine);
+        _ack_ok(&engine, 42U);
+    }
+}
+
 int main(void)
 {
+    _test_delayed_completion_preserves_live_status();
     _test_connected_terminal_and_ack_order();
     _test_ack_omits_terminal();
     _test_disconnect_keeps_record();

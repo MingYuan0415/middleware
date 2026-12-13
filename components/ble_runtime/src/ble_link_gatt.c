@@ -133,7 +133,6 @@ static esp_err_t _ble_link_gatt_service_facts(ble_link_service_facts_t *out)
     ble_link_dispatcher_facts_t session_facts;
     bool bond_verified = false;
     bool identity_known = false;
-    bool pairing_window_open = false;
 
     if (ble_link_session_get_facts(config.connection_generation,
                                    &session_facts) != ESP_OK)
@@ -142,27 +141,17 @@ static esp_err_t _ble_link_gatt_service_facts(ble_link_service_facts_t *out)
     }
     (void)ble_link_session_get_security_facts(
         config.connection_generation, &bond_verified, &identity_known);
-    (void)ble_link_session_get_connection_pairing_window(
-        config.connection_generation, &pairing_window_open);
-    out->active_boot_id = session_facts.active_boot_id;
     out->connection_generation = session_facts.connection_generation;
     out->preferred_att_mtu = config.att_mtu;
-    out->conn_handle = config.conn_handle;
     out->encrypted = session_facts.encrypted;
-    out->identity_known = identity_known;
     out->secure_connections_bond_verified = bond_verified;
-    out->pairing_window_open = pairing_window_open;
-    out->peer_addr_type = config.peer_addr_type;
-    memcpy(out->peer_addr, config.peer_addr, sizeof(out->peer_addr));
     return ESP_OK;
 }
 
 static esp_err_t _ble_link_gatt_output(
     const uint8_t *value, size_t len,
-    ble_link_service_tx_channel_t channel, bool is_last,
     const ble_link_operation_identity_t *identity, void *arg)
 {
-    (void)channel;
     (void)arg;
     ble_link_gatt_config_t config;
     uint16_t handle;
@@ -189,7 +178,7 @@ static esp_err_t _ble_link_gatt_output(
 
     return ble_tx_scheduler_submit(
                BLE_TX_SCHEDULER_KIND_INDICATE, identity, handle, value, len,
-               is_last);
+               true);
 }
 
 static int _ble_link_gatt_access(
@@ -248,7 +237,7 @@ static int _ble_link_gatt_access(
     }
     ble_link_work_t *work = NULL;
     esp_err_t result = ble_link_service_accept(
-                           &facts, BLE_LINK_SERVICE_RX_SESSION, context->write_data,
+                           &facts, context->write_data,
                            context->write_len, &work);
 
     if (result == ESP_ERR_INVALID_STATE)
@@ -272,6 +261,11 @@ static int _ble_link_gatt_access(
     result = ble_link_service_execute(work);
     ble_link_service_release_work(work);
     return result == ESP_OK ? 0 : BLE_ATT_ERR_INSUFFICIENT_RESOURCES;
+}
+
+void ble_link_gatt_prepare_owner(void)
+{
+    ble_link_service_init(_ble_link_gatt_output, NULL);
 }
 
 esp_err_t ble_link_gatt_init(const ble_link_gatt_config_t *config)
@@ -300,11 +294,6 @@ esp_err_t ble_link_gatt_init(const ble_link_gatt_config_t *config)
 
     _ble_link_gatt_unlock();
     ble_link_session_init(config->boot_id);
-    const size_t queue_depth = (config->tx_queue_depth > 0U) ?
-                               config->tx_queue_depth : 32U;
-
-    ble_link_service_init(config->boot_id, _ble_link_gatt_output, NULL,
-                          NULL, queue_depth);
     if (!registered)
     {
         esp_err_t result = ble_gatt_registry_register(&s_service);
@@ -474,7 +463,7 @@ esp_err_t ble_link_gatt_get_att_mtu(uint32_t *out_mtu)
     return ESP_OK;
 }
 
-uint16_t ble_link_gatt_session_tx_handle(void)
+uint16_t ble_link_gatt_server_tx_handle(void)
 {
     _ble_link_gatt_lock();
     const uint16_t handle = s_gatt.handles[1];
@@ -483,7 +472,7 @@ uint16_t ble_link_gatt_session_tx_handle(void)
     return handle;
 }
 
-uint16_t ble_link_gatt_session_rx_handle(void)
+uint16_t ble_link_gatt_command_rx_handle(void)
 {
     _ble_link_gatt_lock();
     const uint16_t handle = s_gatt.handles[0];

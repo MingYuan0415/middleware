@@ -184,6 +184,11 @@ static void test_init_rollback_failure_retains_dependencies(void)
     host_nv_storage_reset();
     fake_lifecycle_reset();
     atomic_store(&fake_bridge_fail, true);
+    assert(device_link_service_init(&s_config) == ESP_FAIL);
+    assert(host_freertos_live_queues() == 0U);
+    assert(!atomic_load(&fake_work_registered));
+    atomic_store(&fake_bridge_fail, false);
+    atomic_store(&fake_sync_result, ESP_FAIL);
     atomic_store(&fake_deinit_result, ESP_FAIL);
     assert(device_link_service_init(&s_config) == ESP_FAIL);
     assert(host_freertos_live_queues() == 1U);
@@ -356,6 +361,18 @@ static void test_barrier_timeout_keeps_stop_phase(void)
     _deinit();
 }
 
+static void test_revoke_retries_location_clear_without_radio(void)
+{
+    _init();
+    assert(device_link_service_set_enabled(false, 2000U) == ESP_OK);
+    atomic_store(&fake_location_fail, true);
+    assert(device_link_service_revoke_binding() == ESP_OK);
+    _wait_count(&fake_location_clears, 2U);
+    assert(atomic_load(&fake_revoke_pending));
+    atomic_store(&fake_revoke_pending, false);
+    _deinit();
+}
+
 static void test_shutdown_waits_for_revoke(void)
 {
     _init();
@@ -444,6 +461,7 @@ int main(void)
     test_shutdown_retains_cleanup_and_latest_target();
     test_cleanup_timeout_preserves_resources_for_deinit();
     test_barrier_timeout_keeps_stop_phase();
+    test_revoke_retries_location_clear_without_radio();
     test_shutdown_waits_for_revoke();
     test_delayed_adv_completion_updates_idle_service();
     test_immediate_reversals_and_idempotence();

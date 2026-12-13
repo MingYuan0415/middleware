@@ -25,8 +25,6 @@ device_link_v1_status_t device_link_wifi_adapter_submit(
     const device_link_v1_credentials_t *credentials,
     uint32_t operation_id, void *arg);
 
-esp_err_t device_link_wifi_adapter_get_descriptor(const void **descriptor);
-
 esp_err_t device_link_wifi_adapter_bridge_start(void);
 void device_link_wifi_adapter_bridge_stop(void);
 

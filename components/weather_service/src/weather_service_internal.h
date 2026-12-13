@@ -15,6 +15,13 @@ typedef enum
     WEATHER_SERVICE_KIND_COUNT,
 } weather_service_kind_t;
 
+typedef struct weather_phone_location
+{
+    uint16_t version;
+    int16_t latitude_e2;
+    int16_t longitude_e2;
+} weather_phone_location_t;
+
 typedef struct weather_service_http_result
 {
     uint8_t *body;
@@ -34,6 +41,7 @@ typedef struct weather_service_fetch_result
 esp_err_t weather_service_port_http_get(
     const char *url, const char *token, size_t response_limit,
     uint32_t timeout_ms, uint64_t cancel_generation,
+    const weather_phone_location_t *phone, const char *known_location_key,
     weather_service_http_result_t *result);
 void weather_service_port_http_result_release(
     weather_service_http_result_t *result);
@@ -55,6 +63,7 @@ esp_err_t weather_service_parse_weather(weather_service_kind_t kind,
                                         uint32_t *changed_mask);
 void weather_service_parse_init(void);
 
+/* A null snapshot requests only the latest CRC-validated IP sequence. */
 esp_err_t weather_service_cache_load(const char *directory,
                                      weather_service_snapshot_t *snapshot, uint64_t *sequence);
 esp_err_t weather_service_cache_store(const char *directory,

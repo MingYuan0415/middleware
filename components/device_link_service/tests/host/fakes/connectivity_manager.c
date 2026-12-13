@@ -140,21 +140,6 @@ void connectivity_manager_fake_set_scan(
     }
 }
 
-esp_err_t connectivity_manager_request_sync_profile(
-    const connectivity_manager_credentials_t *credentials,
-    connectivity_manager_client_sync_id_t client_sync_id,
-    connectivity_manager_operation_id_t *operation_id)
-{
-    if (credentials == NULL || credentials->ssid == NULL ||
-            credentials->password == NULL || client_sync_id == 0U)
-    {
-        return ESP_ERR_INVALID_ARG;
-    }
-    s_status.wifi_enabled = true;
-    s_status.applied_client_sync_id = client_sync_id;
-    return _admit(operation_id);
-}
-
 esp_err_t connectivity_manager_request_wifi_disable(
     connectivity_manager_operation_id_t *operation_id)
 {

@@ -10,6 +10,8 @@
 
 extern atomic_bool fake_cleanup_pending;
 extern atomic_bool fake_revoke_pending;
+extern atomic_uint fake_location_clears;
+extern atomic_bool fake_location_fail;
 extern atomic_bool fake_delay_adv;
 extern atomic_int fake_drain_result;
 extern atomic_int fake_revoke_result;

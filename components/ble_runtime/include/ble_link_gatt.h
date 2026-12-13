@@ -28,7 +28,6 @@ typedef struct ble_link_gatt_config
     uint8_t peer_addr_type;       /**< SMP peer identity address type. */
     uint8_t peer_addr[6];         /**< SMP peer identity address. */
     uint16_t att_mtu;             /**< Negotiated ATT MTU, 23 default. */
-    size_t tx_queue_depth;        /**< TX scheduler queue depth. */
 } ble_link_gatt_config_t;
 
 /**
@@ -39,9 +38,11 @@ typedef struct ble_link_gatt_config
  */
 void ble_link_gatt_set_work_submit(ble_link_work_submit_fn submit, void *arg);
 
+/** @brief Initialize the operation engine once before starting the service owner. */
+void ble_link_gatt_prepare_owner(void);
+
 /**
- * @brief Register the Device Link service characteristics and initialize
- * the link service.
+ * @brief Register the Device Link service characteristics for the transport.
  *
  * Must be called before the registry is sealed. Registers command_rx (write)
  * and server_tx (indicate).
@@ -120,8 +121,8 @@ esp_err_t ble_link_gatt_set_att_mtu(
  */
 esp_err_t ble_link_gatt_get_att_mtu(uint32_t *out_mtu);
 
-uint16_t ble_link_gatt_session_tx_handle(void);
-uint16_t ble_link_gatt_session_rx_handle(void);
+uint16_t ble_link_gatt_server_tx_handle(void);
+uint16_t ble_link_gatt_command_rx_handle(void);
 
 #ifdef __cplusplus
 }

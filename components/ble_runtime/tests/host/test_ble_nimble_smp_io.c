@@ -510,15 +510,11 @@ static void test_open_requested_after_persistent_event(smp_fixture_t *fixture)
 }
 
 static esp_err_t _service_output(const uint8_t *value, size_t len,
-                                 ble_link_service_tx_channel_t channel,
-                                 bool is_last,
                                  const ble_link_operation_identity_t *identity,
                                  void *arg)
 {
     (void)value;
     (void)len;
-    (void)channel;
-    (void)is_last;
     (void)identity;
     (void)arg;
     return ESP_OK;
@@ -535,8 +531,7 @@ static void test_real_service_publish_and_retire(smp_fixture_t *fixture)
     ble_link_session_init(TEST_BOOT_ID);
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_session_handle_event(
                           11U, BLE_LINK_SESSION_EVENT_ACL_CONNECTED));
-    ble_link_service_init(TEST_BOOT_ID, _service_output, NULL, NULL, 0U);
-    ble_link_service_set_pairing_window(true);
+    ble_link_service_init(_service_output, NULL);
     TEST_ASSERT_EQUAL(ESP_OK, ble_link_service_on_connect(11U, 7U));
     TEST_ASSERT_EQUAL(ESP_OK,
                       ble_link_service_allocate_confirmation_token(&token));

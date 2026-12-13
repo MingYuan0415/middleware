@@ -30,8 +30,6 @@ typedef enum
 {
     BLE_GATT_REGISTRY_ADMISSION_PUBLIC_MINIMUM = 0,
     BLE_GATT_REGISTRY_ADMISSION_ENCRYPTED_SC_BOND,
-    BLE_GATT_REGISTRY_ADMISSION_AUTHORIZED,
-    BLE_GATT_REGISTRY_ADMISSION_AUTHORIZED_TRANSFER,
 } ble_gatt_registry_admission_t;
 
 /** @brief Access operation, translated by the transport port. */

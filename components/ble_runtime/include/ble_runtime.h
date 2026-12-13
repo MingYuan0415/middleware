@@ -11,6 +11,15 @@
 extern "C" {
 #endif
 
+/** @brief Persist an authenticated weather override, or erase it when set is false. */
+typedef esp_err_t (*ble_runtime_weather_location_fn_t)(bool set, int16_t latitude_e2,
+        int16_t longitude_e2);
+
+/** @brief Install the product handler before starting the BLE host.
+ * @param handler Boot-lifetime handler, or NULL for an unavailable service.
+ */
+void ble_runtime_set_weather_location_handler(ble_runtime_weather_location_fn_t handler);
+
 /** @brief Runtime lifecycle states. */
 typedef enum
 {

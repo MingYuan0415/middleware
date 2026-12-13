@@ -62,7 +62,6 @@ typedef enum
     CONNECTIVITY_MANAGER_FAILURE_LINK_LOST,
     CONNECTIVITY_MANAGER_FAILURE_RADIO_UNAVAILABLE,
     CONNECTIVITY_MANAGER_FAILURE_STORAGE,
-    CONNECTIVITY_MANAGER_FAILURE_CONFLICT,
     CONNECTIVITY_MANAGER_FAILURE_INTERNAL,
 } connectivity_manager_failure_t;
 
@@ -91,9 +90,6 @@ typedef struct connectivity_manager_credentials
     size_t password_length;                   /**< Number of password bytes. */
     connectivity_manager_security_t security; /**< Requested security mode. */
 } connectivity_manager_credentials_t;
-
-/** @brief Nonzero client identity used to make profile sync idempotent. */
-typedef uint64_t connectivity_manager_client_sync_id_t;
 
 /** @brief Password-free description of one saved network. */
 typedef struct connectivity_manager_profile_info
@@ -169,10 +165,7 @@ typedef struct connectivity_manager_status_snapshot
     bool radio_idle_timeout;                        /**< Last off came from the no-profile window. */
     bool operation_complete;                        /**< Foreground terminal event. */
     bool operation_canceled;                        /**< Owner confirmed cancellation. */
-    bool operation_conflict;                        /**< Sync identity conflict. */
     uint64_t profile_revision;                       /**< Durable profile revision. */
-    connectivity_manager_client_sync_id_t
-    applied_client_sync_id;                         /**< Last durable sync id. */
     char ssid[CONNECTIVITY_MANAGER_SSID_MAX_BYTES + 1U]; /**< Selected profile SSID. */
 } connectivity_manager_status_snapshot_t;
 
@@ -254,12 +247,6 @@ esp_err_t connectivity_manager_request_scan(
  */
 esp_err_t connectivity_manager_request_connect(
     const connectivity_manager_credentials_t *credentials,
-    connectivity_manager_operation_id_t *out_operation_id);
-
-/** @brief Synchronize a saved profile without per-command confirmation. */
-esp_err_t connectivity_manager_request_sync_profile(
-    const connectivity_manager_credentials_t *credentials,
-    connectivity_manager_client_sync_id_t client_sync_id,
     connectivity_manager_operation_id_t *out_operation_id);
 
 /**

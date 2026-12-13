@@ -351,6 +351,14 @@ static void test_status_event_completes_save(void)
     assert(device_link_wifi_adapter_submit(
                DEVICE_LINK_V1_OPERATION_SET_CREDENTIALS, &credentials, 9U,
                NULL) == DEVICE_LINK_V1_STATUS_ACCEPTED);
+    connectivity_manager_status_snapshot_t ordinary = status;
+    ordinary.generation++;
+    ordinary.operation_complete = false;
+    ordinary.operation_id = 0U;
+    event_bus_fake_publish(CONNECTIVITY_MANAGER_MSG,
+                           CONNECTIVITY_MANAGER_MSG_SUB_TYPE_STATUS_SNAPSHOT,
+                           &ordinary, sizeof(ordinary));
+    assert(ble_link_service_fake_complete_count() == 0U);
     event_bus_fake_publish(CONNECTIVITY_MANAGER_MSG,
                            CONNECTIVITY_MANAGER_MSG_SUB_TYPE_STATUS_SNAPSHOT,
                            &status, sizeof(status));
@@ -657,6 +665,31 @@ static void test_bridge_start_seeds_generation_zero(void)
     device_link_wifi_adapter_bridge_stop();
 }
 
+static void test_deferred_radio_state(void)
+{
+    connectivity_manager_status_snapshot_t status =
+    {
+        .generation = 1U, .state = CONNECTIVITY_MANAGER_STATE_IDLE,
+        .available = true, .radio_available = false,
+    };
+    connectivity_manager_fake_reset();
+    ble_link_service_fake_reset();
+    connectivity_manager_fake_set_status(&status);
+    assert(device_link_wifi_adapter_bridge_start() == ESP_OK);
+    assert(ble_link_service_fake_last_snapshot()->state == DEVICE_LINK_V1_WIFI_IDLE);
+    status.failure = CONNECTIVITY_MANAGER_FAILURE_STORAGE;
+    ++status.generation;
+    event_bus_fake_publish(CONNECTIVITY_MANAGER_MSG, CONNECTIVITY_MANAGER_MSG_SUB_TYPE_STATUS_SNAPSHOT,
+                           &status, sizeof(status));
+    assert(ble_link_service_fake_last_snapshot()->failure == DEVICE_LINK_V1_WIFI_FAILURE_STORAGE);
+    status.failure = CONNECTIVITY_MANAGER_FAILURE_RADIO_UNAVAILABLE;
+    ++status.generation;
+    event_bus_fake_publish(CONNECTIVITY_MANAGER_MSG, CONNECTIVITY_MANAGER_MSG_SUB_TYPE_STATUS_SNAPSHOT,
+                           &status, sizeof(status));
+    assert(ble_link_service_fake_last_snapshot()->state == DEVICE_LINK_V1_WIFI_UNAVAILABLE);
+    device_link_wifi_adapter_bridge_stop();
+}
+
 static void test_radio_unavailable_keeps_saved_profile(void)
 {
     connectivity_manager_status_snapshot_t status;
@@ -733,6 +766,7 @@ int main(void)
     test_missing_engine_operation_drops_terminal();
     test_bridge_start_seeds_saved_profile();
     test_bridge_start_seeds_generation_zero();
+    test_deferred_radio_state();
     test_radio_unavailable_keeps_saved_profile();
     puts("adapter recovery: immutable status/scan retry, new-slot isolation, bridge retirement passed");
     return 0;

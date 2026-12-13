@@ -195,9 +195,20 @@ static uint32_t _weather_port_retry_after(
     return seconds;
 }
 
+static esp_err_t _weather_port_coordinate(esp_http_client_handle_t client,
+        const char *name, int16_t e2)
+{
+    char value[12];
+    const unsigned magnitude = (unsigned)abs((int)e2);
+    snprintf(value, sizeof(value), "%s%u.%02u", e2 < 0 ? "-" : "",
+             magnitude / 100U, magnitude % 100U);
+    return _weather_port_set_header(client, name, value);
+}
+
 esp_err_t weather_service_port_http_get(
     const char *url, const char *token, size_t response_limit,
     uint32_t timeout_ms, uint64_t cancel_generation,
+    const weather_phone_location_t *phone, const char *known_location_key,
     weather_service_http_result_t *result)
 {
     if (url == NULL || result == NULL || response_limit == 0U)
@@ -271,6 +282,21 @@ esp_err_t weather_service_port_http_get(
             error = ESP_ERR_INVALID_ARG;
             goto exit;
         }
+    }
+    if (phone != NULL &&
+            (_weather_port_coordinate(client, "X-MT-Location-Latitude", phone->latitude_e2) != ESP_OK ||
+             _weather_port_coordinate(client, "X-MT-Location-Longitude", phone->longitude_e2) != ESP_OK ||
+             _weather_port_set_header(client, "X-MT-Location-Provider", "android") != ESP_OK))
+    {
+        error = ESP_ERR_INVALID_ARG;
+        goto exit;
+    }
+    if (known_location_key != NULL &&
+            _weather_port_set_header(client, "X-MT-Known-Location-Key",
+                                     known_location_key) != ESP_OK)
+    {
+        error = ESP_ERR_INVALID_ARG;
+        goto exit;
     }
     error = _weather_port_set_header(client, "Accept", "application/json");
     if (error != ESP_OK)

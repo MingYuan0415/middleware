@@ -56,7 +56,7 @@ Wi-Fi 连接策略 owner：策略 worker 持有已保存网络列表，并在每
 - `connectivity_manager_init()` / `deinit()` / `suspend()` / `resume()`：生命周期与待机。
 - `connectivity_manager_clear_persisted_profile()`：初始化前幂等擦除持久化 profile。
 - 前台命令：`request_scan()`、`request_wifi_power_on()`、`request_wifi_enable()`、
-  `request_wifi_disable()`、`request_connect()`、`request_sync_profile()`、
+  `request_wifi_disable()`、`request_connect()`、
   `request_save_profile()`、`request_connect_network()`、`request_forget_network()`、
   `request_forget()`、`cancel()`；均返回非零 `operation_id`。每个已接纳操作都有且
   只有一个终态，包括存储和射频失败路径。
@@ -89,7 +89,7 @@ profile 下标，`status.attempt_ordinal` 是候选的 1-based 序号，
 - Kconfig：`CONNECTIVITY_MANAGER_TASK_STACK`（默认 8192）、
   `CONNECTIVITY_MANAGER_QUEUE_DEPTH`（默认 8）。
 - `CONNECTIVITY_MANAGER_MAX_CONNECT_FAILURES` 为编译期常量（3）。
-- CMake：`REQUIRES event_bus`；`PRIV_REQUIRES freertos mbedtls mt_log nvs_flash nv_storage wifi_service`。
+- CMake：`REQUIRES event_bus`；`PRIV_REQUIRES freertos mt_log nvs_flash nv_storage wifi_service`。
 - 运行时由 `connectivity_manager_config_t` 配置；`no_profile_radio_window_ms` 是无档位
   开关窗口（0 表示关闭自动断电）。
 
@@ -110,11 +110,10 @@ profile 下标，`status.attempt_ordinal` 是候选的 1-based 序号，
 ## 持久化记录
 
 `wifi_profile` NVS 键保存带版本记录：magic、version、count、active index、`wifi_enabled`、
-revision、Device Link 同步窗口以及五个固定 103 字节条目槽。v1/v2/v3 单档记录和 592 字节
-v4 多档记录在加载时迁移到 v5；v4 的 `auto_connect` 字节映射为 `wifi_enabled`。
+revision 和五个 103 字节条目槽。v6 记录共 544 字节。
 
 ## 测试边界
 
-- `tests/connectivity` 将真实 manager/executor 与受控射频边界链接，覆盖 profile 迁移、
+- `tests/connectivity` 将真实 manager/executor 与受控射频边界链接，覆盖 档案校验、
   有界连接周期、扫描匹配、关闭/重开、suspend/resume 和取消。
 - 宿主不覆盖 Wi-Fi 驱动、RF、关联/DHCP 时序和 NVS 掉电，需要上板验证。
