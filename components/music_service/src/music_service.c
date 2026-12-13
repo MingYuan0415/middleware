@@ -3406,11 +3406,6 @@ esp_err_t music_service_logout(void)
            pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
-esp_err_t music_service_reset_persisted_state(void)
-{
-    return music_net_erase_credential();
-}
-
 esp_err_t music_service_refresh_home(bool force)
 {
     if (s_music.api_queue == NULL || music_service_lock() != ESP_OK)
