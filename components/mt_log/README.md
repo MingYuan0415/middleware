@@ -34,5 +34,6 @@ Public header `include/mt_log.h`:
 
 ## Test Boundary
 
-- No `tests/host`; the behavior is equivalent to wrapping the ESP-IDF logging
-  macros.
+- `tests/host` checks tag and level forwarding, the default level, and that
+  filtered log arguments are never evaluated. It replaces the ESP-IDF output
+  macros with a capture function.

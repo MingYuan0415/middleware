@@ -32,5 +32,7 @@ Public header `include/onboarding_service.h`:
 
 ## Test Boundary
 
-- No `tests/host`.
+- `tests/host` covers missing or invalid values, recovery after reinitialization,
+  and retries after read or write failures. Failed writes leave the previous
+  state visible.
 - The host does not cover NVS power loss or the real first-boot path.
