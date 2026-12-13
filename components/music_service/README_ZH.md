@@ -67,8 +67,7 @@ worker 在首次播放时懒创建，使用 PSRAM 栈，并通过 `audio_service
   `fcg_get_profile_homepage.fcg` 校验当前会话，成功后才发布 `READY` 与
   `logged_in`。网络、HTTP、限流与解析失败会退避重试；已知的登录失效 code
   才进入 `AUTH_REQUIRED`。`READY` 期间每十分钟复查；网络就绪边沿与二维码登录
-  成功会唤醒验证，重复连接快照不会重置计时。`expires_at` 仍保留在凭据 Blob
-  中以兼容旧数据，但不再作为 `musickey` 有效期使用。
+  成功会唤醒验证，重复连接快照不会重置计时。
 - 每个账号请求在入队时捕获凭证代次。worker 会拒绝过期命令，网络结果在写入
   快照或改变账号状态前还会再次校验代次。只有实际携带已验证凭证的请求才解释
   鉴权业务码；二维码 code exchange 的失败保持普通登录失败语义。会话失效会

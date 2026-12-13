@@ -374,11 +374,6 @@ static esp_err_t _credential_from_data(const cJSON *data, uint16_t login_type,
                       sizeof(credential->refresh_key));
     music_json_string(data, "refresh_token", credential->refresh_token,
                       sizeof(credential->refresh_token));
-    credential->expires_at = music_json_u32(data, "expired_at");
-    if (credential->expires_at == 0U)
-    {
-        credential->expires_at = music_json_u32(data, "expiredAt");
-    }
     return credential->musicid[0] != '\0' &&
            credential->musickey[0] != '\0' ? ESP_OK :
            ESP_ERR_INVALID_RESPONSE;

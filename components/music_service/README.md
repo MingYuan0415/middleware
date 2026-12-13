@@ -81,8 +81,6 @@ clearing waits for the active HTTP transfer to finish.
   move the service to `AUTH_REQUIRED`. While `READY`, validation repeats every
   ten minutes. Readiness edge notifications and successful QR login trigger the
   validator, while duplicate connectivity snapshots do not restart its timer.
-  `expires_at` remains in the credential blob for compatibility but is not used
-  as the `musickey` lifetime.
 - Every account-bearing request captures the credential generation when it is
   queued. The worker rejects stale commands, and every network result is checked
   again before it may install a snapshot or change account state. Authentication

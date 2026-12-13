@@ -23,7 +23,7 @@
 
 #define MUSIC_CREDENTIAL_KEY "music_cred"
 #define MUSIC_CREDENTIAL_MAGIC 0x4D555331U
-#define MUSIC_CREDENTIAL_VERSION 1U
+#define MUSIC_CREDENTIAL_VERSION 2U
 #define MUSIC_PLAYLIST_CACHE_SLOTS 5U
 #define MUSIC_IMAGE_CACHE_SLOTS 3U
 #define MUSIC_SERVICE_QUEUE_WINDOW_SONGS 30U
@@ -49,7 +49,6 @@ typedef struct music_credential_blob
     char musickey[512];
     char refresh_key[256];
     char refresh_token[256];
-    uint32_t expires_at;
 } music_credential_blob_t;
 
 typedef enum
