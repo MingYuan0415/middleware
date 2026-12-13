@@ -29,8 +29,7 @@
 #define MUSIC_SERVICE_QUEUE_WINDOW_SONGS 30U
 #define MUSIC_SERVICE_QUEUE_PAGE_SONGS 20U
 #define MUSIC_SERVICE_QUEUE_FETCH_PAGE 10U
-#define MUSIC_SERVICE_QUEUE_REMOVAL_BYTES \
-    ((MUSIC_SERVICE_MAX_QUEUE_TRACKS + 7U) / 8U)
+#define MUSIC_SERVICE_QUEUE_REMOVAL_BYTES(total) (((total) + 7U) / 8U)
 #define MUSIC_SERVICE_SESSION_CHECK_INTERVAL_MS (10U * 60U * 1000U)
 #define MUSIC_SERVICE_SESSION_RETRY_MS (30U * 1000U)
 #define MUSIC_SERVICE_SESSION_CHECK_POLL_MS (10U * 1000U)
@@ -176,14 +175,13 @@ typedef struct music_service_runtime
     uint16_t play_skip_count;
     uint16_t queue_source_total;
     uint16_t queue_total;
-    uint16_t queue_removed_count;
     uint16_t queue_view_offset;
     uint16_t queue_view_count;
     uint16_t queue_view_pending_offset;
     uint16_t queue_view_pending_count;
     uint64_t queue_epoch;
     uint64_t queue_view_epoch;
-    uint8_t queue_removed[MUSIC_SERVICE_QUEUE_REMOVAL_BYTES];
+    uint8_t queue_removed[MUSIC_SERVICE_QUEUE_REMOVAL_BYTES(MUSIC_SERVICE_MAX_QUEUE_TRACKS)];
     bool play_valid;
     bool login_active;
     bool queue_view_pending;

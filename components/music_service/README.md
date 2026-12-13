@@ -114,9 +114,10 @@ clearing waits for the active HTTP transfer to finish.
   window around the current track. When playback approaches a window edge it
   prefetches the next provider page; `next`, `prev`, auto-advance, and
   `queue_play` fetch a missing page on demand. Local queue removals are tracked
-  as a bitmap and filtered from later windows; the source playlist is not
-  modified. This keeps memory independent of playlist length while allowing
-  playback to cross provider pages.
+  in a bitmap and leave the source playlist intact. Building a window copies
+  one bit per source track, rounded up to whole bytes. Each request ends at
+  the last track needed for the window or the provider page limit. Only a
+  complete window enters the cache.
 - Catalog parsers accept current (`mid`, `file.media_mid`, `dirinfo`) and legacy
   (`songmid`, `strMediaMid`, `dissname`) response names. Song URL requests use
   `CgiGetVkey` array parameters and `media_mid` filenames; lyrics use `crypt: 0`
@@ -149,8 +150,10 @@ quality (128 kbps) so first playback starts faster on constrained networks.
 
 The pure QQ login protocol parsers, credential syntax checks, the
 reference-counted snapshot allocator, the queue removal transition table, and
-the queue window/page/removal mapping helpers have standalone host tests. The
-simulator exercises login, session expiry, late-page cleanup and the UI states
+the queue window/page/removal mapping helpers have standalone host tests.
+Queue view tests also cover filtering across pages, short responses, fetch
+errors, and the request limit. The simulator exercises login, session expiry,
+late-page cleanup and the UI states
 for validating and storage-failed credentials. Network, TLS, NVS, the real
 server validation response and playback still require real-account/on-device
 validation; Wi-Fi, I2S/DMA, ES8311, and battery behavior are outside host-test

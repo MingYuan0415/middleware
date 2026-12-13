@@ -6,6 +6,7 @@
 #include "music_service_cache.h"
 #include "music_http.h"
 #include "music_queue_model.h"
+#include "music_queue_view.h"
 #include "music_snapshot.h"
 
 #include "audio_service.h"
@@ -341,7 +342,6 @@ static void _music_service_clear_account_locked(
     s_music.queue = NULL;
     s_music.queue_total = 0U;
     s_music.queue_source_total = 0U;
-    s_music.queue_removed_count = 0U;
     memset(s_music.queue_removed, 0, sizeof(s_music.queue_removed));
     ++s_music.queue_epoch;
     if (s_music.queue_epoch == 0U)
@@ -924,29 +924,19 @@ static music_queue_snapshot_t *_music_service_queue_alloc(
     const music_playlist_ref_t *ref, uint16_t total, uint16_t offset,
     uint16_t count)
 {
-    if (ref == NULL || count == 0U || total == 0U || offset >= total ||
-            count > (uint16_t)(total - offset))
-    {
-        return NULL;
-    }
-    const size_t bytes = offsetof(music_queue_snapshot_t, songs) +
-                         (size_t)count * sizeof(music_song_t);
-    music_queue_snapshot_t *queue = music_snapshot_alloc(bytes, NULL);
+    music_queue_snapshot_t *queue = music_queue_snapshot_alloc(
+                                        ref, total, offset, count);
     if (queue != NULL)
     {
         queue->generation = music_service_next_generation();
-        queue->ref = *ref;
-        queue->total = total;
-        queue->offset = offset;
-        queue->count = count;
     }
     return queue;
 }
 
-static uint8_t *_music_service_queue_removed_copy(void)
+static uint8_t *_music_service_queue_removed_copy(uint16_t source_total)
 {
-    uint8_t *copy = heap_caps_malloc(MUSIC_SERVICE_QUEUE_REMOVAL_BYTES,
-                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    const size_t bytes = MUSIC_SERVICE_QUEUE_REMOVAL_BYTES(source_total);
+    uint8_t *copy = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (copy == NULL)
     {
         return NULL;
@@ -956,7 +946,7 @@ static uint8_t *_music_service_queue_removed_copy(void)
         heap_caps_free(copy);
         return NULL;
     }
-    memcpy(copy, s_music.queue_removed, MUSIC_SERVICE_QUEUE_REMOVAL_BYTES);
+    memcpy(copy, s_music.queue_removed, bytes);
     music_service_unlock();
     return copy;
 }
@@ -964,35 +954,28 @@ static uint8_t *_music_service_queue_removed_copy(void)
 static music_queue_snapshot_t *_music_service_queue_from_playlist_snapshot(
     const music_playlist_snapshot_t *playlist)
 {
-    if (playlist == NULL || playlist->count == 0U)
-    {
-        return NULL;
-    }
-    uint32_t total = playlist->total;
-    if (total == 0U)
-    {
-        total = (uint32_t)playlist->offset + playlist->count;
-    }
-    if (total > MUSIC_SERVICE_MAX_QUEUE_TRACKS ||
-            playlist->offset >= total)
-    {
-        return NULL;
-    }
-    uint16_t count = playlist->count;
-    if ((uint32_t)playlist->offset + count > total)
-    {
-        count = (uint16_t)(total - playlist->offset);
-    }
-    music_queue_snapshot_t *queue = _music_service_queue_alloc(
-                                        &playlist->playlist.ref,
-                                        (uint16_t)total, playlist->offset,
-                                        count);
+    music_queue_snapshot_t *queue =
+        music_queue_snapshot_from_playlist(playlist);
     if (queue != NULL)
     {
-        memcpy(queue->songs, playlist->songs,
-               (size_t)count * sizeof(queue->songs[0]));
+        queue->generation = music_service_next_generation();
     }
     return queue;
+}
+
+typedef struct music_queue_fetch_context
+{
+    uint32_t credential_generation;
+    const music_playlist_ref_t *ref;
+} music_queue_fetch_context_t;
+
+static esp_err_t _music_service_fetch_queue_page(
+    void *context, uint16_t offset, uint16_t count,
+    music_playlist_snapshot_t **page)
+{
+    const music_queue_fetch_context_t *fetch = context;
+    return music_net_fetch_playlist(fetch->credential_generation, fetch->ref,
+                                    offset, count, page);
 }
 
 /**
@@ -1003,7 +986,7 @@ static music_queue_snapshot_t *_music_service_queue_from_playlist_snapshot(
  */
 static esp_err_t _music_service_queue_build_view(
     uint32_t credential_generation, const music_playlist_ref_t *ref,
-    uint16_t source_total, const uint8_t *removed, uint16_t removed_count,
+    uint16_t source_total, const uint8_t *removed,
     uint16_t total, uint16_t offset, uint16_t count,
     music_queue_snapshot_t **snapshot)
 {
@@ -1017,80 +1000,25 @@ static esp_err_t _music_service_queue_build_view(
     {
         count = (uint16_t)(total - offset);
     }
-    uint16_t source_cursor = 0U;
-    if (!music_queue_logical_to_source(source_total, removed, offset,
-                                       &source_cursor))
-    {
-        return ESP_ERR_INVALID_ARG;
-    }
     music_queue_snapshot_t *view = _music_service_queue_alloc(
                                        ref, total, offset, count);
     if (view == NULL)
     {
         return ESP_ERR_NO_MEM;
     }
-    uint16_t produced = 0U;
-    uint32_t pages = 0U;
-    while (produced < count && source_cursor < source_total)
+    music_queue_fetch_context_t fetch =
     {
-        uint32_t fetch = (uint32_t)(count - produced) + removed_count;
-        if (fetch > MUSIC_SERVICE_MAX_SONGS)
-        {
-            fetch = MUSIC_SERVICE_MAX_SONGS;
-        }
-        music_playlist_snapshot_t *page = NULL;
-        const esp_err_t fetch_result = music_net_fetch_playlist(
-                                           credential_generation, ref,
-                                           source_cursor, (uint16_t)fetch,
-                                           &page);
-        if (fetch_result != ESP_OK)
-        {
-            music_snapshot_release(view);
-            return fetch_result;
-        }
-        if (page == NULL || page->count == 0U)
-        {
-            const uint32_t page_total = page != NULL ? page->total : 0U;
-            music_snapshot_release(page);
-            if (page_total <= source_cursor ||
-                    source_cursor >= source_total)
-            {
-                break;
-            }
-            music_snapshot_release(view);
-            return ESP_ERR_INVALID_RESPONSE;
-        }
-        for (uint16_t index = 0U; index < page->count &&
-                produced < count; ++index)
-        {
-            const uint32_t source_index = (uint32_t)page->offset + index;
-            if (source_index >= source_total)
-            {
-                break;
-            }
-            if (music_queue_source_is_removed(removed, source_total,
-                                              (uint16_t)source_index))
-            {
-                continue;
-            }
-            view->songs[produced++] = page->songs[index];
-        }
-        source_cursor = (uint16_t)(page->offset + page->count);
-        music_snapshot_release(page);
-        if (++pages > 32U)
-        {
-            music_snapshot_release(view);
-            return ESP_ERR_INVALID_RESPONSE;
-        }
-    }
-    if (produced == 0U ||
-            ((uint32_t)offset + produced < total &&
-             source_cursor >= source_total))
+        .credential_generation = credential_generation,
+        .ref = ref,
+    };
+    const esp_err_t result = music_queue_view_fill(
+                                 view, source_total, removed,
+                                 _music_service_fetch_queue_page, &fetch);
+    if (result != ESP_OK)
     {
         music_snapshot_release(view);
-        return ESP_ERR_INVALID_RESPONSE;
+        return result;
     }
-    view->count = produced;
     *snapshot = view;
     return ESP_OK;
 }
@@ -1136,7 +1064,6 @@ static bool _music_service_queue_install_source(
     s_music.queue = queue;
     s_music.queue_source_total = source_total;
     s_music.queue_total = source_total;
-    s_music.queue_removed_count = 0U;
     memset(s_music.queue_removed, 0, sizeof(s_music.queue_removed));
     ++s_music.queue_epoch;
     if (s_music.queue_epoch == 0U)
@@ -1490,7 +1417,6 @@ static void _music_service_queue_prefetch_window(uint32_t play_generation)
     music_playlist_ref_t ref = {0};
     uint16_t source_total = 0U;
     uint16_t total = 0U;
-    uint16_t removed_count = 0U;
     uint16_t index = 0U;
     uint64_t queue_epoch = 0U;
     if (music_service_lock() != ESP_OK)
@@ -1512,7 +1438,6 @@ static void _music_service_queue_prefetch_window(uint32_t play_generation)
     ref = s_music.queue->ref;
     source_total = s_music.queue_source_total;
     total = s_music.queue_total;
-    removed_count = s_music.queue_removed_count;
     index = s_music.player.queue_index;
     queue_epoch = s_music.queue_epoch;
     const uint16_t window_end = (uint16_t)(s_music.queue->offset +
@@ -1524,7 +1449,7 @@ static void _music_service_queue_prefetch_window(uint32_t play_generation)
     }
     music_service_unlock();
 
-    uint8_t *removed_copy = _music_service_queue_removed_copy();
+    uint8_t *removed_copy = _music_service_queue_removed_copy(source_total);
     if (removed_copy == NULL)
     {
         LOG_W("queue prefetch removal snapshot unavailable");
@@ -1539,8 +1464,7 @@ static void _music_service_queue_prefetch_window(uint32_t play_generation)
     music_queue_snapshot_t *window = NULL;
     const esp_err_t result = _music_service_queue_build_view(
                                  credential_generation, &ref, source_total,
-                                 removed_copy, removed_count, total, offset,
-                                 count, &window);
+                                 removed_copy, total, offset, count, &window);
     heap_caps_free(removed_copy);
     if (result != ESP_OK)
     {
@@ -2346,7 +2270,6 @@ static void _api_task(void *argument)
                 music_snapshot_retain(s_music.queue);
             const uint16_t total = s_music.queue_total;
             const uint16_t source_total = s_music.queue_source_total;
-            const uint16_t removed_count = s_music.queue_removed_count;
             const uint64_t queue_epoch = s_music.queue_epoch;
             const uint32_t credential_generation =
                 command->credential_generation;
@@ -2369,7 +2292,7 @@ static void _api_task(void *argument)
             if (!music_queue_window_contains(queue->offset, queue->count, index))
             {
                 music_snapshot_release(queue);
-                uint8_t *removed_copy = _music_service_queue_removed_copy();
+                uint8_t *removed_copy = _music_service_queue_removed_copy(source_total);
                 if (removed_copy == NULL)
                 {
                     music_service_handle_network_result_for_generation(
@@ -2392,8 +2315,7 @@ static void _api_task(void *argument)
                 const esp_err_t fetch_result =
                     _music_service_queue_build_view(
                         credential_generation, &ref, source_total,
-                        removed_copy, removed_count, total, offset, count,
-                        &window);
+                        removed_copy, total, offset, count, &window);
                 heap_caps_free(removed_copy);
                 if (fetch_result != ESP_OK)
                 {
@@ -2455,7 +2377,6 @@ static void _api_task(void *argument)
             }
             const uint16_t source_total = s_music.queue_source_total;
             const uint16_t old_total = s_music.queue_total;
-            const uint16_t old_removed_count = s_music.queue_removed_count;
             const uint16_t current = s_music.player.queue_index;
             const bool play_valid = s_music.play_valid;
             const music_playback_state_t player_state = s_music.player.state;
@@ -2469,25 +2390,11 @@ static void _api_task(void *argument)
             }
             music_service_unlock();
             music_queue_transition_t transition;
-            uint8_t *removed_snapshot = _music_service_queue_removed_copy();
-            uint16_t removed_source = 0U;
-            if (removed_snapshot == NULL)
-            {
-                music_service_handle_network_result_for_generation(
-                    ESP_ERR_NO_MEM, command->credential_generation);
-                music_service_publish(MUSIC_SERVICE_MSG_SUB_TYPE_STATUS, 0U);
-                break;
-            }
             if ((command->queue_generation != 0U &&
                     command->queue_generation != queue_epoch) ||
-                    removed >= old_total ||
-                    !music_queue_logical_to_source(source_total,
-                                                   removed_snapshot, removed,
-                                                   &removed_source) ||
                     music_queue_after_remove(old_total, current, removed,
                                              &transition) != ESP_OK)
             {
-                heap_caps_free(removed_snapshot);
                 music_service_handle_network_result_for_generation(
                     ESP_ERR_INVALID_STATE, command->credential_generation);
                 music_service_publish(MUSIC_SERVICE_MSG_SUB_TYPE_STATUS, 0U);
@@ -2495,7 +2402,6 @@ static void _api_task(void *argument)
             }
             if (transition.count == 0U)
             {
-                heap_caps_free(removed_snapshot);
                 music_queue_snapshot_t *old_queue = NULL;
                 music_queue_snapshot_t *old_view = NULL;
                 music_service_lock();
@@ -2511,7 +2417,6 @@ static void _api_task(void *argument)
                 s_music.queue = NULL;
                 s_music.queue_total = 0U;
                 s_music.queue_source_total = 0U;
-                s_music.queue_removed_count = 0U;
                 memset(s_music.queue_removed, 0, sizeof(s_music.queue_removed));
                 ++s_music.queue_epoch;
                 if (s_music.queue_epoch == 0U)
@@ -2542,8 +2447,19 @@ static void _api_task(void *argument)
                 break;
             }
 
-            uint8_t *removed_map = removed_snapshot;
-            removed_snapshot = NULL;
+            uint8_t *removed_map = _music_service_queue_removed_copy(source_total);
+            uint16_t removed_source = 0U;
+            if (removed_map == NULL ||
+                    !music_queue_logical_to_source(source_total, removed_map, removed,
+                                                   &removed_source))
+            {
+                music_service_handle_network_result_for_generation(
+                    removed_map == NULL ? ESP_ERR_NO_MEM : ESP_ERR_INVALID_STATE,
+                    command->credential_generation);
+                heap_caps_free(removed_map);
+                music_service_publish(MUSIC_SERVICE_MSG_SUB_TYPE_STATUS, 0U);
+                break;
+            }
             removed_map[removed_source / 8U] |=
                 (uint8_t)(1U << (removed_source % 8U));
             const uint16_t offset = music_queue_window_start(
@@ -2557,7 +2473,6 @@ static void _api_task(void *argument)
             const esp_err_t build_result = _music_service_queue_build_view(
                                                credential_generation, &ref,
                                                source_total, removed_map,
-                                               (uint16_t)(old_removed_count + 1U),
                                                transition.count, offset, count,
                                                &next);
             if (build_result != ESP_OK)
@@ -2580,8 +2495,7 @@ static void _api_task(void *argument)
                 break;
             }
             memcpy(s_music.queue_removed, removed_map,
-                   sizeof(s_music.queue_removed));
-            s_music.queue_removed_count = (uint16_t)(old_removed_count + 1U);
+                   MUSIC_SERVICE_QUEUE_REMOVAL_BYTES(source_total));
             s_music.queue_total = transition.count;
             ++s_music.queue_epoch;
             if (s_music.queue_epoch == 0U)
@@ -2660,7 +2574,6 @@ static void _api_task(void *argument)
             music_playlist_ref_t ref = {0};
             uint8_t *removed = NULL;
             uint16_t source_total = 0U;
-            uint16_t removed_count = 0U;
             uint16_t total = 0U;
             uint32_t credential_generation = 0U;
             bool epoch_ok = false;
@@ -2676,7 +2589,6 @@ static void _api_task(void *argument)
                 {
                     ref = s_music.queue->ref;
                     source_total = s_music.queue_source_total;
-                    removed_count = s_music.queue_removed_count;
                     total = s_music.queue_total;
                 }
             }
@@ -2685,7 +2597,7 @@ static void _api_task(void *argument)
             {
                 break;
             }
-            removed = _music_service_queue_removed_copy();
+            removed = _music_service_queue_removed_copy(source_total);
             if (removed == NULL || offset >= total)
             {
                 heap_caps_free(removed);
@@ -2710,7 +2622,7 @@ static void _api_task(void *argument)
             music_queue_snapshot_t *view = NULL;
             const esp_err_t result = _music_service_queue_build_view(
                                          credential_generation, &ref,
-                                         source_total, removed, removed_count,
+                                         source_total, removed,
                                          total, offset, count, &view);
             heap_caps_free(removed);
             if (result == ESP_OK)
@@ -4229,7 +4141,6 @@ esp_err_t music_service_stop(void)
     s_music.queue = NULL;
     s_music.queue_total = 0U;
     s_music.queue_source_total = 0U;
-    s_music.queue_removed_count = 0U;
     memset(s_music.queue_removed, 0, sizeof(s_music.queue_removed));
     s_music.lyric = NULL;
     s_music.lyric_songmid[0] = '\0';

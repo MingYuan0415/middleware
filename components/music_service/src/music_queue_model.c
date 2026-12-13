@@ -157,13 +157,7 @@ bool music_queue_logical_to_source(uint16_t source_total,
                                    uint16_t logical,
                                    uint16_t *source)
 {
-    if (removed == NULL || source == NULL)
-    {
-        return false;
-    }
-    const uint16_t removed_total = _music_queue_removed_before(
-                                       removed, source_total, source_total);
-    if (logical >= (uint16_t)(source_total - removed_total))
+    if (removed == NULL || source == NULL || logical >= source_total)
     {
         return false;
     }
