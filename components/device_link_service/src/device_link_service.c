@@ -80,11 +80,13 @@ typedef enum
 typedef struct device_link_service_command
 {
     device_link_service_command_type_t type;
-    uint32_t sequence; /**< Suspend acknowledgement sequence. */
-    device_link_confirmation_token_t confirmation_token; /**< Exact local
-                                                           * decision. */
     bool accept_binding; /**< Confirm (true) or deny (false). */
-    ble_link_work_t *link_work; /**< Owned completed Link message. */
+    union
+    {
+        uint32_t sequence; /**< Suspend acknowledgement sequence. */
+        device_link_confirmation_token_t confirmation_token;
+        ble_link_work_t *link_work; /**< Owned completed Link message. */
+    };
 } device_link_service_command_t;
 
 typedef enum

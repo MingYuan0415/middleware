@@ -96,6 +96,8 @@ profile 下标，`status.attempt_ordinal` 是候选的 1-based 序号，
 ## 状态与并发
 
 - 单例；静态分配策略 worker、Wi-Fi worker、命令队列和信号量。
+- 终态缓冲区可容纳的事件数为命令队列深度加二。启用外部 BSS 时，事件载荷存放在
+  PSRAM，队列索引、同步对象和任务栈留在内部 RAM。
 - 前台操作带非零 `operation_id`，且每个操作都有终态；失败周期只发布一次终态并清除操作，
   不会把前台操作停在长时间退避中。
 - 策略持久化和射频停止是两个步骤；NVS 写失败报告 `STORAGE`，但不能跳过射频停止。
@@ -114,6 +116,6 @@ revision 和五个 103 字节条目槽。v6 记录共 544 字节。
 
 ## 测试边界
 
-- `tests/connectivity` 将真实 manager/executor 与受控射频边界链接，覆盖 档案校验、
-  有界连接周期、扫描匹配、关闭/重开、suspend/resume 和取消。
+- `tests/connectivity` 将真实 manager/executor 与受控射频边界链接，覆盖档案校验、
+  有界连接周期、队列溢出、UI 恢复后的终态投递、扫描匹配、关闭/重开、suspend/resume 和取消。
 - 宿主不覆盖 Wi-Fi 驱动、RF、关联/DHCP 时序和 NVS 掉电，需要上板验证。

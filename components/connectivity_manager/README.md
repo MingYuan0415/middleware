@@ -131,6 +131,9 @@ index, `status.attempt_ordinal` is its 1-based candidate number, and
 
 - Singleton; statically allocated policy worker, low-level Wi-Fi worker,
   command queue, and semaphores.
+- The terminal outbox holds the command queue depth plus two events. Its
+  payloads use external BSS when enabled. Queue indices, synchronization
+  objects, and worker stacks stay in internal RAM.
 - Foreground operations carry a nonzero `operation_id`; every operation has a
   terminal. A failed cycle publishes exactly one terminal and clears the
   operation instead of parking a foreground operation in a long backoff.
@@ -153,7 +156,8 @@ active index, `wifi_enabled`, revision and five 103-byte slots. The v6 record is
 ## Test Boundary
 
 - `tests/connectivity` links the real manager and executor with a controlled
-  radio boundary and covers profile validation, bounded cycles, scan matching,
+  radio boundary and covers profile validation, bounded cycles, queue overflow,
+  terminal delivery after UI backpressure, scan matching,
   disable/re-enable, suspend/resume, and operation cancellation.
 - The host does not cover the Wi-Fi driver, RF, association/DHCP timing, or NVS
   power loss; those require on-device verification.

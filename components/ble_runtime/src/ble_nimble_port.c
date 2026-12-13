@@ -36,6 +36,7 @@
 
 #include "ble_adv_manager.h"
 #include "ble_nimble_adv_start.h"
+#include "ble_nimble_gatt_database.h"
 #include "ble_nimble_host.h"
 #include "ble_nimble_link_events.h"
 #include "ble_nimble_peer_identity.h"
@@ -570,35 +571,16 @@ static void _ble_nimble_port_gap_consumer(
 #define BLE_NIMBLE_PORT_TIMER_KIND_INDICATION 2U
 #define BLE_NIMBLE_PORT_TIMER_KINDS BLE_LINK_TIMER_DEADLINE_SLOT_COUNT
 
-/* A pseudo-kind carried by a host-task command (not a real timer): the
- * timer owner task executes the local binding revoke on the host core,
- * where the NimBLE store may be touched safely. These opcodes are distinct
- * from the real timer kinds so a control command can never be confused
- * with a timer expiry. */
-#define BLE_NIMBLE_PORT_TIMER_KIND_REVOKE 3U
-#define BLE_NIMBLE_PORT_TIMER_KIND_UNPAIR 4U
-#define BLE_NIMBLE_PORT_TIMER_KIND_QUIT 5U
-
 #define BLE_NIMBLE_PORT_TIMER_REVISION_MAX 0x3fffffffU
 
-typedef struct ble_nimble_port_timer_command
+typedef enum
 {
-    bool armed;
-    unsigned int kind;
-    ble_link_operation_identity_t identity;
-    uint32_t generation;
-    uint32_t token;
-    uint16_t conn_handle;
-    ble_addr_t peer_id_addr;
-    bool peer_addr_valid;
-    bool delete_all_if_unresolved;
-    bool provisional;
-    bool terminate_conn;
-    bool invalidate_authorization;
-} ble_nimble_port_timer_command_t;
+    BLE_NIMBLE_PORT_CONTROL_REVOKE,
+    BLE_NIMBLE_PORT_CONTROL_QUIT,
+} ble_nimble_port_control_t;
 
 static bool _ble_nimble_port_execute_unpair(
-    const ble_nimble_port_timer_command_t *command);
+    const ble_link_cleanup_request_t *request);
 
 /* One REVOKE command may be pending at a time: the owner sets this while
  * executing a revoke, so a worker retry cannot enqueue duplicates that
@@ -608,7 +590,7 @@ static atomic_bool s_revoke_command_pending;
 /* The static queue carries retained security-control work only. Timer
  * deadlines never depend on queue capacity. */
 static StaticQueue_t s_timer_queue_storage;
-static ble_nimble_port_timer_command_t s_timer_queue_items[16];
+static ble_nimble_port_control_t s_timer_queue_items[16];
 static QueueHandle_t s_timer_command_queue;
 static TaskHandle_t s_timer_owner_task;
 static atomic_uintptr_t s_timer_wake_task = 0U;
@@ -1758,7 +1740,7 @@ static void _ble_nimble_port_timer_teardown(void)
      * queue may not exist yet during partial initialization. */
     if (s_timer_command_queue != NULL)
     {
-        ble_nimble_port_timer_command_t stale;
+        ble_nimble_port_control_t stale;
 
         while (xQueueReceive(s_timer_command_queue, &stale, 0U) == pdTRUE)
         {
@@ -1946,22 +1928,7 @@ static void _ble_nimble_port_execute_cleanup_obligation(void)
     {
         return;
     }
-    ble_nimble_port_timer_command_t command;
-
-    memset(&command, 0, sizeof(command));
-    command.kind = BLE_NIMBLE_PORT_TIMER_KIND_UNPAIR;
-    command.identity = request.identity;
-    command.generation = request.identity.generation;
-    command.conn_handle = request.identity.conn_handle;
-    command.peer_id_addr.type = request.peer_addr_type;
-    memcpy(command.peer_id_addr.val, request.peer_addr,
-           sizeof(command.peer_id_addr.val));
-    command.peer_addr_valid = request.peer_addr_valid;
-    command.delete_all_if_unresolved = request.delete_all_if_unresolved;
-    command.provisional = request.provisional;
-    command.terminate_conn = request.terminate_conn;
-    command.invalidate_authorization = request.invalidate_authorization;
-    const bool complete = _ble_nimble_port_execute_unpair(&command);
+    const bool complete = _ble_nimble_port_execute_unpair(&request);
 
     if (xSemaphoreTakeRecursive(s_link_state_lock,
                                 portMAX_DELAY) != pdTRUE)
@@ -2071,7 +2038,7 @@ static uint64_t _ble_nimble_port_timer_owner_sweep(void)
 static void _ble_nimble_port_timer_owner(void *arg)
 {
     (void)arg;
-    ble_nimble_port_timer_command_t command;
+    ble_nimble_port_control_t command;
     bool quit = false;
 
     for (;;)
@@ -2087,11 +2054,11 @@ static void _ble_nimble_port_timer_owner(void *arg)
 
         if (command_received)
         {
-            if (command.kind == BLE_NIMBLE_PORT_TIMER_KIND_QUIT)
+            if (command == BLE_NIMBLE_PORT_CONTROL_QUIT)
             {
                 quit = true;
             }
-            else if (command.kind == BLE_NIMBLE_PORT_TIMER_KIND_REVOKE)
+            else if (command == BLE_NIMBLE_PORT_CONTROL_REVOKE)
             {
                 /* The worker journaled the intent and erased the
                  * authorization; complete the bond/CCCD deletion on the
@@ -2226,14 +2193,14 @@ static bool _ble_nimble_port_timer_send(
 }
 
 static bool _ble_nimble_port_timer_enqueue_control(
-    const ble_nimble_port_timer_command_t *command, TickType_t wait_ticks)
+    ble_nimble_port_control_t command, TickType_t wait_ticks)
 {
     const TaskHandle_t owner = (TaskHandle_t)(uintptr_t)
                                atomic_load_explicit(
                                    &s_timer_wake_task, memory_order_acquire);
 
-    if (command == NULL || s_timer_command_queue == NULL || owner == NULL ||
-            xQueueSend(s_timer_command_queue, command, wait_ticks) != pdTRUE)
+    if (s_timer_command_queue == NULL || owner == NULL ||
+            xQueueSend(s_timer_command_queue, &command, wait_ticks) != pdTRUE)
     {
         return false;
     }
@@ -3218,12 +3185,8 @@ static esp_err_t _ble_nimble_port_queue_terminal_provisional_unpair(
 }
 
 static bool _ble_nimble_port_execute_unpair(
-    const ble_nimble_port_timer_command_t *command)
+    const ble_link_cleanup_request_t *request)
 {
-    if (command == NULL)
-    {
-        return false;
-    }
     /* Let the GAP callback or SMP procedure that queued this command return
      * before touching the store and connection state. The whole deletion
      * runs under the storage lock: the host task may concurrently reconcile
@@ -3255,31 +3218,32 @@ static bool _ble_nimble_port_execute_unpair(
         goto exit;
     }
 
-    ble_addr_t peer_id_addr = command->peer_id_addr;
-    bool peer_addr_valid = command->peer_addr_valid &&
+    ble_addr_t peer_id_addr = {.type = request->peer_addr_type};
+    memcpy(peer_id_addr.val, request->peer_addr, sizeof(peer_id_addr.val));
+    bool peer_addr_valid = request->peer_addr_valid &&
                            _ble_nimble_port_peer_address_valid(&peer_id_addr);
     struct ble_gap_conn_desc desc;
     ble_gap_manager_snapshot_t snapshot;
     const bool same_acl =
-        command->generation != 0U &&
+        request->identity.generation != 0U &&
         _ble_nimble_port_gap_snapshot(&snapshot) == ESP_OK &&
         snapshot.connected &&
-        snapshot.generation == command->generation &&
-        snapshot.conn_handle == command->conn_handle;
+        snapshot.generation == request->identity.generation &&
+        snapshot.conn_handle == request->identity.conn_handle;
 
-    if (command->terminate_conn && same_acl)
+    if (request->terminate_conn && same_acl)
     {
         /* The delete helper can implicitly terminate a matching peer. First
          * retain and await the exact accepted ACL's terminal callback; only a
          * later retry with no live generation may touch the peer store. */
-        ble_link_operation_identity_t terminate = command->identity;
+        ble_link_operation_identity_t terminate = request->identity;
 
         terminate.kind = BLE_LINK_OPERATION_TERMINATE;
         (void)_ble_nimble_port_retain_terminate(&terminate);
         goto exit;
     }
 
-    if (command->invalidate_authorization)
+    if (request->invalidate_authorization)
     {
         const esp_err_t invalidate_result =
             _ble_nimble_port_invalidate_authorization();
@@ -3290,13 +3254,13 @@ static bool _ble_nimble_port_execute_unpair(
         }
     }
     if (!peer_addr_valid && same_acl &&
-            ble_gap_conn_find(command->conn_handle, &desc) == 0 &&
+            ble_gap_conn_find(request->identity.conn_handle, &desc) == 0 &&
             _ble_nimble_port_peer_address_valid(&desc.peer_id_addr))
     {
         peer_id_addr = desc.peer_id_addr;
         peer_addr_valid = true;
     }
-    if ((peer_addr_valid || command->delete_all_if_unresolved) &&
+    if ((peer_addr_valid || request->delete_all_if_unresolved) &&
             ble_link_service_clear_bound_location() != ESP_OK)
     {
         goto exit;
@@ -3323,7 +3287,7 @@ static bool _ble_nimble_port_execute_unpair(
             }
         }
     }
-    else if (command->delete_all_if_unresolved)
+    else if (request->delete_all_if_unresolved)
     {
         /* The ACL never resolved an identity, so the fresh provisional bond
          * cannot be targeted. With a one-bond store, the remaining bond can
@@ -4363,13 +4327,7 @@ esp_err_t ble_nimble_port_revoke_binding(void)
     }
     else
     {
-        const ble_nimble_port_timer_command_t command =
-        {
-            .armed = false,
-            .kind = BLE_NIMBLE_PORT_TIMER_KIND_REVOKE,
-        };
-
-        if (!_ble_nimble_port_timer_enqueue_control(&command, 0U))
+        if (!_ble_nimble_port_timer_enqueue_control(BLE_NIMBLE_PORT_CONTROL_REVOKE, 0U))
         {
             atomic_store_explicit(&s_revoke_command_pending, false,
                                   memory_order_release);
@@ -5458,145 +5416,6 @@ static int _ble_nimble_port_access_bridge(
     return result;
 }
 
-static void _ble_nimble_port_gatts_register(
-    struct ble_gatt_register_ctxt *context, void *arg)
-{
-    (void)arg;
-    if (context->op == BLE_GATT_REGISTER_OP_CHR &&
-            context->chr.chr_def->uuid->type == BLE_UUID_TYPE_128)
-    {
-        const uint8_t *uuid_flat =
-            ((const ble_uuid128_t *)context->chr.chr_def->uuid)->value;
-        const esp_err_t result = ble_gatt_registry_assign_handle(
-                                     uuid_flat, context->chr.val_handle);
-
-        if (result != ESP_OK)
-        {
-            LOG_W("handle assignment failed result=%d", result);
-        }
-    }
-    ble_link_gatt_update_handles();
-}
-
-static esp_err_t _ble_nimble_port_register_database(void)
-{
-    static struct ble_gatt_svc_def services[
-            BLE_GATT_REGISTRY_MAX_SERVICES + 1];
-    static struct ble_gatt_chr_def characteristics[
-            BLE_GATT_REGISTRY_MAX_CHARACTERISTICS +
-            BLE_GATT_REGISTRY_MAX_SERVICES];
-    static ble_uuid128_t service_uuids[BLE_GATT_REGISTRY_MAX_SERVICES];
-    static ble_uuid128_t characteristic_uuids[
-        BLE_GATT_REGISTRY_MAX_CHARACTERISTICS];
-    size_t service_count = 0U;
-    size_t characteristic_cursor = 0U;
-    size_t definition_cursor = 0U;
-
-    ble_gatt_registry_clear_handles();
-    for (;;)
-    {
-        const ble_gatt_registry_service_t *service = NULL;
-
-        if (ble_gatt_registry_get_service(service_count, &service) != ESP_OK)
-        {
-            break;
-        }
-        services[service_count].type = BLE_GATT_SVC_TYPE_PRIMARY;
-        memcpy(service_uuids[service_count].value, service->uuid, 16U);
-        service_uuids[service_count].u.type = BLE_UUID_TYPE_128;
-        services[service_count].uuid = &service_uuids[service_count].u;
-
-        for (size_t i = 0U; i < service->characteristic_count; ++i)
-        {
-            const ble_gatt_registry_characteristic_t *characteristic = NULL;
-
-            if (ble_gatt_registry_get_characteristic(
-                        characteristic_cursor + i, &characteristic) != ESP_OK)
-            {
-                return ESP_FAIL;
-            }
-            struct ble_gatt_chr_def *definition =
-                    &characteristics[definition_cursor + i];
-
-            memcpy(characteristic_uuids[characteristic_cursor + i].value,
-                   characteristic->uuid, 16U);
-            characteristic_uuids[characteristic_cursor + i].u.type =
-                BLE_UUID_TYPE_128;
-            definition->uuid =
-                &characteristic_uuids[characteristic_cursor + i].u;
-            definition->access_cb = _ble_nimble_port_access_bridge;
-            definition->arg = NULL;
-            definition->flags = 0;
-            if (characteristic->properties & BLE_GATT_REGISTRY_PROP_READ)
-            {
-                definition->flags |= BLE_GATT_CHR_F_READ;
-                if (ble_gatt_registry_admission_requires_encryption(
-                            characteristic->read_admission))
-                {
-                    definition->flags |= BLE_GATT_CHR_F_READ_ENC;
-                }
-            }
-            if (characteristic->properties & BLE_GATT_REGISTRY_PROP_WRITE)
-            {
-                definition->flags |= BLE_GATT_CHR_F_WRITE;
-            }
-            if (characteristic->properties &
-                    BLE_GATT_REGISTRY_PROP_WRITE_NO_RESPONSE)
-            {
-                definition->flags |= BLE_GATT_CHR_F_WRITE_NO_RSP;
-            }
-            if ((characteristic->properties &
-                    (BLE_GATT_REGISTRY_PROP_WRITE |
-                     BLE_GATT_REGISTRY_PROP_WRITE_NO_RESPONSE)) != 0U &&
-                    ble_gatt_registry_admission_requires_encryption(
-                        characteristic->write_admission))
-            {
-                definition->flags |= BLE_GATT_CHR_F_WRITE_ENC |
-                                     BLE_GATT_CHR_F_WRITE_AUTHEN;
-            }
-            if (characteristic->properties & BLE_GATT_REGISTRY_PROP_NOTIFY)
-            {
-                definition->flags |= BLE_GATT_CHR_F_NOTIFY;
-            }
-            if (characteristic->properties & BLE_GATT_REGISTRY_PROP_INDICATE)
-            {
-                definition->flags |= BLE_GATT_CHR_F_INDICATE;
-            }
-            if ((characteristic->properties &
-                    (BLE_GATT_REGISTRY_PROP_NOTIFY |
-                     BLE_GATT_REGISTRY_PROP_INDICATE)) != 0U &&
-                    ble_gatt_registry_admission_requires_encryption(
-                        characteristic->tx_admission))
-            {
-                definition->flags |= BLE_GATT_CHR_F_NOTIFY_INDICATE_ENC |
-                                     BLE_GATT_CHR_F_NOTIFY_INDICATE_AUTHEN;
-            }
-        }
-        characteristics[definition_cursor +
-                        service->characteristic_count].uuid = NULL;
-        services[service_count].characteristics =
-            &characteristics[definition_cursor];
-        characteristic_cursor += service->characteristic_count;
-        definition_cursor += service->characteristic_count + 1U;
-        service_count++;
-    }
-    services[service_count].type = 0;
-    services[service_count].uuid = NULL;
-    services[service_count].characteristics = NULL;
-
-    int result = ble_gatts_count_cfg(services);
-    if (result != 0)
-    {
-        return ESP_FAIL;
-    }
-    result = ble_gatts_add_svcs(services);
-    if (result != 0)
-    {
-        return ESP_FAIL;
-    }
-    return ESP_OK;
-}
-
 static esp_err_t _ble_nimble_port_production_adv_start(
     const ble_port_adv_config_t *config)
 {
@@ -5987,14 +5806,8 @@ static esp_err_t _ble_nimble_port_owner_quit(uint32_t wait_ms)
         {
             return ESP_ERR_NOT_FINISHED;
         }
-        const ble_nimble_port_timer_command_t quit =
-        {
-            .armed = false,
-            .kind = BLE_NIMBLE_PORT_TIMER_KIND_QUIT,
-        };
-
         if (!_ble_nimble_port_timer_enqueue_control(
-                    &quit, pdMS_TO_TICKS(BLE_NIMBLE_PORT_OWNER_QUIT_SEND_MS)))
+                    BLE_NIMBLE_PORT_CONTROL_QUIT, pdMS_TO_TICKS(BLE_NIMBLE_PORT_OWNER_QUIT_SEND_MS)))
         {
             return ESP_ERR_TIMEOUT;
         }
@@ -6144,7 +5957,8 @@ static esp_err_t _ble_nimble_port_init(void)
         /* Statically allocated for retained security-control events. Timer
          * callbacks use the independently fenced task notification. */
         s_timer_command_queue = xQueueCreateStatic(
-                                    16U, sizeof(ble_nimble_port_timer_command_t),
+                                    sizeof(s_timer_queue_items) / sizeof(s_timer_queue_items[0]),
+                                    sizeof(s_timer_queue_items[0]),
                                     (uint8_t *)s_timer_queue_items, &s_timer_queue_storage);
         if (s_timer_command_queue == NULL)
         {
@@ -6321,7 +6135,7 @@ static esp_err_t _ble_nimble_port_init(void)
     }
     ble_hs_cfg.reset_cb = _ble_nimble_port_on_reset;
     ble_hs_cfg.sync_cb = _ble_nimble_port_on_sync;
-    ble_hs_cfg.gatts_register_cb = _ble_nimble_port_gatts_register;
+    ble_hs_cfg.gatts_register_cb = ble_nimble_gatt_handle_registered;
     ble_hs_cfg.store_status_cb = _ble_nimble_port_store_status;
     ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_DISP_YES_NO;
     ble_hs_cfg.sm_bonding = 1;
@@ -6383,7 +6197,7 @@ static esp_err_t _ble_nimble_port_init(void)
         }
     }
 
-    result = _ble_nimble_port_register_database();
+    result = ble_nimble_gatt_database_register(_ble_nimble_port_access_bridge);
     if (result != ESP_OK)
     {
         const esp_err_t cleanup = _ble_nimble_port_rollback_init(

@@ -2,6 +2,7 @@
 #include "mt_log.h"
 
 #include "connectivity_manager.h"
+#include "connectivity_profile_store.h"
 
 #include <stdatomic.h>
 #include <string.h>
@@ -14,9 +15,11 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#include "nvs.h"
-#include "nv_storage.h"
 #include "wifi_service.h"
+
+#ifdef ESP_PLATFORM
+    #include "esp_attr.h"
+#endif
 
 #ifndef CONNECTIVITY_MANAGER_ATTEMPT_RETRY_DELAY_MS
     #define CONNECTIVITY_MANAGER_ATTEMPT_RETRY_DELAY_MS 1000U
@@ -33,18 +36,11 @@
 #define CONNECTIVITY_MANAGER_RADIO_WAIT_MS  2000U
 #define CONNECTIVITY_MANAGER_RADIO_STOP_WAIT_MS 5000U
 #define CONNECTIVITY_MANAGER_RADIO_INIT_WAIT_MS 5000U
-#define CONNECTIVITY_MANAGER_PROFILE_KEY    "wifi_profile"
-#define CONNECTIVITY_MANAGER_PROFILE_MAGIC  UINT32_C(0x57465031)
-#define CONNECTIVITY_MANAGER_PROFILE_VERSION UINT16_C(6)
-/* The on-flash record always reserves five entry slots and one active index, so
- * a record written by a build with more profiles stays structurally readable. */
-#define CONNECTIVITY_MANAGER_PERSISTED_PROFILES 5U
 /* Retry and phase budgets of one policy attempt: the manager owns candidate
  * ordering, so a single attempt must not consume the executor's retries. */
 #define CONNECTIVITY_MANAGER_ATTEMPT_BUDGET_RETRY_LIMIT 0U
 #define CONNECTIVITY_MANAGER_ATTEMPT_BUDGET_ASSOCIATION_TIMEOUT_MS 8000U
 #define CONNECTIVITY_MANAGER_ATTEMPT_BUDGET_DHCP_TIMEOUT_MS 10000U
-#define CONNECTIVITY_MANAGER_NO_ACTIVE_PROFILE UINT8_MAX
 /** Reported when no fallback sweep is running. */
 #define CONNECTIVITY_MANAGER_NO_ATTEMPT UINT8_MAX
 #define CONNECTIVITY_MANAGER_TERMINAL_OUTBOX_CAPACITY \
@@ -114,45 +110,25 @@ typedef struct manager_deadline
     bool wait_forever;
 } manager_deadline_t;
 
-typedef struct manager_profile_entry
-{
-    uint8_t security;
-    uint8_t ssid_length;
-    uint8_t password_length;
-    uint8_t reserved;
-    uint8_t ssid[CONNECTIVITY_MANAGER_SSID_MAX_BYTES];
-    uint8_t password[CONNECTIVITY_MANAGER_PASSWORD_MAX_BYTES + 1U];
-    uint8_t trailing_reserved[2];
-} manager_profile_entry_t;
-
-typedef struct manager_profile
-{
-    uint32_t magic;
-    uint16_t version;
-    uint8_t count;
-    uint8_t active_index;
-    uint8_t wifi_enabled;
-    uint8_t reserved[3];
-    uint64_t profile_revision;
-    manager_profile_entry_t
-    entries[CONNECTIVITY_MANAGER_PERSISTED_PROFILES];
-} manager_profile_t;
-
 typedef struct manager_command
 {
     manager_command_type_t type;
-    connectivity_manager_operation_id_t operation_id;
-    uint64_t control_generation;
-    uint32_t timeout_ms;
-    bool enabled;
-    manager_profile_entry_t credentials;
+    union
+    {
+        connectivity_manager_operation_id_t operation_id;
+        uint64_t control_generation;
+    };
+    union
+    {
+        uint32_t timeout_ms;
+        manager_profile_entry_t credentials;
+    };
 } manager_command_t;
 
 typedef enum
 {
     MANAGER_TERMINAL_STATUS = 0,
     MANAGER_TERMINAL_SCAN,
-    MANAGER_TERMINAL_PROFILES,
 } manager_terminal_type_t;
 
 typedef struct manager_terminal_event
@@ -162,7 +138,6 @@ typedef struct manager_terminal_event
     {
         connectivity_manager_status_snapshot_t status;
         connectivity_manager_scan_snapshot_t scan;
-        connectivity_manager_profile_snapshot_t profiles;
     } payload;
 } manager_terminal_event_t;
 
@@ -227,7 +202,6 @@ typedef struct manager_worker
     bool stack_minimum_reported;
     connectivity_manager_status_snapshot_t status;
     connectivity_manager_scan_snapshot_t scan;
-    connectivity_manager_profile_snapshot_t profiles_snapshot;
 } manager_worker_t;
 
 typedef struct manager_shared
@@ -269,13 +243,17 @@ typedef struct manager_shared
     connectivity_manager_profile_snapshot_t profile_cache;
     event_bus_sub_handle_t wifi_status_subscription;
     event_bus_sub_handle_t wifi_scan_subscription;
-    manager_terminal_event_t
-    terminal_outbox[CONNECTIVITY_MANAGER_TERMINAL_OUTBOX_CAPACITY];
     size_t terminal_outbox_head;
     size_t terminal_outbox_count;
 } manager_shared_t;
 
 static manager_shared_t s_manager;
+#ifdef ESP_PLATFORM
+    static EXT_RAM_BSS_ATTR manager_terminal_event_t
+#else
+    static manager_terminal_event_t
+#endif
+s_terminal_outbox[CONNECTIVITY_MANAGER_TERMINAL_OUTBOX_CAPACITY];
 static atomic_int s_manager_lifecycle = MANAGER_LIFECYCLE_OFFLINE;
 static atomic_uint s_manager_api_users = 0U;
 static atomic_bool s_manager_deinit_active = false;
@@ -292,28 +270,6 @@ _Static_assert(CONNECTIVITY_MANAGER_PASSWORD_MAX_BYTES ==
                WIFI_SERVICE_PASSWORD_MAX_BYTES, "password limits must match");
 _Static_assert(CONNECTIVITY_MANAGER_MAX_SCAN_RECORDS ==
                WIFI_SERVICE_MAX_SCAN_RECORDS, "scan limits must match");
-_Static_assert(sizeof(manager_profile_t) == 544U,
-               "Wi-Fi profile v6 record size changed");
-_Static_assert(CONNECTIVITY_MANAGER_MAX_PROFILES ==
-               CONNECTIVITY_MANAGER_PERSISTED_PROFILES,
-               "the in-RAM list and the persisted record share one width");
-_Static_assert(sizeof(connectivity_manager_status_snapshot_t) <=
-               EVENT_BUS_MAX_UI_PAYLOAD_SIZE, "status snapshot too large");
-_Static_assert(sizeof(connectivity_manager_scan_snapshot_t) <=
-               EVENT_BUS_MAX_UI_PAYLOAD_SIZE, "scan snapshot too large");
-_Static_assert(sizeof(connectivity_manager_profile_snapshot_t) <=
-               EVENT_BUS_MAX_UI_PAYLOAD_SIZE, "profile snapshot too large");
-
-static void _manager_secure_zero(void *data, size_t size)
-{
-    volatile uint8_t *bytes = data;
-    while (size > 0U)
-    {
-        *bytes = 0U;
-        ++bytes;
-        --size;
-    }
-}
 
 static manager_command_t *_manager_command_pool_acquire(
     const manager_command_t *command)
@@ -538,18 +494,6 @@ static void _manager_set_ephemeral_link(
     worker->target_valid = true;
 }
 
-static bool _manager_bytes_are_zero(const uint8_t *data, size_t size)
-{
-    for (size_t index = 0U; index < size; ++index)
-    {
-        if (data[index] != 0U)
-        {
-            return false;
-        }
-    }
-    return true;
-}
-
 static uint64_t _manager_next_generation(void)
 {
     uint64_t generation = atomic_fetch_add_explicit(
@@ -672,111 +616,6 @@ static void _manager_copy_ssid(char destination[], const uint8_t source[],
     }
 }
 
-static bool _manager_credentials_policy_valid(
-    const char *ssid, size_t ssid_length,
-    const char *password, size_t password_length,
-    connectivity_manager_security_t security)
-{
-    wifi_service_security_t wifi_security;
-
-    switch (security)
-    {
-    case CONNECTIVITY_MANAGER_SECURITY_OPEN:
-        wifi_security = WIFI_SERVICE_SECURITY_OPEN;
-        break;
-    case CONNECTIVITY_MANAGER_SECURITY_PERSONAL:
-        wifi_security = WIFI_SERVICE_SECURITY_PERSONAL;
-        break;
-    default:
-        return false;
-    }
-    const wifi_service_credentials_t credentials =
-    {
-        .ssid = ssid,
-        .ssid_length = ssid_length,
-        .password = password,
-        .password_length = password_length,
-        .security = wifi_security,
-    };
-
-    return wifi_service_credentials_valid(&credentials);
-}
-
-static bool _manager_entry_payload_valid(
-    uint8_t security, uint8_t ssid_length, uint8_t password_length,
-    uint8_t reserved,
-    const uint8_t ssid[CONNECTIVITY_MANAGER_SSID_MAX_BYTES],
-    const uint8_t password[CONNECTIVITY_MANAGER_PASSWORD_MAX_BYTES + 1U],
-    const uint8_t *trailing_reserved, size_t trailing_length)
-{
-    if (ssid_length > CONNECTIVITY_MANAGER_SSID_MAX_BYTES ||
-            password_length > CONNECTIVITY_MANAGER_PASSWORD_MAX_BYTES ||
-            security > CONNECTIVITY_MANAGER_SECURITY_PERSONAL ||
-            reserved != 0U ||
-            !_manager_bytes_are_zero(trailing_reserved, trailing_length) ||
-            !_manager_credentials_policy_valid(
-                (const char *)ssid, ssid_length,
-                (const char *)password, password_length,
-                (connectivity_manager_security_t)security))
-    {
-        return false;
-    }
-    return _manager_bytes_are_zero(ssid + ssid_length,
-                                   CONNECTIVITY_MANAGER_SSID_MAX_BYTES -
-                                   ssid_length) &&
-           _manager_bytes_are_zero(
-               password + password_length,
-               CONNECTIVITY_MANAGER_PASSWORD_MAX_BYTES + 1U -
-               password_length);
-}
-
-/** @brief Validate one saved-network entry, tolerating cleared tail slots. */
-static bool _manager_entry_valid(const manager_profile_entry_t *entry)
-{
-    if (_manager_bytes_are_zero((const uint8_t *)entry, sizeof(*entry)))
-    {
-        return false;
-    }
-    return _manager_entry_payload_valid(
-               entry->security, entry->ssid_length, entry->password_length,
-               entry->reserved, entry->ssid, entry->password,
-               entry->trailing_reserved, sizeof(entry->trailing_reserved));
-}
-
-static bool _manager_profile_valid(const manager_profile_t *profile)
-{
-    if (profile->magic != CONNECTIVITY_MANAGER_PROFILE_MAGIC ||
-            profile->version != CONNECTIVITY_MANAGER_PROFILE_VERSION ||
-            profile->profile_revision == 0U ||
-            profile->wifi_enabled > 1U ||
-            profile->count > CONNECTIVITY_MANAGER_PERSISTED_PROFILES ||
-            !_manager_bytes_are_zero(profile->reserved,
-                                     sizeof(profile->reserved)))
-    {
-        return false;
-    }
-    if (profile->count == 0U)
-    {
-        return profile->active_index == CONNECTIVITY_MANAGER_NO_ACTIVE_PROFILE;
-    }
-    if (profile->active_index >= profile->count)
-    {
-        return false;
-    }
-    for (size_t index = 0U; index < CONNECTIVITY_MANAGER_PERSISTED_PROFILES;
-            ++index)
-    {
-        const manager_profile_entry_t *entry = &profile->entries[index];
-        const bool occupied = index < profile->count;
-
-        if (occupied != _manager_entry_valid(entry))
-        {
-            return false;
-        }
-    }
-    return true;
-}
-
 static void _manager_worker_clear_profiles(manager_worker_t *worker)
 {
     _manager_secure_zero(worker->profiles, sizeof(worker->profiles));
@@ -795,102 +634,27 @@ static void _manager_worker_clear_profiles(manager_worker_t *worker)
 
 static esp_err_t _manager_profile_load(manager_worker_t *worker)
 {
-    uint8_t raw[sizeof(manager_profile_t)];
     manager_profile_t profile;
-    memset(raw, 0, sizeof(raw));
-    memset(&profile, 0, sizeof(profile));
-    size_t size = sizeof(raw);
-    esp_err_t result = nv_storage_get_blob(CONNECTIVITY_MANAGER_PROFILE_KEY,
-                                           raw, &size);
-    if (result == ESP_ERR_NVS_NOT_FOUND)
+    const esp_err_t err = connectivity_profile_read(&profile);
+    if (err == ESP_OK)
     {
-        _manager_secure_zero(raw, sizeof(raw));
-        return ESP_OK;
-    }
-    if (result == ESP_ERR_INVALID_SIZE
-#ifdef ESP_ERR_NVS_INVALID_LENGTH
-            || result == ESP_ERR_NVS_INVALID_LENGTH
-#endif
-       )
-    {
-        _manager_secure_zero(raw, sizeof(raw));
-        return ESP_ERR_INVALID_RESPONSE;
-    }
-    if (result != ESP_OK)
-    {
-        _manager_secure_zero(raw, sizeof(raw));
-        return result;
-    }
-    if (size == sizeof(profile))
-    {
-        memcpy(&profile, raw, sizeof(profile));
-    }
-    else
-    {
-        _manager_secure_zero(raw, sizeof(raw));
-        return ESP_ERR_INVALID_RESPONSE;
-    }
-    if (!_manager_profile_valid(&profile))
-    {
-        _manager_secure_zero(&profile, sizeof(profile));
-        _manager_secure_zero(raw, sizeof(raw));
-        return ESP_ERR_INVALID_RESPONSE;
-    }
-    _manager_worker_clear_profiles(worker);
-    /* The in-RAM list and the persisted record are both exactly
-     * CONNECTIVITY_MANAGER_MAX_PROFILES wide, so a valid record loads whole. */
-    worker->profile_count = profile.count;
-    worker->active_index = profile.count == 0U ?
-                           CONNECTIVITY_MANAGER_NO_ACTIVE_PROFILE :
-                           profile.active_index;
-    worker->wifi_enabled = profile.wifi_enabled;
-    worker->profile_revision = profile.profile_revision;
-    for (size_t index = 0U; index < worker->profile_count; ++index)
-    {
-        worker->profiles[index] = profile.entries[index];
+        _manager_worker_clear_profiles(worker);
+        worker->profile_count = profile.count;
+        worker->active_index = profile.active_index;
+        worker->wifi_enabled = profile.count > 0U && profile.wifi_enabled;
+        worker->profile_revision = profile.profile_revision;
+        memcpy(worker->profiles, profile.entries, profile.count * sizeof(profile.entries[0]));
+        worker->target_reconnectable = profile.count > 0U;
     }
     _manager_secure_zero(&profile, sizeof(profile));
-    _manager_secure_zero(raw, sizeof(raw));
-    if (worker->profile_count == 0U && worker->wifi_enabled != 0U)
-    {
-        worker->wifi_enabled = 0U;
-    }
-    worker->target_reconnectable = worker->profile_count > 0U;
-    return ESP_OK;
+    return err;
 }
 
 static esp_err_t _manager_profile_store(const manager_worker_t *worker)
 {
-    manager_profile_t record;
-
-    /* The selected index must address a retained entry; a wider record clamped
-     * on load once violated this and produced an unreadable record. */
-    if (worker == NULL || worker->profile_count > CONNECTIVITY_MANAGER_MAX_PROFILES ||
-            worker->profile_revision == 0U ||
-            (worker->profile_count > 0U &&
-             worker->active_index >= worker->profile_count))
-    {
-        return ESP_ERR_INVALID_ARG;
-    }
-    memset(&record, 0, sizeof(record));
-    record.magic = CONNECTIVITY_MANAGER_PROFILE_MAGIC;
-    record.version = CONNECTIVITY_MANAGER_PROFILE_VERSION;
-    record.count = worker->profile_count;
-    record.active_index = worker->profile_count == 0U ?
-                          CONNECTIVITY_MANAGER_NO_ACTIVE_PROFILE :
-                          worker->active_index;
-    record.wifi_enabled = worker->wifi_enabled;
-    record.profile_revision = worker->profile_revision;
-    for (size_t index = 0U; index < worker->profile_count; ++index)
-    {
-        record.entries[index] = worker->profiles[index];
-    }
-    const esp_err_t result = nv_storage_set_blob(
-                                 CONNECTIVITY_MANAGER_PROFILE_KEY, &record,
-                                 sizeof(record));
-
-    _manager_secure_zero(&record, sizeof(record));
-    return result;
+    return connectivity_profile_write(worker->profiles, worker->profile_count,
+                                      worker->active_index, worker->wifi_enabled,
+                                      worker->profile_revision);
 }
 
 static void _manager_cache_status_snapshot(
@@ -914,11 +678,9 @@ static void _manager_cache_scan_snapshot(
 }
 
 /** @brief Rebuild the password-free saved-network snapshot. */
-static void _manager_build_profile_snapshot(manager_worker_t *worker)
+static void _manager_build_profile_snapshot(const manager_worker_t *worker,
+        connectivity_manager_profile_snapshot_t *snapshot)
 {
-    connectivity_manager_profile_snapshot_t *snapshot =
-        &worker->profiles_snapshot;
-
     memset(snapshot, 0, sizeof(*snapshot));
     snapshot->count = worker->profile_count;
     snapshot->active_index = worker->profile_count == 0U ?
@@ -945,10 +707,9 @@ static void _manager_build_profile_snapshot(manager_worker_t *worker)
 
 static void _manager_publish_profiles(manager_worker_t *worker)
 {
-    _manager_build_profile_snapshot(worker);
-    worker->profiles_snapshot.generation = _manager_next_generation();
-    connectivity_manager_profile_snapshot_t published =
-        worker->profiles_snapshot;
+    connectivity_manager_profile_snapshot_t published;
+    _manager_build_profile_snapshot(worker, &published);
+    published.generation = _manager_next_generation();
     xSemaphoreTake(s_manager.mutex, portMAX_DELAY);
     s_manager.profile_cache = published;
     xSemaphoreGive(s_manager.mutex);
@@ -980,13 +741,8 @@ static esp_err_t _manager_dispatch_terminal(
                    CONNECTIVITY_MANAGER_MSG_SUB_TYPE_SCAN_SNAPSHOT,
                    &event->payload.scan, sizeof(event->payload.scan),
                    EVENT_BUS_PUBLISH_FLAG_ATOMIC);
-    case MANAGER_TERMINAL_PROFILES:
     default:
-        return event_bus_publish(
-                   CONNECTIVITY_MANAGER_MSG,
-                   CONNECTIVITY_MANAGER_MSG_SUB_TYPE_PROFILE_SNAPSHOT,
-                   &event->payload.profiles, sizeof(event->payload.profiles),
-                   EVENT_BUS_PUBLISH_FLAG_ATOMIC);
+        return ESP_ERR_INVALID_ARG;
     }
 }
 
@@ -995,7 +751,7 @@ static bool _manager_flush_terminal_outbox(void)
     while (s_manager.terminal_outbox_count > 0U)
     {
         manager_terminal_event_t *event =
-            &s_manager.terminal_outbox[s_manager.terminal_outbox_head];
+            &s_terminal_outbox[s_manager.terminal_outbox_head];
         const esp_err_t result = _manager_dispatch_terminal(event);
         if (result != ESP_OK)
         {
@@ -1023,7 +779,7 @@ static void _manager_queue_terminal(const manager_terminal_event_t *event)
     const size_t tail = (s_manager.terminal_outbox_head +
                          s_manager.terminal_outbox_count) %
                         CONNECTIVITY_MANAGER_TERMINAL_OUTBOX_CAPACITY;
-    s_manager.terminal_outbox[tail] = *event;
+    s_terminal_outbox[tail] = *event;
     ++s_manager.terminal_outbox_count;
 }
 
@@ -1976,12 +1732,7 @@ static esp_err_t _manager_store_wifi_policy(manager_worker_t *worker)
 
 static esp_err_t _manager_erase_all_profiles(manager_worker_t *worker)
 {
-    esp_err_t result = nv_storage_erase_key(
-                           CONNECTIVITY_MANAGER_PROFILE_KEY);
-    if (result == ESP_ERR_NVS_NOT_FOUND)
-    {
-        result = ESP_OK;
-    }
+    esp_err_t result = connectivity_profile_erase();
     if (result != ESP_OK)
     {
         return result;
@@ -2232,11 +1983,7 @@ static void _manager_poll_status(manager_worker_t *worker)
         if (result == ESP_OK &&
                 worker->active_command == MANAGER_COMMAND_FORGET)
         {
-            result = nv_storage_erase_key(CONNECTIVITY_MANAGER_PROFILE_KEY);
-            if (result == ESP_ERR_NVS_NOT_FOUND)
-            {
-                result = ESP_OK;
-            }
+            result = connectivity_profile_erase();
             if (result == ESP_OK)
             {
                 _manager_attempt_end(worker);
@@ -2288,10 +2035,14 @@ static void _manager_poll_status(manager_worker_t *worker)
         _manager_cycle_start(worker, 0U, MANAGER_COMMAND_AUTO, worker->active_index);
     }
     else if (worker->operation_kind == MANAGER_OPERATION_SCAN &&
+             worker->active_command == MANAGER_COMMAND_SCAN &&
+             !worker->resume_cycle_after_scan &&
              status.state == WIFI_SERVICE_STATE_IDLE &&
              status.failure != WIFI_SERVICE_FAILURE_NONE &&
              worker->wifi_enabled != 0U)
     {
+        worker->cycle_operation_id = 0U;
+        worker->cycle_start_index = worker->active_index;
         worker->resume_cycle_after_scan = true;
     }
     _manager_set_target_status(worker);
@@ -3280,11 +3031,7 @@ static void _manager_apply_pending_removal(manager_worker_t *worker,
             worker->status.manual_hold = true;
             worker->status.state = CONNECTIVITY_MANAGER_STATE_IDLE;
             worker->status.ipv4_address = 0U;
-            result = nv_storage_erase_key(CONNECTIVITY_MANAGER_PROFILE_KEY);
-            if (result == ESP_ERR_NVS_NOT_FOUND)
-            {
-                result = ESP_OK;
-            }
+            result = connectivity_profile_erase();
         }
         else if (worker->profile_revision != UINT64_MAX)
         {
@@ -4223,13 +3970,7 @@ esp_err_t connectivity_manager_clear_persisted_profile(void)
     {
         return ESP_ERR_INVALID_STATE;
     }
-    esp_err_t result = nv_storage_erase_key(
-                           CONNECTIVITY_MANAGER_PROFILE_KEY);
-
-    if (result == ESP_ERR_NVS_NOT_FOUND)
-    {
-        result = ESP_OK;
-    }
+    const esp_err_t result = connectivity_profile_erase();
     atomic_store_explicit(&s_manager_lifecycle, MANAGER_LIFECYCLE_OFFLINE,
                           memory_order_release);
     return result;
@@ -4453,7 +4194,7 @@ esp_err_t connectivity_manager_request_scan(
 static bool _manager_credentials_valid(
     const connectivity_manager_credentials_t *credentials)
 {
-    return credentials != NULL && _manager_credentials_policy_valid(
+    return credentials != NULL && connectivity_profile_credentials_valid(
                credentials->ssid, credentials->ssid_length,
                credentials->password, credentials->password_length,
                credentials->security);

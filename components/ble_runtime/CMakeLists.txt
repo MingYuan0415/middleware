@@ -11,6 +11,7 @@ idf_component_register(
     "src/ble_runtime.c"
     "src/ble_gatt_registry.c"
     "src/ble_nimble_port.c"
+    "src/ble_nimble_gatt_database.c"
     "src/ble_nimble_host.c"
     "src/ble_nimble_link_events.c"
     "src/ble_nimble_adv_start.c"
