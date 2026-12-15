@@ -229,8 +229,8 @@ entries themselves are rejected.
 
 The index cache (`RECORDER_SERVICE_MAX_FILES` × per-entry metadata, 32 entries
 totaling 7,168 B) lives in PSRAM. On the ESP32-S3 target, internal DRAM
-simultaneously carries the display SPI bounce buffer (5 lines × 368 × 2 B ×
-queue 1 = 3,680 B contiguous) and the I2S full-duplex DMA ring (5,760 B per
+simultaneously carries the display SPI bounce buffers (up to two 4,092 B
+payloads) and the I2S full-duplex DMA ring (5,760 B per
 direction); keeping the index in PSRAM preserves that internal DMA headroom.
 
 ## Test Boundary

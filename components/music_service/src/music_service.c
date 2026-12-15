@@ -2763,7 +2763,8 @@ esp_err_t music_service_init(const music_service_config_t *config)
         memset(&s_music, 0, sizeof(s_music));
         return ESP_ERR_NO_MEM;
     }
-    const esp_err_t worker_result = _music_service_ensure_login_worker();
+    const esp_err_t worker_result = s_music.credential_state == MUSIC_CREDENTIAL_NONE ?
+                                    ESP_OK : _music_service_ensure_login_worker();
     if (worker_result != ESP_OK)
     {
         atomic_store_explicit(&s_api_stop, true, memory_order_release);

@@ -155,3 +155,23 @@ target_include_directories(music_profile_test PRIVATE
 )
 configure_music_host_target(music_profile_test)
 add_test(NAME music_profile_test COMMAND music_profile_test)
+
+set(MUSIC_SIM_DIR ${CMAKE_CURRENT_LIST_DIR}/../../../../../../sim)
+set(MUSIC_PNG_DIR ${CMAKE_CURRENT_LIST_DIR}/../../../../../../managed_components/espressif__libpng/libpng)
+configure_file(${MUSIC_PNG_DIR}/scripts/pnglibconf.h.prebuilt pnglibconf.h COPYONLY)
+add_executable(music_lyric_test
+    music_lyric_test.c
+    ../../src/music_media.c
+    ../../src/music_snapshot.c
+    ${MUSIC_SIM_DIR}/ports/sim_base64.c
+    ${MUSIC_CJSON_DIR}/cJSON.c
+)
+target_include_directories(music_lyric_test PRIVATE
+    ../../include ../../src ../../../event_bus/include ../../../mt_log/include
+    ${MUSIC_SIM_DIR}/stubs/include ${MUSIC_CJSON_DIR} ${MUSIC_PNG_DIR} ${CMAKE_CURRENT_BINARY_DIR}
+)
+target_compile_definitions(music_lyric_test PRIVATE CONFIG_MT_LOG_DEFAULT_LEVEL=3)
+target_compile_options(music_lyric_test PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(music_lyric_test PRIVATE -Wl,--gc-sections)
+configure_music_host_target(music_lyric_test)
+add_test(NAME music_lyric_test COMMAND music_lyric_test)

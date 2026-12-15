@@ -146,8 +146,8 @@
 ## 内存归属
 
 索引缓存（`RECORDER_SERVICE_MAX_FILES` × 每条元数据，32 条共 7,168 B）放在 PSRAM。
-在 ESP32-S3 目标上，内部 DRAM 同时承担显示 SPI bounce 缓冲（5 行 × 368 × 2 B ×
-队列 1 = 3,680 B 连续块）与 I2S 全双工 DMA 环（每方向 5,760 B）；索引放在 PSRAM
+在 ESP32-S3 目标上，内部 DRAM 同时承担显示 SPI 中转缓冲（最多两块，每块容纳
+4,092 B 数据）与 I2S 全双工 DMA 环（每方向 5,760 B）；索引放在 PSRAM
 可为内部 DMA 保留余量。
 
 ## 测试边界

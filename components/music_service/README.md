@@ -55,7 +55,9 @@ reference, `release()` only drops the caller reference, and replacing a cache
 entry never invalidates a page that still holds a reference. The service
 runtime state, cookie jar, and both command queues also live in PSRAM. The API
 and login worker stacks stay in internal RAM because credential save/erase
-goes through NVS, which disables the flash cache. The login worker is the
+goes through NVS, which disables the flash cache. Without a saved credential,
+the login worker starts on the first login request. With a saved credential,
+it starts at service initialization for session checks. The login worker is the
 account worker: it owns QR login and serialized server-session validation, so
 the probe does not occupy the catalog/playback worker task; HTTP requests still
 share the transport mutex. Credential save/erase uses a separate persistence
@@ -63,6 +65,10 @@ mutex so logout cannot be undone by a late QR save. The audio worker is created
 lazily on the first playback and runs from a PSRAM stack through the
 `audio_service` exclusive playback lease. Cookie state has its own mutex, while
 clearing waits for the active HTTP transfer to finish.
+
+Lyrics are decoded directly from the JSON string (at most 256 KiB encoded).
+The temporary buffer scales with the encoded length. The snapshot stores one
+entry per parsed timestamp with nonempty text, up to 256 entries.
 
 ## Login and catalog
 

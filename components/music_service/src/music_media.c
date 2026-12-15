@@ -21,6 +21,7 @@
 #include <string.h>
 
 #define MUSIC_QR_MAX_BYTES (256U * 1024U)
+#define MUSIC_LYRIC_MAX_ENCODED_BYTES (256U * 1024U)
 
 static void *_psram_alloc(size_t size)
 {
@@ -291,29 +292,6 @@ static size_t _utf8_truncate(const char *text, size_t length)
     return length;
 }
 
-static void _lyric_append(music_lyric_snapshot_t *lyric, uint32_t offset_ms,
-                          const char *text, size_t length)
-{
-    if (lyric == NULL || text == NULL || length == 0U ||
-            lyric->line_count >= MUSIC_SERVICE_MAX_LYRIC_LINES)
-    {
-        return;
-    }
-    music_lyric_line_t *line = &lyric->lines[lyric->line_count];
-    line->offset_ms = offset_ms;
-    if (length >= sizeof(line->text))
-    {
-        length = sizeof(line->text) - 1U;
-    }
-    length = _utf8_truncate(text, length);
-    memcpy(line->text, text, length);
-    line->text[length] = '\0';
-    if (line->text[0] != '\0')
-    {
-        ++lyric->line_count;
-    }
-}
-
 static void _lyric_sort(music_lyric_snapshot_t *lyric)
 {
     for (size_t index = 1U; index < lyric->line_count; ++index)
@@ -330,14 +308,11 @@ static void _lyric_sort(music_lyric_snapshot_t *lyric)
     }
 }
 
-static void _parse_lrc(const char *text, music_lyric_snapshot_t *lyric)
+static size_t _parse_lrc(const char *text, music_lyric_line_t *lines)
 {
-    if (text == NULL || lyric == NULL)
-    {
-        return;
-    }
+    size_t count = 0U;
     const char *cursor = text;
-    while (*cursor != '\0' && lyric->line_count < MUSIC_SERVICE_MAX_LYRIC_LINES)
+    while (*cursor != '\0' && count < MUSIC_SERVICE_MAX_LYRIC_LINES)
     {
         const char *line_end = strchr(cursor, '\n');
         if (line_end == NULL)
@@ -347,21 +322,10 @@ static void _parse_lrc(const char *text, music_lyric_snapshot_t *lyric)
         const char *text_start = cursor;
         while (text_start < line_end && *text_start == '[')
         {
-            const char *close = strchr(text_start, ']');
-            if (close == NULL || close >= line_end)
+            const char *close = memchr(text_start, ']', (size_t)(line_end - text_start));
+            if (close == NULL)
             {
                 break;
-            }
-            unsigned minutes = 0U;
-            unsigned seconds = 0U;
-            unsigned hundredths = 0U;
-            if (sscanf(text_start + 1, "%u:%u.%u", &minutes, &seconds,
-                       &hundredths) >= 2)
-            {
-                (void)minutes;
-                (void)seconds;
-                (void)hundredths;
-                /* The text is appended after the last tag below. */
             }
             text_start = close + 1;
         }
@@ -377,9 +341,12 @@ static void _parse_lrc(const char *text, music_lyric_snapshot_t *lyric)
         {
             --body_length;
         }
-        /* Re-scan the tags to attach the same text to each timestamp. */
+        if (body_length >= MUSIC_SERVICE_LYRIC_TEXT_BYTES)
+        {
+            body_length = _utf8_truncate(body, MUSIC_SERVICE_LYRIC_TEXT_BYTES - 1U);
+        }
         const char *tag = cursor;
-        while (tag < text_start)
+        while (body_length > 0U && tag < text_start && count < MUSIC_SERVICE_MAX_LYRIC_LINES)
         {
             const char *close = strchr(tag, ']');
             if (close == NULL || close >= text_start)
@@ -392,16 +359,19 @@ static void _parse_lrc(const char *text, music_lyric_snapshot_t *lyric)
             if (sscanf(tag + 1, "%u:%u.%u", &minutes, &seconds,
                        &hundredths) >= 2)
             {
-                const uint32_t offset_ms = minutes * 60000U +
-                                           seconds * 1000U +
-                                           hundredths * 10U;
-                _lyric_append(lyric, offset_ms, body, body_length);
+                if (lines != NULL)
+                {
+                    lines[count].offset_ms = minutes * 60000U + seconds * 1000U + hundredths * 10U;
+                    memcpy(lines[count].text, body, body_length);
+                    lines[count].text[body_length] = '\0';
+                }
+                ++count;
             }
             tag = close + 1;
         }
         cursor = *line_end == '\0' ? line_end : line_end + 1;
     }
-    _lyric_sort(lyric);
+    return count;
 }
 
 esp_err_t music_net_fetch_lyric(uint32_t credential_generation,
@@ -438,58 +408,54 @@ esp_err_t music_net_fetch_lyric(uint32_t credential_generation,
     {
         return request_result;
     }
-    const size_t encoded_size = 256U * 1024U;
-    char *encoded = _psram_alloc(encoded_size);
-    if (encoded == NULL)
+    const char *encoded = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result.data, "lyric"));
+    const size_t encoded_size = encoded != NULL ? strlen(encoded) : 0U;
+    if (encoded_size == 0U || encoded_size > MUSIC_LYRIC_MAX_ENCODED_BYTES)
+    {
+        music_api_result_release(&result);
+        return encoded_size == 0U ? ESP_ERR_NOT_FOUND : ESP_ERR_INVALID_SIZE;
+    }
+    const size_t capacity = (encoded_size + 3U) / 4U * 3U;
+    unsigned char *decoded = _psram_alloc(capacity + 1U);
+    if (decoded == NULL)
     {
         music_api_result_release(&result);
         return ESP_ERR_NO_MEM;
     }
-    music_json_string(result.data, "lyric", encoded, encoded_size);
-    music_api_result_release(&result);
-    if (encoded[0] == '\0')
-    {
-        _psram_free(encoded);
-        return ESP_ERR_NOT_FOUND;
-    }
-    unsigned char *decoded = _psram_alloc(encoded_size);
-    if (decoded == NULL)
-    {
-        _psram_free(encoded);
-        return ESP_ERR_NO_MEM;
-    }
     size_t decoded_length = 0U;
     const int base64_result = mbedtls_base64_decode(
-                                  decoded, encoded_size,
+                                  decoded, capacity,
                                   &decoded_length,
                                   (const unsigned char *)encoded,
-                                  strlen(encoded));
+                                  encoded_size);
+    music_api_result_release(&result);
+    esp_err_t err = ESP_OK;
     if (base64_result != 0)
     {
-        _psram_free(encoded);
-        _psram_free(decoded);
-        return ESP_ERR_INVALID_RESPONSE;
+        err = ESP_ERR_INVALID_RESPONSE;
+        goto exit;
     }
-    _psram_free(encoded);
     decoded[decoded_length] = '\0';
+    const size_t count = _parse_lrc((const char *)decoded, NULL);
+    if (count == 0U)
+    {
+        err = ESP_ERR_NOT_FOUND;
+        goto exit;
+    }
     music_lyric_snapshot_t *lyric = music_snapshot_alloc(
                                         offsetof(music_lyric_snapshot_t, lines) +
-                                        (size_t)MUSIC_SERVICE_MAX_LYRIC_LINES *
-                                        sizeof(music_lyric_line_t), NULL);
+                                        count * sizeof(music_lyric_line_t), NULL);
     if (lyric == NULL)
     {
-        _psram_free(decoded);
-        return ESP_ERR_NO_MEM;
+        err = ESP_ERR_NO_MEM;
+        goto exit;
     }
     lyric->generation = music_service_next_generation();
-    _parse_lrc((const char *)decoded, lyric);
-    _psram_free(decoded);
-    if (lyric->line_count == 0U)
-    {
-        music_snapshot_release(lyric);
-        return ESP_ERR_NOT_FOUND;
-    }
+    lyric->line_count = _parse_lrc((const char *)decoded, lyric->lines);
+    _lyric_sort(lyric);
     *snapshot = lyric;
-    return ESP_OK;
+exit:
+    _psram_free(decoded);
+    return err;
 }
 
