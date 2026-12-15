@@ -315,6 +315,13 @@ static esp_err_t _wifi_service_prepare_control(wifi_control_type_t type,
         result = ESP_ERR_INVALID_ARG;
         break;
     }
+    if (result == ESP_OK && !*immediate)
+    {
+        atomic_store(&g_wifi_service.control_type, type);
+        atomic_store(&g_wifi_service.control_generation, wifi_service_internal_next_generation());
+        atomic_store(&g_wifi_service.control_completed_generation, 0);
+        atomic_store(&g_wifi_service.control_inflight, true);
+    }
     xSemaphoreGive(g_wifi_service.state_mutex);
     return result;
 }
@@ -331,21 +338,14 @@ static esp_err_t _wifi_service_consume_inflight(
     wifi_control_type_t inflight =
         (wifi_control_type_t)atomic_load(&g_wifi_service.control_type);
     uint64_t generation = atomic_load(&g_wifi_service.control_generation);
-    uint64_t completed = atomic_load_explicit(
-                             &g_wifi_service.control_completed_generation,
-                             memory_order_acquire);
-    if (completed != generation && inflight != type)
-    {
-        return ESP_ERR_INVALID_STATE;
-    }
     if (xSemaphoreTake(g_wifi_service.control_done,
                        _wifi_service_remaining(deadline)) != pdTRUE)
     {
         return ESP_ERR_TIMEOUT;
     }
-    completed = atomic_load_explicit(
-                    &g_wifi_service.control_completed_generation,
-                    memory_order_acquire);
+    const uint64_t completed = atomic_load_explicit(
+                                   &g_wifi_service.control_completed_generation,
+                                   memory_order_acquire);
     if (completed != generation)
     {
         return ESP_FAIL;
@@ -374,11 +374,7 @@ static esp_err_t _wifi_service_submit_control(
     }
 
     (void)xSemaphoreTake(g_wifi_service.control_done, 0);
-    uint64_t generation = wifi_service_internal_next_generation();
-    atomic_store(&g_wifi_service.control_type, type);
-    atomic_store(&g_wifi_service.control_generation, generation);
-    atomic_store(&g_wifi_service.control_completed_generation, 0);
-    atomic_store(&g_wifi_service.control_inflight, true);
+    const uint64_t generation = atomic_load(&g_wifi_service.control_generation);
     atomic_store_explicit(&g_wifi_service.control_request, type, memory_order_release);
     const wifi_queue_item_t wake =
     {
@@ -496,6 +492,36 @@ esp_err_t wifi_service_suspend(uint32_t timeout_ms)
 esp_err_t wifi_service_resume(uint32_t timeout_ms)
 {
     return _wifi_service_control(WIFI_CONTROL_RESUME, timeout_ms, NULL);
+}
+
+esp_err_t wifi_service_get_lifecycle(wifi_service_lifecycle_t *snapshot)
+{
+    if (snapshot == NULL)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *snapshot = (wifi_service_lifecycle_t)
+    {
+        0
+    };
+    const int core = atomic_load(&g_wifi_service.core_state);
+    if (core == WIFI_CORE_READY)
+    {
+        xSemaphoreTake(g_wifi_service.state_mutex, portMAX_DELAY);
+        snapshot->state = g_wifi_service.runtime_state;
+        snapshot->generation = atomic_load(&g_wifi_service.control_generation);
+        snapshot->pending = atomic_load(&g_wifi_service.control_inflight) &&
+                            atomic_load(&g_wifi_service.control_completed_generation) != snapshot->generation;
+        snapshot->control = snapshot->pending ? atomic_load(&g_wifi_service.control_type) : WIFI_CONTROL_NONE;
+        xSemaphoreGive(g_wifi_service.state_mutex);
+    }
+    else if (core == WIFI_CORE_CREATING)
+    {
+        snapshot->state = WIFI_RUNTIME_INITIALIZING;
+        snapshot->control = WIFI_CONTROL_INIT;
+        snapshot->pending = true;
+    }
+    return ESP_OK;
 }
 
 bool wifi_service_is_available(void)

@@ -122,6 +122,9 @@ void wifi_service_worker_retry_publications(wifi_worker_context_t *context)
     }
 }
 
+static void _wifi_service_complete_locked(wifi_service_session_id_t session_id,
+        wifi_service_operation_id_t operation_id);
+
 void wifi_service_worker_publish_status(wifi_worker_context_t *context)
 {
     context->status.generation = wifi_service_internal_next_generation();
@@ -129,6 +132,10 @@ void wifi_service_worker_publish_status(wifi_worker_context_t *context)
     wifi_service_status_snapshot_t snapshot = context->status;
     xSemaphoreTake(g_wifi_service.state_mutex, portMAX_DELAY);
     g_wifi_service.status_cache = snapshot;
+    if (snapshot.operation_complete)
+    {
+        _wifi_service_complete_locked(snapshot.session_id, snapshot.operation_id);
+    }
     xSemaphoreGive(g_wifi_service.state_mutex);
     if (!_wifi_service_try_publish_status(context))
     {
@@ -147,6 +154,10 @@ void wifi_service_worker_publish_scan(wifi_worker_context_t *context)
     wifi_service_scan_snapshot_t snapshot = context->scan;
     xSemaphoreTake(g_wifi_service.state_mutex, portMAX_DELAY);
     g_wifi_service.scan_cache = snapshot;
+    if (snapshot.state != WIFI_SERVICE_SCAN_RUNNING)
+    {
+        _wifi_service_complete_locked(snapshot.session_id, snapshot.operation_id);
+    }
     xSemaphoreGive(g_wifi_service.state_mutex);
     if (!_wifi_service_try_publish_scan(context))
     {
@@ -346,11 +357,10 @@ void wifi_service_worker_enter_cleanup_pending(
     }
 }
 
-static void _wifi_service_operation_complete(
+static void _wifi_service_complete_locked(
     wifi_service_session_id_t session_id,
     wifi_service_operation_id_t operation_id)
 {
-    xSemaphoreTake(g_wifi_service.state_mutex, portMAX_DELAY);
     if (g_wifi_service.current_session == session_id &&
             g_wifi_service.current_operation == operation_id)
     {
@@ -368,7 +378,6 @@ static void _wifi_service_operation_complete(
         g_wifi_service.claimed_session = 0;
         g_wifi_service.claimed_operation = 0;
     }
-    xSemaphoreGive(g_wifi_service.state_mutex);
 }
 
 static bool _wifi_service_command_current(const wifi_queue_item_t *item,
@@ -437,8 +446,9 @@ void wifi_service_worker_release_operation(wifi_worker_context_t *context)
 {
     if (context->operation_kind != WIFI_OPERATION_NONE)
     {
-        _wifi_service_operation_complete(context->operation_session,
-                                         context->operation_id);
+        xSemaphoreTake(g_wifi_service.state_mutex, portMAX_DELAY);
+        _wifi_service_complete_locked(context->operation_session, context->operation_id);
+        xSemaphoreGive(g_wifi_service.state_mutex);
         _wifi_service_context_forget_operation(context);
     }
 }
@@ -459,34 +469,10 @@ void wifi_service_worker_complete_operation(wifi_worker_context_t *context,
         context->status.operation_failure = failure;
         context->status.operation_canceled = canceled;
     }
-    wifi_service_worker_release_operation(context);
+    _wifi_service_context_forget_operation(context);
 }
 
 static wifi_terminal_claim_t _wifi_service_context_claim_terminal(
-    const wifi_worker_context_t *context)
-{
-    xSemaphoreTake(g_wifi_service.state_mutex, portMAX_DELAY);
-    const bool canceled = g_wifi_service.cancel_session == context->operation_session &&
-                          g_wifi_service.cancel_operation == context->operation_id;
-    const bool current = g_wifi_service.runtime_state == WIFI_RUNTIME_READY &&
-                         g_wifi_service.accept_commands &&
-                         g_wifi_service.current_session == context->operation_session &&
-                         g_wifi_service.current_operation == context->operation_id;
-    wifi_terminal_claim_t claim = WIFI_TERMINAL_STALE;
-    if (canceled)
-    {
-        claim = WIFI_TERMINAL_CANCELED;
-    }
-    else if (current)
-    {
-        g_wifi_service.current_operation = 0;
-        claim = WIFI_TERMINAL_CLAIMED;
-    }
-    xSemaphoreGive(g_wifi_service.state_mutex);
-    return claim;
-}
-
-static wifi_terminal_claim_t _wifi_service_context_claim_destructive(
     const wifi_worker_context_t *context)
 {
     xSemaphoreTake(g_wifi_service.state_mutex, portMAX_DELAY);
@@ -847,7 +833,7 @@ static void _wifi_service_finish_scan(wifi_worker_context_t *context,
     context->scan_active = false;
     context->scan_deadline_pending = false;
     _wifi_service_clear_scan_targets(context);
-    wifi_service_worker_release_operation(context);
+    _wifi_service_context_forget_operation(context);
     wifi_service_worker_publish_scan(context);
     if (reconnect_after_completion)
     {
@@ -884,7 +870,7 @@ static void _wifi_service_cancel_scan(wifi_worker_context_t *context,
         context->scan.operation_canceled = abort_result == ESP_OK;
         context->scan.last_error = abort_result == ESP_OK ? reason :
                                    abort_result;
-        wifi_service_worker_release_operation(context);
+        _wifi_service_context_forget_operation(context);
         wifi_service_worker_publish_scan(context);
         context->status.state = WIFI_SERVICE_STATE_IP_READY;
         context->status.last_error = context->scan.last_error;
@@ -909,7 +895,7 @@ static void _wifi_service_cancel_scan(wifi_worker_context_t *context,
     const esp_err_t result = abort_result != ESP_OK ? abort_result : boundary_result;
     context->scan.operation_canceled = result == ESP_OK;
     context->scan.last_error = result == ESP_OK ? reason : result;
-    wifi_service_worker_release_operation(context);
+    _wifi_service_context_forget_operation(context);
     wifi_service_worker_publish_scan(context);
     if (boundary_result != ESP_OK || !context->status.available)
     {
@@ -964,7 +950,7 @@ void wifi_service_worker_check_scan_deadline(wifi_worker_context_t *context)
 
     context->status.state = context->pre_scan_state;
     context->status.last_error = context->scan.last_error;
-    wifi_service_worker_release_operation(context);
+    _wifi_service_context_forget_operation(context);
     wifi_service_worker_publish_scan(context);
     if (context->status.available)
     {
@@ -1053,7 +1039,6 @@ static void _wifi_service_reject_item(wifi_worker_context_t *context,
         }
         wifi_service_worker_publish_status(context);
     }
-    _wifi_service_operation_complete(item->session_id, item->operation_id);
 }
 
 static void _wifi_service_begin_scan(wifi_worker_context_t *context,
@@ -1078,8 +1063,6 @@ static void _wifi_service_begin_scan(wifi_worker_context_t *context,
         context->scan.state = WIFI_SERVICE_SCAN_FAILED;
         context->scan.last_error = result;
         _wifi_service_clear_scan_targets(context);
-        _wifi_service_operation_complete(item->session_id,
-                                         item->operation_id);
         wifi_service_worker_publish_scan(context);
     }
     else
@@ -1169,7 +1152,7 @@ static void _wifi_service_begin_disconnect(wifi_worker_context_t *context,
     context->status.session_id = item->session_id;
     context->status.operation_id = item->operation_id;
     const wifi_terminal_claim_t claim =
-        _wifi_service_context_claim_destructive(context);
+        _wifi_service_context_claim_terminal(context);
     if (claim != WIFI_TERMINAL_CLAIMED)
     {
         context->status.last_error = claim == WIFI_TERMINAL_CANCELED ?

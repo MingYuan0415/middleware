@@ -14,6 +14,11 @@ CONNECT/DISCONNECT。已完成的结果在下一次 CONNECT/DISCONNECT 采纳或
 终态。释放执行器所有权与完成它是两回事：成功挂起会释放未完成的 CONNECT，
 而不伪造终态成功或取消。
 
+`wifi_service_get_lifecycle()` 独立于链路快照，报告执行器运行状态、控制代次和在途操作。
+控制等待超时后操作仍可能完成，后续控制在自身等待预算内等待上一代次结束。
+只有没有在途控制的 `WIFI_RUNTIME_OFFLINE` 或 `WIFI_RUNTIME_SUSPENDED` 才确认射频已停止。
+`WIFI_RUNTIME_CLEANUP_PENDING` 即使链路离线仍保留资源清理责任。
+
 `state`、`failure`、`last_error`、`ipv4_address` 和 `desired_connected` 描述
 当前链路事实，而不是某个操作的结局。替代性的 CONNECT 不能把旧关联的 IP 报告
 为自己的成功。IP_READY 之后同 epoch 的 GOT_IP 更新（包括连接态扫描）只更新

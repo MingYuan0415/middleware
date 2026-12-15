@@ -17,6 +17,13 @@ status terminal. Releasing executor ownership is distinct from completing it:
 successful suspension releases an unfinished CONNECT without manufacturing a
 terminal success or cancellation.
 
+`wifi_service_get_lifecycle()` reports the executor runtime state, control
+generation and pending control independently of link status. A timed-out
+control can finish later. A subsequent control joins the prior generation
+within its own wait budget. Only a settled `WIFI_RUNTIME_OFFLINE` or
+`WIFI_RUNTIME_SUSPENDED` confirms a stopped radio. `WIFI_RUNTIME_CLEANUP_PENDING`
+retains ownership even though the link is offline.
+
 `state`, `failure`, `last_error`, `ipv4_address`, and `desired_connected` describe
 current link facts, not an operation's outcome. A replacement CONNECT cannot
 report an old association's IP as its success. Same-epoch GOT_IP updates after

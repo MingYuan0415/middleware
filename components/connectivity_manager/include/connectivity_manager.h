@@ -29,10 +29,10 @@ typedef struct connectivity_manager_config
 {
     uint32_t task_priority;       /**< Connectivity policy worker priority. */
     uint32_t wifi_task_priority;  /**< Low-level Wi-Fi worker priority. */
-    /* Policy window that starts when power_on() turns the radio on without a
-     * saved network. A completed connection, power-off, or erase ends it; a
-     * value of zero disables the automatic power-off. */
-    uint32_t no_profile_radio_window_ms;
+    uint32_t no_profile_radio_window_ms; /**< Unconnected idle window outside recovery. Zero disables shutdown. */
+    uint32_t recovery_window_ms; /**< Total automatic recovery budget; zero selects one cycle. */
+    uint32_t recovery_initial_delay_ms; /**< First delay between automatic scans. */
+    uint32_t recovery_max_delay_ms; /**< Backoff ceiling for automatic scans. */
 } connectivity_manager_config_t;
 
 /** @brief Nonzero generation identifying one admitted foreground operation. */
@@ -157,12 +157,17 @@ typedef struct connectivity_manager_status_snapshot
     bool available;                                 /**< Manager is initialized. */
     bool radio_available;                           /**< Radio executor is ready. */
     bool saved_profile;                             /**< A valid profile exists. */
-    bool profile_persisted;                         /**< Current target is saved. */
+    bool profile_persisted;                         /**< Link credentials match a saved entry, or the offline target is saved. */
     /* Current radio on/off policy bit. It is persisted together with a saved
      * profile and clamped to off when the device boots with none. */
     bool wifi_enabled;                              /**< Current Wi-Fi on/off policy. */
     bool manual_hold;                               /**< Radio deliberately stopped. */
-    bool radio_idle_timeout;                        /**< Last off came from the no-profile window. */
+    bool radio_idle_timeout;                        /**< Last off came from a policy timeout. */
+    bool recovery_waiting;                          /**< Waiting between automatic scan rounds. */
+    bool recovery_closing;
+    char attempt_ssid[CONNECTIVITY_MANAGER_SSID_MAX_BYTES + 1U];
+    char connected_ssid[CONNECTIVITY_MANAGER_SSID_MAX_BYTES + 1U]; /**< IPv4 link, not selection. */
+    connectivity_manager_security_t connected_security; /**< Security of the IPv4 link. */
     bool operation_complete;                        /**< Foreground terminal event. */
     bool operation_canceled;                        /**< Owner confirmed cancellation. */
     uint64_t profile_revision;                       /**< Durable profile revision. */
@@ -293,6 +298,34 @@ esp_err_t connectivity_manager_request_forget_network(
     connectivity_manager_operation_id_t *out_operation_id);
 
 /**
+ * @brief Forget one network only if the confirmed saved list is still current.
+ *
+ * @param ssid is borrowed and copied before return.
+ * @param ssid_length is the number of SSID bytes.
+ * @param expected_generation is connectivity_manager_profile_snapshot_t::generation
+ *        from get_profiles(), or zero for unconditional removal.
+ * @param out_operation_id receives the admitted operation generation.
+ * @return ESP_OK when queued; otherwise an argument, lifecycle, or queue error.
+ *         A changed list produces an ESP_ERR_INVALID_STATE terminal without removal.
+ */
+esp_err_t connectivity_manager_request_forget_network_if_current(
+    const char *ssid, size_t ssid_length, uint64_t expected_generation,
+    connectivity_manager_operation_id_t *out_operation_id);
+
+/**
+ * @brief Forget all networks and disconnect only if the confirmed list is current.
+ *
+ * @param expected_generation is connectivity_manager_profile_snapshot_t::generation
+ *        from get_profiles(), or zero for unconditional removal.
+ * @param out_operation_id receives the admitted operation generation.
+ * @return ESP_OK when queued; otherwise an argument, lifecycle, or queue error.
+ *         A changed list produces an ESP_ERR_INVALID_STATE terminal without removal.
+ */
+esp_err_t connectivity_manager_request_forget_if_current(
+    uint64_t expected_generation,
+    connectivity_manager_operation_id_t *out_operation_id);
+
+/**
  * @brief Turn the radio off and keep it off.
  *
  * Cancels any scan or connection cycle, clears the pending attempt, suspends
@@ -308,12 +341,9 @@ esp_err_t connectivity_manager_request_wifi_disable(
 /**
  * @brief User switch: turn the radio on and connect a saved network if any.
  *
- * With saved networks this is exactly the bounded connection cycle of
- * connectivity_manager_request_wifi_enable(). With none it powers the radio,
- * stops at IDLE, and arms the no-profile idle window from the product config;
- * the terminal reports ESP_OK and the switch can scan right away. Consumers
- * that specifically mean "connect the saved network" must use
- * connectivity_manager_request_wifi_enable().
+ * The terminal acknowledges radio startup. Saved networks are tried separately
+ * in the background. Without profiles the radio waits for user activity.
+ * Use connectivity_manager_request_wifi_enable() for a single foreground cycle.
  *
  * @param out_operation_id receives the admitted operation generation.
  * @return ESP_OK when queued; otherwise an argument, lifecycle, or queue error.

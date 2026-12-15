@@ -45,6 +45,45 @@ typedef enum
     WIFI_SERVICE_CANCEL_FAILURE,
 } wifi_service_cancel_disposition_t;
 
+/** @brief Executor ownership, independent of the public link state. */
+typedef enum
+{
+    WIFI_RUNTIME_OFFLINE = 0,
+    WIFI_RUNTIME_INITIALIZING,
+    WIFI_RUNTIME_READY,
+    WIFI_RUNTIME_SUSPEND_PENDING,
+    WIFI_RUNTIME_SUSPENDED,
+    WIFI_RUNTIME_RESUME_PENDING,
+    WIFI_RUNTIME_DEINITIALIZING,
+    WIFI_RUNTIME_CLEANUP_PENDING,
+} wifi_runtime_state_t;
+
+/** @brief Serialized control-plane request type. */
+typedef enum
+{
+    WIFI_CONTROL_NONE = 0,
+    WIFI_CONTROL_INIT,
+    WIFI_CONTROL_SUSPEND,
+    WIFI_CONTROL_RESUME,
+    WIFI_CONTROL_DEINIT,
+} wifi_control_type_t;
+
+/** @brief Executor facts; a timed-out caller may still have a pending control. */
+typedef struct wifi_service_lifecycle
+{
+    wifi_runtime_state_t state;
+    wifi_control_type_t control;
+    uint64_t generation;
+    bool pending;
+} wifi_service_lifecycle_t;
+
+/**
+ * @brief Query executor ownership without accessing the driver.
+ * @param snapshot receives the current runtime and control generation.
+ * @return ESP_OK or ESP_ERR_INVALID_ARG for a null output.
+ */
+esp_err_t wifi_service_get_lifecycle(wifi_service_lifecycle_t *snapshot);
+
 /** @brief Public connection state reported in status snapshots. */
 typedef enum
 {

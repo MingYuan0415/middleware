@@ -49,29 +49,6 @@ typedef enum
     WIFI_CORE_BROKEN,
 } wifi_core_state_t;
 
-/** @brief Worker-owned runtime lifecycle state. */
-typedef enum
-{
-    WIFI_RUNTIME_OFFLINE = 0,
-    WIFI_RUNTIME_INITIALIZING,
-    WIFI_RUNTIME_READY,
-    WIFI_RUNTIME_SUSPEND_PENDING,
-    WIFI_RUNTIME_SUSPENDED,
-    WIFI_RUNTIME_RESUME_PENDING,
-    WIFI_RUNTIME_DEINITIALIZING,
-    WIFI_RUNTIME_CLEANUP_PENDING,
-} wifi_runtime_state_t;
-
-/** @brief Serialized control-plane request type. */
-typedef enum
-{
-    WIFI_CONTROL_NONE = 0,
-    WIFI_CONTROL_INIT,
-    WIFI_CONTROL_SUSPEND,
-    WIFI_CONTROL_RESUME,
-    WIFI_CONTROL_DEINIT,
-} wifi_control_type_t;
-
 /** @brief Queue item type consumed by the worker. */
 typedef enum
 {
