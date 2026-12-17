@@ -16,6 +16,9 @@ extern "C" {
 
 #define DEVICE_LINK_SERVICE_WAIT_FOREVER UINT32_MAX
 
+/** @brief Binding window duration in milliseconds accepted by the service. */
+#define DEVICE_LINK_SERVICE_WINDOW_MS 120000U
+
 EVENT_BUS_DECLARE_ID(DEVICE_LINK_SERVICE_MSG);
 
 /** @brief Nonzero, boot-scoped identity of a local binding decision. */
