@@ -12,6 +12,8 @@ void manager_clear_link(manager_worker_t *worker)
 {
     _manager_secure_zero(&worker->link, sizeof(worker->link));
     worker->ipv4 = 0U;
+    worker->status.link_operation_id = 0U;
+    memset(worker->status.requested_ssid, 0, sizeof(worker->status.requested_ssid));
 }
 
 /** @brief Find a saved entry by exact SSID bytes. */

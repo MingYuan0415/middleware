@@ -84,7 +84,14 @@ window selects a single bounded cycle.
 including entries absent from scan results. `request_connect()` uses supplied
 credentials and saves them only after IPv4 succeeds. A failed write can leave
 a working, unsaved link. `connected_ssid` and `connected_security` identify the
-actual IPv4 link independently of profile selection. While linked,
+actual IPv4 link independently of profile selection. `link_operation_id` and
+`requested_ssid` identify the last successful foreground connection on that
+link and the network it originally targeted. A strict CONNECT on the same
+saved link updates the ID; saving credentials alone does not. A fallback can
+change the selection without changing the original target. Link loss or
+automatic recovery clears both fields.
+
+While linked,
 `profile_persisted` compares the link's SSID, security mode, and password with
 the saved entry. Replacing the password clears the flag and saving the matching
 credentials restores it without reconnecting. Editing other profiles leaves

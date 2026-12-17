@@ -172,6 +172,8 @@ typedef struct connectivity_manager_status_snapshot
     bool operation_canceled;                        /**< Owner confirmed cancellation. */
     uint64_t profile_revision;                       /**< Durable profile revision. */
     char ssid[CONNECTIVITY_MANAGER_SSID_MAX_BYTES + 1U]; /**< Selected profile SSID. */
+    connectivity_manager_operation_id_t link_operation_id; /**< Last successful foreground connect on this link, or zero. */
+    char requested_ssid[CONNECTIVITY_MANAGER_SSID_MAX_BYTES + 1U]; /**< Its original target, before fallback. */
 } connectivity_manager_status_snapshot_t;
 
 /** @brief Immutable bounded scan snapshot. */

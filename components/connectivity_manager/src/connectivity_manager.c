@@ -765,6 +765,18 @@ static void _manager_start_sweep(manager_worker_t *worker,
     _manager_scan_candidates(worker);
 }
 
+static void _manager_record_connection(manager_worker_t *worker,
+                                       connectivity_manager_operation_id_t operation,
+                                       const manager_profile_entry_t *requested)
+{
+    worker->status.link_operation_id = operation;
+    memset(worker->status.requested_ssid, 0, sizeof(worker->status.requested_ssid));
+    if (operation != 0U)
+    {
+        memcpy(worker->status.requested_ssid, requested->ssid, requested->ssid_length);
+    }
+}
+
 static void _manager_connected(manager_worker_t *worker, uint32_t ipv4)
 {
     const bool candidate = worker->target_kind == MANAGER_TARGET_CANDIDATE;
@@ -773,6 +785,9 @@ static void _manager_connected(manager_worker_t *worker, uint32_t ipv4)
     worker->ipv4 = ipv4;
     const esp_err_t result = candidate ? manager_save_profile(worker, &worker->link, &changed) :
                              manager_select_profile(worker, &changed);
+    const manager_profile_entry_t *requested = worker->mode == MANAGER_MODE_FOREGROUND ?
+        &worker->profiles[worker->cycle_start_index] : &worker->link;
+    _manager_record_connection(worker, result == ESP_OK ? worker->cycle_operation_id : 0U, requested);
     if (changed && result == ESP_OK)
     {
         _manager_publish_profiles(worker);
@@ -1220,6 +1235,10 @@ static void _manager_command_power(manager_worker_t *worker, const manager_comma
                           manager_find_profile(worker, worker->link.ssid, worker->link.ssid_length))))
     {
         const esp_err_t result = manager_commit_policy(worker);
+        if (strict && result == ESP_OK)
+        {
+            _manager_record_connection(worker, command->operation_id, &worker->link);
+        }
         _manager_publish_status_terminal(worker, command->operation_id, result, _manager_storage_failure(result));
         return;
     }
