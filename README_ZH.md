@@ -11,6 +11,7 @@
 | `mt_log` | 按文件 `DBG_LVL`（未定义时用 Kconfig 全局上限 `MT_LOG_DEFAULT_LEVEL`）在编译期封装 ESP-IDF 日志级别 | 无 |
 | `event_bus` | 固定容量、线程安全的发布/订阅总线，支持发布者任务和 UI worker 两种分发上下文 | `mt_log`（私有） |
 | `nv_storage` | 管理默认 NVS 分区，提供标量 K-V API 和固定池 Blob 注册/校验/默认值回退 | `freertos`、`nvs_flash`、`mt_log`（私有） |
+| `app_storage` | 在注入根目录下提供按应用隔离的文件存储：严格名称校验、带 CRC 信封、`fsync`+`rename` 原子替换与临时文件恢复 | `freertos`、`vfs`（私有） |
 | `power_service` | 通过板级操作表采样 PMU，并以独立周期消费 latched IRQ；缓存快照并发布状态/IRQ 事件 | `event_bus`；`mt_log`、`esp_timer`（私有） |
 | `imu_service` | 周期采样 QMI8658C 适配器，缓存带 sequence 的三轴快照并发布状态/中断事件 | `event_bus`；`mt_log`、`esp_timer`（私有） |
 | `audio_service` | 以独占租约管理 BSP ES8311/NS4150B 全双工 PCM、音量、静音和 PA 生命周期 | `bsp`；`freertos`、`mt_log`（私有） |

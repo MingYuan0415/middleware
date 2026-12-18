@@ -16,6 +16,7 @@ builds with ESP-IDF 6.1.x.
 | `mt_log` | Wraps ESP-IDF log levels at compile time per file `DBG_LVL`, falling back to the Kconfig global cap `MT_LOG_DEFAULT_LEVEL` when undefined | none |
 | `event_bus` | Fixed-capacity, thread-safe publish/subscribe bus supporting two dispatch contexts, publisher task and UI worker | `mt_log` (private) |
 | `nv_storage` | Manages the default NVS partition, provides a scalar K-V API and fixed-pool Blob registration/validation/default fallback | `freertos`, `nvs_flash`, `mt_log` (private) |
+| `app_storage` | Per-application file storage under an injected root: strict names, CRC-protected envelopes, `fsync` + `rename` replacement and interrupted-temp recovery | `freertos`, `vfs` (private) |
 | `power_service` | Samples the PMU through the board-level ops table and consumes latched IRQs on an independent period; caches snapshots and publishes state/IRQ events | `event_bus`; `mt_log`, `esp_timer` (private) |
 | `imu_service` | Periodically samples the QMI8658C adapter, caches a three-axis snapshot with sequence, and publishes state/interrupt events | `event_bus`; `mt_log`, `esp_timer` (private) |
 | `audio_service` | Manages BSP ES8311/NS4150B full-duplex PCM, volume, mute, and PA lifecycle under an exclusive lease | `bsp`; `freertos`, `mt_log` (private) |
