@@ -72,6 +72,7 @@ typedef struct device_link_service_status
     device_link_service_state_t state; /**< Current service state. */
     int32_t last_error; /**< Local diagnostic error, never sent over BLE. */
     int32_t policy_error; /**< Last Bluetooth policy transition result. */
+    int32_t revoke_error; /**< Last local revoke failure, independent of policy. */
     uint32_t window_remaining_ms; /**< Remaining binding window time. */
     bool available; /**< Service lifecycle is initialized. */
     bool enabled; /**< Effective persistent Bluetooth policy. */
@@ -81,6 +82,8 @@ typedef struct device_link_service_status
     bool active; /**< A binding window owns the bindable advertisement. */
     bool client_connected; /**< One BLE transport client is connected. */
     bool bound; /**< A durable Device Link bond is present. */
+    bool binding_unknown; /**< Peer store not yet verified on this boot. */
+    bool revoke_pending; /**< Admitted revoke awaiting durable completion. */
     bool pending_confirmation; /**< A binding awaits local confirmation. */
     device_link_confirmation_token_t confirmation_token; /**< Exact
                                                           * transaction to
@@ -186,11 +189,11 @@ esp_err_t device_link_service_confirm_binding(
 /**
  * @brief Revoke the current binding (local operation, no wire command).
  *
- * Journals the revoke intent, clears the BOUND/session state, and deletes the
- * bond/CCCD on the host core. A crash mid-revoke resumes at startup before
- * advertising.
+ * The worker journals the intent before deleting the bond/CCCD. The snapshot
+ * retains the last verified binding until deletion completes. When disabled,
+ * the host completes the journal on the next enable before advertising.
  *
- * @return ESP_OK when admitted; otherwise a lifecycle error.
+ * @return ESP_OK on admission; check revoke_pending and revoke_error for completion.
  */
 esp_err_t device_link_service_revoke_binding(void);
 

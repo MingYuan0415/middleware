@@ -68,6 +68,7 @@ static void _device_link_v1_engine_clear_record(device_link_v1_engine_t *engine)
     memset(engine->admitted_ssid, 0, sizeof(engine->admitted_ssid));
     engine->admitted_ssid_length = 0U;
     engine->record_present = false;
+    engine->record_detached = false;
     engine->accepted_confirmed = false;
     engine->terminal_emitted = false;
     engine->terminal_omitted = false;
@@ -341,8 +342,11 @@ bool device_link_v1_engine_complete(
         DEVICE_LINK_V1_OPERATION_FAILED;
     engine->deadline_armed = false;
     /* A deferred completion still owns its record, even if newer status won. */
-    applied.generation = snapshot->generation;
-    device_link_v1_engine_observe_snapshot(engine, &applied);
+    if (!engine->record_detached)
+    {
+        applied.generation = snapshot->generation;
+        device_link_v1_engine_observe_snapshot(engine, &applied);
+    }
     return true;
 }
 
@@ -432,6 +436,21 @@ void device_link_v1_engine_reject_tx(device_link_v1_engine_t *engine)
         break;
     }
     engine->in_flight = DEVICE_LINK_V1_TX_NONE;
+}
+
+void device_link_v1_engine_detach_status(device_link_v1_engine_t *engine)
+{
+    if (!_device_link_v1_engine_ready(engine))
+    {
+        return;
+    }
+    engine->current_snapshot = (device_link_v1_snapshot_t)
+    {
+        .state = DEVICE_LINK_V1_WIFI_UNAVAILABLE,
+        .failure = DEVICE_LINK_V1_WIFI_FAILURE_RADIO,
+    };
+    engine->ordinary_present = false;
+    engine->record_detached = engine->record_present;
 }
 
 void device_link_v1_engine_observe_snapshot(

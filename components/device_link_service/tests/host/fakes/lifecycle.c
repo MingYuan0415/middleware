@@ -7,7 +7,11 @@
 #include "device_link_wifi_adapter.h"
 
 atomic_bool fake_cleanup_pending;
+atomic_int fake_storage_error;
+atomic_int fake_bridge_stop_result;
 atomic_bool fake_revoke_pending;
+atomic_uint fake_journal_failures;
+atomic_uint fake_journal_calls;
 atomic_uint fake_location_clears;
 atomic_bool fake_location_fail;
 atomic_bool fake_delay_adv;
@@ -27,6 +31,8 @@ atomic_int fake_deinit_result;
 atomic_int fake_sync_result;
 atomic_int fake_gate_event;
 atomic_int fake_gate_result;
+atomic_uint fake_gate_calls;
+atomic_int fake_disconnect_result;
 atomic_uint fake_flags;
 atomic_uint fake_start_calls;
 atomic_uint fake_stop_calls;
@@ -48,7 +54,11 @@ void fake_lifecycle_reset(void)
     assert(!atomic_load(&s_path_active));
     assert(!atomic_load(&s_port_initialized));
     atomic_store(&fake_cleanup_pending, false);
+    atomic_store(&fake_storage_error, ESP_OK);
+    atomic_store(&fake_bridge_stop_result, ESP_OK);
     atomic_store(&fake_revoke_pending, false);
+    atomic_store(&fake_journal_failures, 0U);
+    atomic_store(&fake_journal_calls, 0U);
     atomic_store(&fake_location_clears, 0U);
     atomic_store(&fake_location_fail, false);
     atomic_store(&fake_delay_adv, false);
@@ -64,6 +74,8 @@ void fake_lifecycle_reset(void)
     atomic_store(&fake_sync_result, ESP_OK);
     atomic_store(&fake_gate_event, -1);
     atomic_store(&fake_gate_result, ESP_OK);
+    atomic_store(&fake_gate_calls, 0U);
+    atomic_store(&fake_disconnect_result, ESP_OK);
     atomic_store(&fake_flags, 0U);
     atomic_store(&fake_start_calls, 0U);
     atomic_store(&fake_stop_calls, 0U);
@@ -136,13 +148,18 @@ static esp_err_t _port_deinit(void)
     assert(!atomic_exchange(&s_path_active, true));
     atomic_fetch_add(&fake_deinit_calls, 1U);
     const esp_err_t result = atomic_load(&fake_deinit_result);
-    if (result == ESP_OK) atomic_store(&s_port_initialized, false);
+    if (result == ESP_OK)
+    {
+        atomic_store(&s_port_initialized, false);
+        atomic_store(&fake_flags, 0U);
+    }
     atomic_store(&s_path_active, false);
     return result;
 }
 static esp_err_t _port_gate(bool open)
 {
     (void)open;
+    atomic_fetch_add(&fake_gate_calls, 1U);
     assert(atomic_load(&s_port_initialized));
     const int type = atomic_exchange(&fake_gate_event, -1);
     if (type >= 0)
@@ -215,7 +232,7 @@ void ble_link_session_set_pairing_window(bool open)
 }
 esp_err_t ble_link_session_set_authorization(bool committed, uint32_t revision)
 {
-    (void)committed;
+    if (!committed) atomic_store(&fake_flags, 0U);
     (void)revision;
     return ESP_OK;
 }
@@ -304,6 +321,11 @@ esp_err_t ble_nimble_port_begin_cleanup_drain(void)
     }
     return atomic_load(&fake_drain_result);
 }
+esp_err_t ble_nimble_port_storage_error(void)
+{
+    return atomic_load(&fake_storage_error);
+}
+
 bool ble_nimble_port_cleanup_pending(void)
 {
     atomic_fetch_add(&fake_cleanup_checks, 1U);
@@ -316,10 +338,16 @@ esp_err_t ble_nimble_port_numeric_comparison_reply(uint64_t token, bool accept)
 }
 esp_err_t ble_nimble_port_request_disconnect(void)
 {
-    return ESP_OK;
+    return atomic_load(&fake_disconnect_result);
 }
 esp_err_t ble_nimble_port_revoke_journal_begin(void)
 {
+    atomic_fetch_add(&fake_journal_calls, 1U);
+    if (atomic_load(&fake_journal_failures) > 0U)
+    {
+        atomic_fetch_sub(&fake_journal_failures, 1U);
+        return ESP_FAIL;
+    }
     atomic_store(&fake_revoke_pending, true);
     return ESP_OK;
 }
@@ -342,7 +370,11 @@ esp_err_t device_link_wifi_adapter_bridge_start(void)
 {
     return atomic_load(&fake_bridge_fail) ? ESP_FAIL : ESP_OK;
 }
-void device_link_wifi_adapter_bridge_stop(void) {}
+esp_err_t device_link_wifi_adapter_bridge_stop(uint32_t timeout_ms)
+{
+    (void)timeout_ms;
+    return atomic_load(&fake_bridge_stop_result);
+}
 void device_link_wifi_adapter_tick(void) {}
 uint32_t device_link_wifi_adapter_next_wait_ms(void)
 {

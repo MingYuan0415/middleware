@@ -15,10 +15,18 @@ Public header `include/device_link_service.h`:
   BLE runtime (`runtime_port` is required).
 - `open_window()` / `close_window()` / `confirm_binding()` /
   `pending_confirmation()`: pairing window and local confirmation; the
-  confirmation token must match the one in the status snapshot.
+  confirmation token must match the one in the status snapshot. Waiting for
+  an existing connection to leave expires after five seconds. The two-minute
+  window starts only after opening succeeds. A failed close retries on its
+  own deadline, independent of the countdown.
 - `revoke_binding()`: local bond revocation (journaled, with no over-the-air
   command). The worker clears the persisted weather point after recording the
   revoke intent and retries a failed erase even when Bluetooth is disabled.
+  Admission sets `revoke_pending`. A failed journal write leaves the binding
+  intact and exposes `revoke_error` for a local retry. A journaled deletion
+  completes only after the host verifies the peer store and clears the marker,
+  on the next enable if necessary. Disabling Bluetooth retains the last
+  verified binding; a disabled cold start sets `binding_unknown`.
 - `set_enabled()`: records the latest target; the service worker persists it and
   converges through a bounded state machine, and the status snapshot exposes
   desired/effective/policy_error.
@@ -43,7 +51,7 @@ Public header `include/device_link_service.h`:
 
 - Singleton; a static worker task, command queue, mutex, and recursive mutex.
 - init/deinit must come from a single owner task; the status snapshot carries a
-  monotonic `generation`.
+  monotonic `generation` across service restarts in the same boot.
 - GATT/SMP facts are retained by NimBLE callbacks, which wake this owner; the
   callbacks never update LVGL or publish application events directly.
 - Bluetooth disable and a full deinit share the shutdown phase: stop advertising
@@ -53,6 +61,13 @@ Public header `include/device_link_service.h`:
   failure attempts; a timeout retains the phase and resources, and a later
   request or deinit can continue. Enabling again first completes this round of
   release; after success there is no fixed cooldown.
+- A latched peer-store failure that blocks cleanup returns an error with the
+  host and its obligations retained. Three explicit cleanup errors pause the
+  worker and return the error; another deinit resumes cleanup. Pending work
+  does not consume that limit. The worker stops and releases the BLE runtime.
+  A timed-out caller can wait for the same exit signal on retry. Wi-Fi
+  subscription drain uses the remaining deinit budget, capped at one second,
+  and retains resources on timeout.
 - The Wi-Fi bridge observes the manager before the first radio start. An
   available idle manager can start Wi-Fi on demand even with an inactive
   driver. A radio fault reports unavailable. Storage and internal failures
@@ -70,7 +85,13 @@ Public header `include/device_link_service.h`:
   failure of the completion interface retains the first result and scan list,
   and a repeated/updated event only triggers a retry and cannot rewrite that
   terminal state. A new request replaces the old mapping only after the manager
-  admits it successfully; only a full service deinit retires the bridge.
+  admits it successfully. Full deinit detaches the subscription but keeps
+  the mapping, pending result, record, deadline and ID allocator. Restart
+  seeds GET_STATUS from the current manager, even at generation zero, and
+  reconciles cached results by ID without restoring an old Wi-Fi snapshot.
+  If the manager is offline
+  and no result is recoverable, the operation fails with `INTERNAL`.
+  Completion and command handling apply an expired deadline before using the record.
 - A Bluetooth disable still advances the original operation deadline and the
   completion retries already triggered by wakeups; TX/advertising/window
   handling still requires a ready runtime, and toggling does not reset the

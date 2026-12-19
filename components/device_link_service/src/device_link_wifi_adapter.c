@@ -24,6 +24,7 @@ static uint8_t s_firmware_patch;
 typedef struct device_link_wifi_bridge
 {
     bool started;
+    bool draining;
     bool status_seen;
     /* Latest snapshot facts used to reject CONNECT without a saved profile
      * before the manager ever touches the radio. */
@@ -197,7 +198,7 @@ static void _device_link_wifi_try_complete_terminal(void)
     uint8_t count;
 
     _device_link_wifi_lock();
-    if (!s_bridge.terminal_pending || s_bridge.terminal_completing ||
+    if (!s_bridge.started || !s_bridge.terminal_pending || s_bridge.terminal_completing ||
             s_bridge.terminal_ble_operation_id == 0U ||
             (s_bridge.terminal_retry_not_before != 0U &&
              (int32_t)(xTaskGetTickCount() -
@@ -274,6 +275,28 @@ static void _device_link_wifi_try_complete_terminal(void)
     _device_link_wifi_unlock();
 }
 
+static void _device_link_wifi_retain_terminal_locked(
+    const device_link_v1_snapshot_t *snapshot, device_link_v1_wifi_failure_t failure,
+    const device_link_v1_network_t *networks, uint8_t count)
+{
+    s_bridge.terminal_pending = true;
+    s_bridge.terminal_completing = false;
+    s_bridge.terminal_warning_logged = false;
+    s_bridge.terminal_retry_count = 0U;
+    s_bridge.terminal_retry_not_before = 0U;
+    s_bridge.terminal_generation = snapshot->generation;
+    s_bridge.terminal_ble_operation_id = s_bridge.ble_operation_id;
+    s_bridge.terminal_manager_operation_id = s_bridge.manager_operation_id;
+    s_bridge.terminal_operation = s_bridge.operation;
+    s_bridge.terminal_failure = failure;
+    s_bridge.terminal_snapshot = *snapshot;
+    s_bridge.terminal_count = count;
+    if (count > 0U)
+    {
+        memcpy(s_bridge.terminal_networks, networks, (size_t)count * sizeof(networks[0]));
+    }
+}
+
 static void _device_link_wifi_on_status(
     const connectivity_manager_status_snapshot_t *status)
 {
@@ -312,7 +335,6 @@ static void _device_link_wifi_on_status(
         _device_link_wifi_try_complete_terminal();
         return;
     }
-    const uint32_t ble_operation_id = s_bridge.ble_operation_id;
     const device_link_v1_operation_t operation = s_bridge.operation;
 
     if (status->operation_canceled || status->last_error == ESP_ERR_NOT_FINISHED ||
@@ -325,18 +347,7 @@ static void _device_link_wifi_on_status(
     {
         failure = DEVICE_LINK_V1_WIFI_FAILURE_INTERNAL;
     }
-    s_bridge.terminal_pending = true;
-    s_bridge.terminal_completing = false;
-    s_bridge.terminal_warning_logged = false;
-    s_bridge.terminal_retry_count = 0U;
-    s_bridge.terminal_retry_not_before = 0U;
-    s_bridge.terminal_generation = status->generation;
-    s_bridge.terminal_ble_operation_id = ble_operation_id;
-    s_bridge.terminal_manager_operation_id = status->operation_id;
-    s_bridge.terminal_operation = operation;
-    s_bridge.terminal_failure = failure;
-    s_bridge.terminal_snapshot = snapshot;
-    s_bridge.terminal_count = 0U;
+    _device_link_wifi_retain_terminal_locked(&snapshot, failure, NULL, 0U);
     _device_link_wifi_unlock();
     _device_link_wifi_try_complete_terminal();
 }
@@ -421,22 +432,7 @@ static void _device_link_wifi_on_scan(
             s_bridge.operation == DEVICE_LINK_V1_OPERATION_SCAN &&
             !s_bridge.terminal_pending)
     {
-        s_bridge.terminal_pending = true;
-        s_bridge.terminal_completing = false;
-        s_bridge.terminal_warning_logged = false;
-        s_bridge.terminal_retry_count = 0U;
-        s_bridge.terminal_retry_not_before = 0U;
-        s_bridge.terminal_generation = scan->generation;
-        s_bridge.terminal_ble_operation_id = ble_operation_id;
-        s_bridge.terminal_manager_operation_id = manager_operation_id;
-        s_bridge.terminal_operation = DEVICE_LINK_V1_OPERATION_SCAN;
-        s_bridge.terminal_failure = failure;
-        s_bridge.terminal_snapshot = snapshot;
-        s_bridge.terminal_count = count;
-        if (count > 0U)
-        {
-            memcpy(s_bridge.terminal_networks, networks, (size_t)count * sizeof(networks[0]));
-        }
+        _device_link_wifi_retain_terminal_locked(&snapshot, failure, networks, count);
         s_bridge.last_scan_generation = scan->generation;
     }
     _device_link_wifi_unlock();
@@ -578,7 +574,7 @@ esp_err_t device_link_wifi_adapter_bridge_start(void)
 
     if (s_bridge.started)
     {
-        return ESP_OK;
+        return s_bridge.draining ? ESP_ERR_INVALID_STATE : ESP_OK;
     }
     if (s_bridge_lock == NULL)
     {
@@ -599,24 +595,49 @@ esp_err_t device_link_wifi_adapter_bridge_start(void)
         return result;
     }
     ble_link_service_set_v1_ops(&ops, NULL);
+    _device_link_wifi_lock();
     s_bridge.started = true;
-    connectivity_manager_status_snapshot_t status;
-
+    const bool recovering = s_bridge.ble_operation_id != 0U && !s_bridge.terminal_pending;
+    const bool recover_scan = recovering && s_bridge.operation == DEVICE_LINK_V1_OPERATION_SCAN;
+    _device_link_wifi_unlock();
+    connectivity_manager_status_snapshot_t status = {0};
     if (connectivity_manager_get_status(&status) == ESP_OK)
     {
         _device_link_wifi_on_status(&status);
     }
+    if (recover_scan)
+    {
+        connectivity_manager_scan_snapshot_t scan;
+        if (connectivity_manager_get_scan_snapshot(&scan) == ESP_OK)
+        {
+            _device_link_wifi_on_scan(&scan);
+        }
+    }
+    if (recovering && !connectivity_manager_is_available())
+    {
+        device_link_v1_snapshot_t snapshot;
+        _device_link_wifi_map_snapshot(&status, &snapshot);
+        _device_link_wifi_lock();
+        if (s_bridge.ble_operation_id != 0U && !s_bridge.terminal_pending)
+        {
+            _device_link_wifi_retain_terminal_locked(
+                &snapshot, DEVICE_LINK_V1_WIFI_FAILURE_INTERNAL, NULL, 0U);
+        }
+        _device_link_wifi_unlock();
+    }
+    _device_link_wifi_try_complete_terminal();
     return ESP_OK;
 }
 
-void device_link_wifi_adapter_bridge_stop(void)
+esp_err_t device_link_wifi_adapter_bridge_stop(uint32_t timeout_ms)
 {
     if (!s_bridge.started)
     {
-        return;
+        return ESP_OK;
     }
+    s_bridge.draining = true;
     const esp_err_t unsubscribe_result =
-        event_bus_unsubscribe_sync(s_bridge.subscription, 1000U);
+        event_bus_unsubscribe_sync(s_bridge.subscription, timeout_ms);
     if (unsubscribe_result != ESP_OK &&
             unsubscribe_result != ESP_ERR_NOT_FOUND)
     {
@@ -624,12 +645,20 @@ void device_link_wifi_adapter_bridge_stop(void)
          * still see a live bridge, and a later stop can retry the unsubscribe. */
         LOG_W("wifi bridge unsubscribe deferred: %d",
               (int)unsubscribe_result);
-        return;
+        return unsubscribe_result;
     }
     ble_link_service_set_v1_ops(NULL, NULL);
     _device_link_wifi_lock();
-    memset(&s_bridge, 0, sizeof(s_bridge));
+    s_bridge.started = false;
+    s_bridge.draining = false;
+    s_bridge.subscription = EVENT_BUS_SUB_HANDLE_INVALID;
+    s_bridge.status_seen = false;
+    s_bridge.saved_profile = false;
+    s_bridge.last_status_generation = 0U;
+    s_bridge.last_scan_generation = 0U;
+    s_bridge.terminal_retry_not_before = 0U;
     _device_link_wifi_unlock();
+    return ESP_OK;
 }
 
 uint32_t device_link_wifi_adapter_next_wait_ms(void)

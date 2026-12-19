@@ -29,6 +29,10 @@ void ble_nimble_tx_tracker_init(
     ble_nimble_tx_tracker_t *tracker,
     ble_nimble_tx_tracker_entry_t *entries, size_t capacity);
 
+bool ble_nimble_tx_tracker_indication_pending(
+    const ble_nimble_tx_tracker_t *tracker,
+    uint16_t conn_handle, uint16_t value_handle);
+
 esp_err_t ble_nimble_tx_tracker_retain(
     ble_nimble_tx_tracker_t *tracker,
     const ble_link_operation_identity_t *identity,

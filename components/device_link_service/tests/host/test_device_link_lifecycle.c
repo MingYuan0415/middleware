@@ -188,6 +188,11 @@ static void test_init_rollback_failure_retains_dependencies(void)
     assert(host_freertos_live_queues() == 0U);
     assert(!atomic_load(&fake_work_registered));
     atomic_store(&fake_bridge_fail, false);
+    host_freertos_fail_next_task_creates(1U);
+    assert(device_link_service_init(&s_config) == ESP_ERR_NO_MEM);
+    assert(atomic_load(&fake_start_calls) == 0U);
+    assert(host_freertos_live_queues() == 0U);
+    assert(host_freertos_live_semaphores() == 0U);
     atomic_store(&fake_sync_result, ESP_FAIL);
     atomic_store(&fake_deinit_result, ESP_FAIL);
     assert(device_link_service_init(&s_config) == ESP_FAIL);
@@ -361,15 +366,66 @@ static void test_barrier_timeout_keeps_stop_phase(void)
     _deinit();
 }
 
+static void _bind_phone(void)
+{
+    atomic_store(&fake_flags, BLE_LINK_STATE_FLAG_BOUND);
+    fake_lifecycle_event(BLE_PORT_EVENT_RESET);
+    for (unsigned attempt = 0U; attempt < 1000U && !_status().bound; ++attempt)
+        vTaskDelay(1U);
+    assert(_status().bound && !_status().binding_unknown);
+}
+
+static void _wait_revoke_complete(void)
+{
+    for (unsigned attempt = 0U; attempt < 1000U && _status().revoke_pending; ++attempt)
+        vTaskDelay(1U);
+    assert(!_status().revoke_pending);
+}
+
+static void test_revoke_failure_preserves_binding_and_retry(void)
+{
+    _init();
+    _bind_phone();
+    atomic_store(&fake_journal_failures, 3U);
+    assert(device_link_service_revoke_binding() == ESP_OK);
+    assert(_status().revoke_pending);
+    assert(device_link_service_revoke_binding() == ESP_OK);
+    _wait_revoke_complete();
+    assert(_status().bound && _status().revoke_error == ESP_FAIL);
+    assert(!atomic_load(&fake_revoke_pending));
+    assert(atomic_load(&fake_location_clears) == 0U);
+    atomic_store(&fake_journal_failures, 1U);
+    assert(device_link_service_revoke_binding() == ESP_OK);
+    _wait_count(&fake_location_clears, 1U);
+    assert(_status().bound && _status().revoke_pending);
+    assert(atomic_load(&fake_journal_calls) == 5U);
+    atomic_store(&fake_revoke_pending, false);
+    _wait_revoke_complete();
+    assert(!_status().bound && _status().revoke_error == ESP_OK);
+    _deinit();
+}
+
 static void test_revoke_retries_location_clear_without_radio(void)
 {
     _init();
+    _bind_phone();
     assert(device_link_service_set_enabled(false, 2000U) == ESP_OK);
+    assert(_status().bound && !_status().binding_unknown);
     atomic_store(&fake_location_fail, true);
     assert(device_link_service_revoke_binding() == ESP_OK);
     _wait_count(&fake_location_clears, 2U);
     assert(atomic_load(&fake_revoke_pending));
+    assert(_status().bound && _status().revoke_pending);
     atomic_store(&fake_revoke_pending, false);
+    assert(device_link_service_set_enabled(true, 2000U) == ESP_OK);
+    _wait_revoke_complete();
+    assert(!_status().bound && !_status().binding_unknown);
+    assert(device_link_service_set_enabled(false, 2000U) == ESP_OK);
+    _deinit();
+    assert(device_link_service_init(&s_config) == ESP_OK);
+    assert(!_status().enabled && _status().binding_unknown);
+    assert(device_link_service_set_enabled(true, 2000U) == ESP_OK);
+    assert(!_status().binding_unknown);
     _deinit();
 }
 
@@ -454,6 +510,151 @@ static void test_delayed_adv_completion_updates_idle_service(void)
     _deinit();
 }
 
+static void test_expired_close_waits_for_retry(void)
+{
+    _init();
+    assert(device_link_service_open_window() == ESP_OK);
+    for (unsigned attempt = 0U; attempt < 1000U && !_status().active; ++attempt)
+        vTaskDelay(1U);
+    assert(_status().active);
+    atomic_store(&fake_gate_result, ESP_FAIL);
+    host_freertos_advance_ticks(pdMS_TO_TICKS(DEVICE_LINK_SERVICE_WINDOW_MS));
+    fake_lifecycle_adv_complete(BLE_ADV_MANAGER_STATE_FAST);
+    _wait_count(&fake_gate_calls, 2U);
+    for (unsigned attempt = 0U; attempt < 1000U && _status().last_error != ESP_FAIL; ++attempt)
+        vTaskDelay(1U);
+    assert(_status().last_error == ESP_FAIL);
+    const uint64_t generation = _status().generation;
+    const unsigned calls = atomic_load(&fake_gate_calls);
+    for (unsigned attempt = 0U; attempt < 10U; ++attempt)
+    {
+        fake_lifecycle_adv_complete(BLE_ADV_MANAGER_STATE_STOPPED);
+        vTaskDelay(1U);
+    }
+    assert(atomic_load(&fake_gate_calls) == calls);
+    assert(_status().generation == generation);
+    atomic_store(&fake_gate_result, ESP_OK);
+    for (unsigned attempt = 0U; attempt < 1000U && _status().active; ++attempt)
+        vTaskDelay(1U);
+    assert(!_status().active && _status().last_error == ESP_OK);
+    _deinit();
+}
+
+static void test_deferred_window_expires_without_dropping_acl(void)
+{
+    _init();
+    fake_lifecycle_event(BLE_PORT_EVENT_CONNECT);
+    assert(device_link_service_open_window() == ESP_OK);
+    for (unsigned attempt = 0U; attempt < 1000U && !_status().active; ++attempt)
+        vTaskDelay(1U);
+    assert(_status().active && _status().window_remaining_ms == 0U);
+    host_freertos_advance_ticks(pdMS_TO_TICKS(6000U));
+    fake_lifecycle_adv_complete(BLE_ADV_MANAGER_STATE_STOPPED);
+    for (unsigned attempt = 0U; attempt < 1000U && _status().active; ++attempt)
+        vTaskDelay(1U);
+    assert(!_status().active && _status().last_error == ESP_ERR_TIMEOUT);
+    assert(device_link_service_is_busy());
+    atomic_store(&fake_disconnect_result, ESP_FAIL);
+    assert(device_link_service_open_window() == ESP_OK);
+    for (unsigned attempt = 0U; attempt < 1000U && _status().last_error != ESP_FAIL; ++attempt)
+        vTaskDelay(1U);
+    assert(!_status().active && _status().last_error == ESP_FAIL);
+    fake_lifecycle_event(BLE_PORT_EVENT_DISCONNECT);
+    for (unsigned attempt = 0U; attempt < 1000U && _status().client_connected; ++attempt)
+        vTaskDelay(1U);
+    assert(!device_link_service_is_busy() && !_status().active);
+    _deinit();
+}
+
+static void test_deinit_limits_runtime_stop(void)
+{
+    _init();
+    _barrier_create(&fake_stop_entered, &fake_stop_release);
+    const TickType_t started = xTaskGetTickCount();
+    assert(device_link_service_deinit(30U) == ESP_ERR_TIMEOUT);
+    assert(xTaskGetTickCount() - started < pdMS_TO_TICKS(250U));
+    assert(xSemaphoreTake(fake_stop_entered, 1000U) == pdTRUE);
+    assert(device_link_service_deinit(0U) == ESP_ERR_TIMEOUT);
+    assert(device_link_service_init(&s_config) == ESP_ERR_INVALID_STATE);
+    assert(host_freertos_live_queues() == 1U);
+    assert(atomic_load(&fake_work_registered));
+    assert(atomic_load(&fake_deinit_calls) == 0U);
+    xSemaphoreGive(fake_stop_release);
+    assert(device_link_service_deinit(2000U) == ESP_OK);
+    assert(atomic_load(&fake_stop_calls) == 1U);
+    assert(atomic_load(&fake_deinit_calls) == 1U);
+    _barrier_delete(&fake_stop_entered, &fake_stop_release);
+    _deinit();
+}
+
+static void test_deinit_waits_for_exit_signal_on_retry(void)
+{
+    _init();
+    host_freertos_block_next_binary_give();
+    assert(device_link_service_deinit(30U) == ESP_ERR_TIMEOUT);
+    assert(host_freertos_wait_binary_give_blocked(1000U));
+    assert(atomic_load(&fake_deinit_calls) == 1U);
+    assert(device_link_service_deinit(0U) == ESP_ERR_TIMEOUT);
+    assert(host_freertos_live_queues() == 1U);
+    host_freertos_release_binary_give();
+    _deinit();
+    assert(atomic_load(&fake_stop_calls) == 1U);
+}
+
+static void test_deinit_retries_partial_runtime_teardown(void)
+{
+    _init();
+    atomic_store(&fake_deinit_result, ESP_FAIL);
+    assert(device_link_service_deinit(2000U) == ESP_FAIL);
+    assert(atomic_load(&fake_stop_calls) == 1U);
+    assert(atomic_load(&fake_work_registered));
+    assert(host_freertos_live_queues() == 1U);
+    assert(device_link_service_init(&s_config) == ESP_ERR_INVALID_STATE);
+    atomic_store(&fake_deinit_result, ESP_OK);
+    _deinit();
+    assert(atomic_load(&fake_stop_calls) == 1U);
+}
+
+static void test_bridge_drain_retains_dependencies(void)
+{
+    _init();
+    atomic_store(&fake_bridge_stop_result, ESP_ERR_TIMEOUT);
+    assert(device_link_service_deinit(2000U) == ESP_ERR_TIMEOUT);
+    assert(host_freertos_live_queues() != 0U);
+    assert(device_link_service_init(&s_config) == ESP_ERR_INVALID_STATE);
+    atomic_store(&fake_bridge_stop_result, ESP_OK);
+    _deinit();
+    _init();
+    _deinit();
+}
+
+static void test_revoke_error_pauses_shutdown_until_retry(void)
+{
+    _init();
+    _bind_phone();
+    atomic_store(&fake_revoke_result, ESP_FAIL);
+    assert(device_link_service_revoke_binding() == ESP_OK);
+    _wait_count(&fake_location_clears, 1U);
+    assert(device_link_service_deinit(2000U) == ESP_FAIL);
+    assert(atomic_load(&fake_revoke_pending));
+    assert(atomic_load(&fake_stop_calls) == 0U);
+    assert(device_link_service_init(&s_config) == ESP_ERR_INVALID_STATE);
+    atomic_store(&fake_revoke_result, ESP_OK);
+    atomic_store(&fake_revoke_pending, false);
+    _deinit();
+}
+
+static void test_sticky_store_error_stops_drain(void)
+{
+    _init();
+    atomic_store(&fake_cleanup_pending, true);
+    atomic_store(&fake_storage_error, ESP_FAIL);
+    assert(device_link_service_deinit(2000U) == ESP_FAIL);
+    assert(device_link_service_deinit(0U) == ESP_FAIL);
+    assert(atomic_load(&fake_stop_calls) == 0U);
+    assert(host_freertos_live_queues() != 0U);
+}
+
 int main(void)
 {
     test_second_barrier_retains_late_disconnect_cleanup();
@@ -462,6 +663,7 @@ int main(void)
     test_cleanup_timeout_preserves_resources_for_deinit();
     test_barrier_timeout_keeps_stop_phase();
     test_revoke_retries_location_clear_without_radio();
+    test_revoke_failure_preserves_binding_and_retry();
     test_shutdown_waits_for_revoke();
     test_delayed_adv_completion_updates_idle_service();
     test_immediate_reversals_and_idempotence();
@@ -472,6 +674,14 @@ int main(void)
     test_same_target_retry_during_policy_rollback();
     test_window_callbacks_and_physical_status();
     test_shutdown_retires_failed_window_close();
+    test_expired_close_waits_for_retry();
+    test_deferred_window_expires_without_dropping_acl();
+    test_deinit_limits_runtime_stop();
+    test_deinit_waits_for_exit_signal_on_retry();
+    test_deinit_retries_partial_runtime_teardown();
+    test_bridge_drain_retains_dependencies();
+    test_revoke_error_pauses_shutdown_until_retry();
+    test_sticky_store_error_stops_drain();
     puts("service lifecycle and host callback interleavings pass");
     return 0;
 }

@@ -43,6 +43,8 @@ void connectivity_manager_fake_set_request_result(esp_err_t result)
 
 void connectivity_manager_fake_reset(void)
 {
+    memset(&s_scan, 0, sizeof(s_scan));
+    s_scan.generation = 1U;
     s_next_operation = 1U;
     s_request_result = ESP_OK;
     s_request_hook = NULL;
@@ -197,7 +199,7 @@ esp_err_t connectivity_manager_request_save_profile(
 
 bool connectivity_manager_is_available(void)
 {
-    return true;
+    return s_status.available;
 }
 
 /* Keep the rest of the public owner API linkable if this fake is reused. */

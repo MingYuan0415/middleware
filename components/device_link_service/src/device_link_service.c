@@ -38,6 +38,10 @@
 #include "mt_log.h"
 
 #define DEVICE_LINK_SERVICE_RETRY_MS 100U
+#define DEVICE_LINK_SERVICE_OPEN_WAIT_MS 5000U
+#define DEVICE_LINK_SERVICE_JOURNAL_ATTEMPTS 3U
+#define DEVICE_LINK_SERVICE_STOP_FAILURE_LIMIT 3U
+#define DEVICE_LINK_SERVICE_BRIDGE_DRAIN_MS 1000U
 #define DEVICE_LINK_SERVICE_REMAINING_PUBLISH_MS 1000U
 #define DEVICE_LINK_SERVICE_BLUETOOTH_POLICY_KEY "dl_bt_policy"
 #define DEVICE_LINK_SERVICE_BLUETOOTH_POLICY_MAGIC UINT32_C(0x444c4254)
@@ -109,6 +113,10 @@ typedef struct device_link_service
     SemaphoreHandle_t mutex;
     StaticSemaphore_t stopped_control;
     SemaphoreHandle_t stopped;
+    bool deinit_command_admitted;
+    bool worker_exit_confirmed;
+    bool worker_exited;
+    esp_err_t worker_result;
     TaskHandle_t task;
     StackType_t task_stack[CONFIG_DEVICE_LINK_SERVICE_TASK_STACK /
                            sizeof(StackType_t)];
@@ -134,6 +142,7 @@ typedef struct device_link_service
     uint8_t slow_lease_id;
     bool window_open;
     bool close_pending; /**< A close failed mid-way; the tick retries it. */
+    TickType_t close_retry_at;
     bool bindable_lease_held;
     uint8_t bindable_lease_id;
     bool client_connected;
@@ -151,6 +160,7 @@ typedef struct device_link_service
 } device_link_service_t;
 
 static device_link_service_t s_service;
+static bool s_owner_prepared;
 #define DEVICE_LINK_SERVICE_API_LIFECYCLE_MASK UINT64_C(0x00000000000000ff)
 #define DEVICE_LINK_SERVICE_API_USER_INCREMENT UINT64_C(0x0000000000000100)
 #define DEVICE_LINK_SERVICE_API_USER_MASK UINT64_C(0x00000000ffffff00)
@@ -160,12 +170,6 @@ static device_link_service_t s_service;
 /* One CAS-visible word prevents an admission that sampled an old RUNNING
  * instance from crossing a full deinit/reinit ABA cycle. */
 static atomic_uint_fast64_t s_api_state = DEVICE_LINK_SERVICE_LIFECYCLE_UNINITIALIZED;
-static atomic_uint s_worker_result = 0U;
-static atomic_bool s_worker_exited = false;
-static atomic_bool s_deinit_command_admitted = false;
-/* BLE callbacks become live before the worker is created. Publish its handle
- * atomically and issue one catch-up notification after publication so work
- * retained during STARTING cannot lose its wake. */
 static atomic_uintptr_t s_worker_task = (uintptr_t)NULL;
 static atomic_flag s_deinit_guard = ATOMIC_FLAG_INIT;
 #ifdef UNIT_TEST_HOST
@@ -210,6 +214,7 @@ static void _device_link_service_wake_worker(void *arg);
 static esp_err_t _device_link_service_runtime_start(void);
 static esp_err_t _device_link_service_runtime_stop(void);
 static esp_err_t _device_link_service_prepare_stop(void);
+static esp_err_t _device_link_service_runtime_teardown(void);
 
 static void _device_link_service_zeroize(void *data, size_t size)
 {
@@ -549,15 +554,24 @@ static uint32_t _device_link_service_next_wait_ms(void)
                       wait_ms,
                       _device_link_service_remaining_ms(retry_deadline));
     }
-    if (s_service.close_pending || s_service.revoke_in_progress ||
-            s_service.window_open_pending)
+    const bool runtime_ready = s_service.runtime_started &&
+                               s_service.stop_phase == DEVICE_LINK_SERVICE_STOP_NONE;
+    if (runtime_ready && s_service.close_pending)
+    {
+        wait_ms = _device_link_service_min_wait(
+                      wait_ms, _device_link_service_remaining_ms(s_service.close_retry_at));
+    }
+    if ((runtime_ready && s_service.window_open_pending) ||
+            (s_service.revoke_in_progress &&
+             (runtime_ready ? ble_nimble_port_storage_error() == ESP_OK :
+              s_service.location_clear_pending)))
     {
         wait_ms = _device_link_service_min_wait(
                       wait_ms, DEVICE_LINK_SERVICE_RETRY_MS);
     }
     wait_ms = _device_link_service_min_wait(
                   wait_ms, device_link_wifi_adapter_next_wait_ms());
-    if (s_service.window_open)
+    if (runtime_ready && s_service.window_open && !s_service.close_pending)
     {
         wait_ms = _device_link_service_min_wait(
                       wait_ms,
@@ -633,7 +647,10 @@ static bool _device_link_service_sync_confirmation_locked(void)
 
 static void _device_link_service_refresh_snapshot_locked(void)
 {
-    const ble_adv_manager_state_t adv = ble_adv_manager_get_state();
+    const bool runtime_ready = s_service.snapshot.available && s_service.bluetooth_enabled &&
+                               !s_service.bluetooth_operation_in_flight && !s_service.bluetooth_cleanup_pending;
+    const ble_adv_manager_state_t adv = runtime_ready ?
+                                        ble_adv_manager_get_state() : BLE_ADV_MANAGER_STATE_STOPPED;
 
     s_service.snapshot.state = _device_link_service_derive_state(adv);
     s_service.snapshot.enabled = s_service.bluetooth_enabled;
@@ -649,9 +666,12 @@ static void _device_link_service_refresh_snapshot_locked(void)
     s_service.snapshot.active = s_service.window_open ||
                                 s_service.window_open_pending;
     (void)_device_link_service_sync_confirmation_locked();
-    s_service.snapshot.bound =
-        (ble_link_session_get_state_flags() &
-         BLE_LINK_STATE_FLAG_BOUND) != 0U;
+    if (runtime_ready && !s_service.bluetooth_transitioning && !s_service.snapshot.revoke_pending)
+    {
+        s_service.snapshot.bound = (ble_link_session_get_state_flags() &
+                                    BLE_LINK_STATE_FLAG_BOUND) != 0U;
+        s_service.snapshot.binding_unknown = false;
+    }
     s_service.snapshot.client_connected = s_service.client_connected;
     s_service.snapshot.window_remaining_ms =
         s_service.window_open ?
@@ -673,7 +693,19 @@ static void _device_link_service_wake_worker(void *arg)
 
 static esp_err_t _device_link_service_continue_revoke(void)
 {
-    return device_link_revoke_progress();
+    const esp_err_t error = ble_nimble_port_storage_error();
+    return error == ESP_OK ? device_link_revoke_progress() : error;
+}
+
+static void _device_link_service_revoke_complete_locked(void)
+{
+    s_service.revoke_in_progress = false;
+    s_service.location_clear_pending = false;
+    s_service.snapshot.revoke_pending = false;
+    s_service.snapshot.revoke_error = ESP_OK;
+    s_service.snapshot.bound = false;
+    s_service.snapshot.binding_unknown = false;
+    s_service.snapshot.last_error = ESP_OK;
 }
 
 static esp_err_t _device_link_service_close_window_locked(void);
@@ -685,7 +717,7 @@ static esp_err_t _device_link_service_open_window_locked(void)
     {
         return ESP_ERR_INVALID_STATE;
     }
-    if (s_service.revoke_in_progress)
+    if (s_service.snapshot.revoke_pending || s_service.revoke_in_progress)
     {
         /* A binding window must never open while a revoke is pending: a
          * new bootstrap binding would race the durable deletion. This is
@@ -700,7 +732,7 @@ static esp_err_t _device_link_service_open_window_locked(void)
          * worker retry finishes the close. */
         return ESP_ERR_INVALID_STATE;
     }
-    if (s_service.window_open)
+    if (s_service.window_open || s_service.window_open_pending)
     {
         return ESP_OK;
     }
@@ -723,9 +755,10 @@ static esp_err_t _device_link_service_open_window_locked(void)
          * window may only open after it is gone, otherwise the existing
          * long-term session could survive into the window and the device
          * could miss the pairing window entirely. Request the disconnect
-         * and defer the open to the worker tick, which retries the request
-         * until the ACL is gone. */
+         * and defer the open until the ACL leaves or the wait expires. */
         s_service.window_open_pending = true;
+        s_service.window_deadline = xTaskGetTickCount() +
+                                    pdMS_TO_TICKS(DEVICE_LINK_SERVICE_OPEN_WAIT_MS);
         xSemaphoreGive(s_service.mutex);
         const esp_err_t disconnect_result =
             ble_nimble_port_request_disconnect();
@@ -734,8 +767,8 @@ static esp_err_t _device_link_service_open_window_locked(void)
 
         if (disconnect_result != ESP_OK)
         {
-            s_service.snapshot.last_error = disconnect_result;
-            return ESP_ERR_INVALID_STATE;
+            s_service.window_open_pending = false;
+            return disconnect_result;
         }
         return ESP_OK;
     }
@@ -904,6 +937,8 @@ static esp_err_t _device_link_service_close_window_locked(void)
     }
     if (result != ESP_OK)
     {
+        s_service.close_retry_at = xTaskGetTickCount() +
+                                   pdMS_TO_TICKS(DEVICE_LINK_SERVICE_RETRY_MS);
         return result;
     }
     s_service.window_open = false;
@@ -941,6 +976,11 @@ static esp_err_t _device_link_service_close_window_locked(void)
     }
     xSemaphoreTake(s_service.mutex, portMAX_DELAY);
     s_service.close_pending = result != ESP_OK;
+    if (s_service.close_pending)
+    {
+        s_service.close_retry_at = xTaskGetTickCount() +
+                                   pdMS_TO_TICKS(DEVICE_LINK_SERVICE_RETRY_MS);
+    }
     return result;
 }
 
@@ -1321,17 +1361,30 @@ static void _device_link_service_handle_command(
          * and clear the journal. A crash at any point resumes at startup
          * before advertising; a failure here keeps the obligation and the
          * worker tick retries until the revoke completes. */
-        bool journal_written = s_service.revoke_in_progress;
-        esp_err_t revoke_result = ESP_OK;
-
-        if (!journal_written)
+        const bool online = s_service.runtime_started;
+        xSemaphoreGive(s_service.mutex);
+        _device_link_service_clear_link_session();
+        esp_err_t revoke_result = ble_nimble_port_revoke_journal_begin();
+        for (unsigned attempt = 1U; revoke_result != ESP_OK &&
+                attempt < DEVICE_LINK_SERVICE_JOURNAL_ATTEMPTS; ++attempt)
         {
-            xSemaphoreGive(s_service.mutex);
+            vTaskDelay(pdMS_TO_TICKS(DEVICE_LINK_SERVICE_RETRY_MS));
             revoke_result = ble_nimble_port_revoke_journal_begin();
-            xSemaphoreTake(s_service.mutex, portMAX_DELAY);
-            journal_written = revoke_result == ESP_OK;
         }
-        if (revoke_result == ESP_OK && journal_written)
+        if (revoke_result != ESP_OK)
+        {
+            if (online)
+            {
+                (void)ble_nimble_port_request_disconnect();
+            }
+            xSemaphoreTake(s_service.mutex, portMAX_DELAY);
+            s_service.snapshot.revoke_pending = false;
+            s_service.snapshot.revoke_error = revoke_result;
+            s_service.snapshot.last_error = revoke_result;
+            break;
+        }
+        (void)ble_link_session_set_authorization(false, 0U);
+        if (online)
         {
             /* Transfer the durable revoke journal into an independent ADV
              * pause before WINDOW_TRANSITION can be released. This service
@@ -1341,9 +1394,11 @@ static void _device_link_service_handle_command(
             revoke_result = ble_adv_manager_set_pause_reason(
                                 BLE_ADV_MANAGER_PAUSE_REASON_REVOKE, true);
         }
+        xSemaphoreTake(s_service.mutex, portMAX_DELAY);
+        s_service.revoke_in_progress = true;
         if (revoke_result == ESP_OK)
         {
-            if (!journal_written || s_service.window_open ||
+            if (s_service.window_open ||
                     s_service.window_open_pending ||
                     s_service.bindable_lease_held ||
                     s_service.close_pending)
@@ -1355,23 +1410,13 @@ static void _device_link_service_handle_command(
                 }
             }
         }
-        if (journal_written)
-        {
-            /* The worker tick continues the durable storage/port operation
-             * after this command releases the service mutex. */
-            s_service.revoke_in_progress = true;
-        }
-        /* A revoke request is a local security boundary even when a storage
-         * step failed. Retire the live application session immediately. */
         xSemaphoreGive(s_service.mutex);
-        (void)ble_link_session_set_authorization(false, 0U);
-        _device_link_service_clear_link_session();
         /* The radio may be off. Erase the location even before host cleanup runs. */
-        const esp_err_t erased = journal_written ?
-                                 ble_link_service_clear_bound_location() : ESP_OK;
+        const esp_err_t erased = ble_link_service_clear_bound_location();
         xSemaphoreTake(s_service.mutex, portMAX_DELAY);
         s_service.location_clear_pending = erased != ESP_OK;
         s_service.snapshot.last_error = erased != ESP_OK ? erased : revoke_result;
+        s_service.snapshot.revoke_error = s_service.snapshot.last_error;
         break;
     }
     case DEVICE_LINK_SERVICE_COMMAND_DEINIT:
@@ -1415,6 +1460,7 @@ static void _device_link_service_worker_tick(void)
             xSemaphoreTake(s_service.mutex, portMAX_DELAY);
             s_service.location_clear_pending = false;
             s_service.snapshot.last_error = ESP_OK;
+            s_service.snapshot.revoke_error = ESP_OK;
             _device_link_service_refresh_snapshot_locked();
             s_service.snapshot.generation++;
             snapshot = s_service.snapshot;
@@ -1434,18 +1480,28 @@ static void _device_link_service_worker_tick(void)
     publish = _device_link_service_sync_confirmation_locked() || publish;
     if (s_service.window_open_pending)
     {
-        /* A window deferred until the existing ACL is gone: retry the
-         * disconnect request while connected, then open once clear. */
-        if (s_service.client_connected)
+        esp_err_t result = ESP_OK;
+        if (_device_link_service_tick_reached(xTaskGetTickCount(), s_service.window_deadline))
+        {
+            result = ESP_ERR_TIMEOUT;
+        }
+        else if (s_service.client_connected)
         {
             xSemaphoreGive(s_service.mutex);
-            (void)ble_nimble_port_request_disconnect();
+            result = ble_nimble_port_request_disconnect();
             xSemaphoreTake(s_service.mutex, portMAX_DELAY);
         }
-        else if (!s_service.suspended &&
-                 _device_link_service_open_window_locked() == ESP_OK)
+        else
         {
             s_service.window_open_pending = false;
+            result = s_service.suspended ? ESP_ERR_INVALID_STATE :
+                     _device_link_service_open_window_locked();
+            publish = true;
+        }
+        if (result != ESP_OK)
+        {
+            s_service.window_open_pending = false;
+            s_service.snapshot.last_error = result;
             publish = true;
         }
     }
@@ -1462,9 +1518,9 @@ static void _device_link_service_worker_tick(void)
         const bool deadline_reached = s_service.window_open &&
                                       _device_link_service_tick_reached(
                                           now, s_service.window_deadline);
-        const bool close_required = s_service.close_pending ||
-                                    deadline_reached ||
-                                    s_service.revoke_in_progress ||
+        const bool close_required = s_service.close_pending ?
+                                    _device_link_service_tick_reached(now, s_service.close_retry_at) :
+                                    deadline_reached || s_service.revoke_in_progress ||
                                     (s_service.window_open && bound);
 
         if (bound && s_service.window_open_pending)
@@ -1478,9 +1534,12 @@ static void _device_link_service_worker_tick(void)
                                s_service.bindable_lease_held ||
                                s_service.close_pending))
         {
+            const bool retry = s_service.close_pending;
             const esp_err_t close_result =
                 _device_link_service_close_window_locked();
 
+            publish = publish || !retry || close_result == ESP_OK ||
+                      s_service.snapshot.last_error != close_result;
             if (close_result != ESP_OK)
             {
                 s_service.snapshot.last_error = close_result;
@@ -1490,9 +1549,8 @@ static void _device_link_service_worker_tick(void)
                 s_service.snapshot.last_error = ESP_OK;
                 _device_link_service_confirm_pending_suspend_locked();
             }
-            publish = true;
         }
-        else if (s_service.window_open &&
+        else if (s_service.window_open && !s_service.close_pending &&
                  now - s_service.last_remaining_publish >=
                  pdMS_TO_TICKS(DEVICE_LINK_SERVICE_REMAINING_PUBLISH_MS))
         {
@@ -1510,8 +1568,9 @@ static void _device_link_service_worker_tick(void)
                                            true);
 
         revoke_pause_ready = pause_result == ESP_OK;
-        if (!revoke_pause_ready && s_service.snapshot.last_error != pause_result)
+        if (!revoke_pause_ready && s_service.snapshot.revoke_error != pause_result)
         {
+            s_service.snapshot.revoke_error = pause_result;
             s_service.snapshot.last_error = pause_result;
             publish = true;
         }
@@ -1547,16 +1606,16 @@ static void _device_link_service_worker_tick(void)
         xSemaphoreTake(s_service.mutex, portMAX_DELAY);
         if (revoke_result == ESP_OK && s_service.revoke_in_progress)
         {
-            s_service.revoke_in_progress = false;
-            s_service.snapshot.last_error = ESP_OK;
+            _device_link_service_revoke_complete_locked();
             release_revoke_pause = true;
             revoke_publish = true;
         }
         else if (revoke_result != ESP_OK &&
                  revoke_result != ESP_ERR_NOT_FINISHED &&
-                 s_service.snapshot.last_error != revoke_result)
+                 s_service.snapshot.revoke_error != revoke_result)
         {
             s_service.snapshot.last_error = revoke_result;
+            s_service.snapshot.revoke_error = revoke_result;
             revoke_publish = true;
         }
         if (revoke_publish)
@@ -1582,6 +1641,24 @@ static void _device_link_service_worker_tick(void)
             _device_link_service_publish_now(&snapshot);
         }
     }
+}
+
+static esp_err_t _device_link_service_wait_for_stop(TickType_t timeout)
+{
+    if (s_service.task == NULL || s_service.worker_exit_confirmed)
+    {
+        return s_service.worker_result;
+    }
+    if (xSemaphoreTake(s_service.stopped, timeout) != pdTRUE)
+    {
+        return ESP_ERR_TIMEOUT;
+    }
+    s_service.worker_exit_confirmed = s_service.worker_exited;
+    if (!s_service.worker_exit_confirmed)
+    {
+        s_service.deinit_command_admitted = false;
+    }
+    return s_service.worker_result;
 }
 
 static void _device_link_service_worker(void *arg)
@@ -1641,28 +1718,57 @@ static void _device_link_service_worker(void *arg)
          * window expiry. */
         _device_link_service_worker_tick();
     }
-    /* DEINIT: retain and retry every close obligation before the runtime
-     * teardown. A bounded caller may time out while this owner keeps
-     * working; a WAIT_FOREVER caller observes the eventual convergence. */
     esp_err_t worker_result = ESP_OK;
-    while ((worker_result = _device_link_service_prepare_stop()) != ESP_OK)
+    unsigned failures = 0U;
+    for (;;)
     {
-        ble_adv_manager_poll();
+        worker_result = _device_link_service_prepare_stop();
+        if (worker_result == ESP_OK)
+        {
+            worker_result = _device_link_service_runtime_teardown();
+            if (worker_result == ESP_OK)
+            {
+                break;
+            }
+        }
+        const esp_err_t storage_error = ble_nimble_port_storage_error();
+        if (storage_error != ESP_OK)
+        {
+            worker_result = storage_error;
+            break;
+        }
+        if (worker_result != ESP_ERR_NOT_FINISHED &&
+                ++failures >= DEVICE_LINK_SERVICE_STOP_FAILURE_LIMIT)
+        {
+            s_service.worker_result = worker_result;
+            xSemaphoreGive(s_service.stopped);
+            device_link_service_command_t retry;
+            while (xQueueReceive(s_service.queue, &retry, portMAX_DELAY) != pdTRUE ||
+                    retry.type != DEVICE_LINK_SERVICE_COMMAND_DEINIT)
+            {
+            }
+            failures = 0U;
+            continue;
+        }
+        if (s_service.runtime_started && ble_runtime_get_state() == BLE_RUNTIME_STATE_RUNNING)
+        {
+            ble_adv_manager_poll();
+        }
         vTaskDelay(pdMS_TO_TICKS(DEVICE_LINK_SERVICE_RETRY_MS));
     }
-    xSemaphoreTake(s_service.mutex, portMAX_DELAY);
-    s_service.snapshot.available = false;
-    _device_link_service_refresh_snapshot_locked();
-    s_service.snapshot.generation++;
+    if (s_service.status_publish_ready)
     {
-        device_link_service_snapshot_t snapshot = s_service.snapshot;
+        xSemaphoreTake(s_service.mutex, portMAX_DELAY);
+        s_service.snapshot.available = false;
+        _device_link_service_refresh_snapshot_locked();
+        s_service.snapshot.generation++;
+        const device_link_service_snapshot_t snapshot = s_service.snapshot;
 
         xSemaphoreGive(s_service.mutex);
         _device_link_service_publish_now(&snapshot);
     }
-    atomic_store_explicit(&s_worker_result, (unsigned int)worker_result,
-                          memory_order_release);
-    atomic_store_explicit(&s_worker_exited, true, memory_order_release);
+    s_service.worker_result = worker_result;
+    s_service.worker_exited = true;
     xSemaphoreGive(s_service.stopped);
 #ifdef UNIT_TEST_HOST
     /* The host FreeRTOS fake needs the caller-side vTaskDelete to join the
@@ -1918,7 +2024,7 @@ static esp_err_t _device_link_service_prepare_stop(void)
             return result;
         }
         xSemaphoreTake(s_service.mutex, portMAX_DELAY);
-        s_service.revoke_in_progress = false;
+        _device_link_service_revoke_complete_locked();
         xSemaphoreGive(s_service.mutex);
         /* SERVICE_SHUTDOWN still suppresses visibility throughout teardown. */
         (void)ble_adv_manager_set_pause_reason(
@@ -1998,8 +2104,13 @@ static esp_err_t _device_link_service_acquire_slow_lease(void)
     return result;
 }
 
-static void _device_link_service_release_resources(void)
+static esp_err_t _device_link_service_release_resources(uint32_t timeout_ms)
 {
+    const esp_err_t result = device_link_wifi_adapter_bridge_stop(timeout_ms);
+    if (result != ESP_OK)
+    {
+        return result;
+    }
     /* response_completed invokes the wake callback under the link-service
      * lock, so clearing it is a teardown barrier for that producer. The BLE
      * host and router are already stopped before this function is entered. */
@@ -2042,12 +2153,7 @@ static void _device_link_service_release_resources(void)
     s_service.stopped = NULL;
     s_service.mutex = NULL;
     ble_link_gatt_set_work_submit(NULL, NULL);
-    /* The completion bridge subscription dies with the service: no table
-     * survives to consume terminal snapshots after teardown. */
-    device_link_wifi_adapter_bridge_stop();
-    atomic_store_explicit(&s_worker_exited, false, memory_order_release);
-    atomic_store_explicit(&s_deinit_command_admitted, false,
-                          memory_order_release);
+    return ESP_OK;
 }
 
 static esp_err_t _device_link_service_rollback_init(esp_err_t primary_error)
@@ -2093,34 +2199,19 @@ static esp_err_t _device_link_service_rollback_init(esp_err_t primary_error)
             .type = DEVICE_LINK_SERVICE_COMMAND_DEINIT,
         };
 
+        _device_link_service_wake_worker(NULL);
         if (xQueueSend(s_service.queue, &command, portMAX_DELAY) != pdTRUE)
         {
             return _device_link_service_deinit_return(
                        first_error != ESP_OK ? first_error : ESP_ERR_TIMEOUT);
         }
-        atomic_store_explicit(&s_deinit_command_admitted, true,
-                              memory_order_release);
+        s_service.deinit_command_admitted = true;
         _device_link_service_wake_worker(NULL);
-        if (xSemaphoreTake(s_service.stopped, portMAX_DELAY) != pdTRUE)
+        step_result = _device_link_service_wait_for_stop(portMAX_DELAY);
+        if (step_result != ESP_OK)
         {
-            /* The worker never confirmed exit: it may still own the queue,
-             * mutex, and semaphore. Tearing down the runtime or releasing
-             * those resources now would delete them underneath a live task.
-             * Keep STOPPING with every resource in place so a retry
-             * device_link_service_deinit() can wait for the worker again. */
-            return _device_link_service_deinit_return(
-                       first_error != ESP_OK ? first_error : ESP_ERR_TIMEOUT);
+            return _device_link_service_deinit_return(step_result);
         }
-        /* The worker parked (or returned) and cannot touch service state
-         * anymore, but it is NOT deleted yet: the host task may still
-         * deliver a straggler TX completion that notifies the parked task.
-         * The runtime teardown stops the host first; release_resources
-         * deletes the task afterwards. */
-    }
-    step_result = _device_link_service_runtime_teardown();
-    if (step_result != ESP_OK)
-    {
-        return _device_link_service_deinit_return(step_result);
     }
     if (s_service.router_registered)
     {
@@ -2141,7 +2232,11 @@ static esp_err_t _device_link_service_rollback_init(esp_err_t primary_error)
     {
         return _device_link_service_deinit_return(first_error);
     }
-    _device_link_service_release_resources();
+    step_result = _device_link_service_release_resources(DEVICE_LINK_SERVICE_BRIDGE_DRAIN_MS);
+    if (step_result != ESP_OK)
+    {
+        return _device_link_service_deinit_return(step_result);
+    }
     (void)_device_link_service_transition(
         DEVICE_LINK_SERVICE_LIFECYCLE_STOPPING,
         DEVICE_LINK_SERVICE_LIFECYCLE_STOPPED);
@@ -2187,9 +2282,10 @@ esp_err_t device_link_service_init(const device_link_service_config_t *config)
     }
     atomic_store_explicit(&s_worker_task, (uintptr_t)NULL,
                           memory_order_release);
-    atomic_store_explicit(&s_deinit_command_admitted, false,
-                          memory_order_release);
+    const uint64_t previous_generation = s_service.snapshot.generation;
     memset(&s_service, 0, sizeof(s_service));
+    s_service.snapshot.generation = previous_generation;
+    s_service.snapshot.binding_unknown = true;
     s_service.config = *config;
     device_link_wifi_adapter_set_firmware(config->firmware_major,
                                           config->firmware_minor,
@@ -2210,6 +2306,14 @@ esp_err_t device_link_service_init(const device_link_service_config_t *config)
         policy_result = ESP_OK;
     }
     s_service.bluetooth_enabled = policy_enabled && policy_result == ESP_OK;
+    if (!s_service.bluetooth_enabled)
+    {
+        bool pending = false;
+        s_service.snapshot.revoke_error = ble_nimble_port_revoke_journal_pending(&pending);
+        s_service.revoke_in_progress = pending;
+        s_service.snapshot.revoke_pending = pending;
+        s_service.location_clear_pending = pending;
+    }
     s_service.bluetooth_desired_enabled = s_service.bluetooth_enabled;
     s_service.bluetooth_transitioning = false;
     s_service.bluetooth_retry_attempt = 0U;
@@ -2228,8 +2332,6 @@ esp_err_t device_link_service_init(const device_link_service_config_t *config)
     esp_err_t result = s_service.mutex != NULL && s_service.stopped != NULL &&
                        s_service.queue != NULL ? ESP_OK : ESP_ERR_NO_MEM;
 
-    atomic_store_explicit(&s_worker_result, ESP_OK,
-                          memory_order_release);
     s_suspend_pending_count = 0U;
     memset(s_suspend_pending, 0, sizeof(s_suspend_pending));
     memset(s_suspend_results, 0, sizeof(s_suspend_results));
@@ -2237,7 +2339,16 @@ esp_err_t device_link_service_init(const device_link_service_config_t *config)
     {
         /* Logical operations outlive the radio. Seed callbacks and the manager
          * snapshot even when the first GATT registration happens much later. */
-        ble_link_gatt_prepare_owner();
+        if (!s_owner_prepared)
+        {
+            ble_link_gatt_prepare_owner();
+            s_owner_prepared = true;
+        }
+        else
+        {
+            ble_link_service_clear_session_state();
+            ble_link_service_tick((uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS));
+        }
         ble_link_service_set_worker_wake(_device_link_service_wake_worker, NULL);
         result = device_link_wifi_adapter_bridge_start();
     }
@@ -2252,6 +2363,22 @@ esp_err_t device_link_service_init(const device_link_service_config_t *config)
                 s_service.revoke_in_progress = true;
             }
         }
+    }
+    if (result == ESP_OK)
+    {
+        s_service.task = xTaskCreateStaticPinnedToCore(
+                             _device_link_service_worker,
+                             "device_link", CONFIG_DEVICE_LINK_SERVICE_TASK_STACK,
+                             NULL, config->task_priority,
+                             s_service.task_stack, &s_service.task_control,
+                             CONFIG_MAIN_PROJECT_TASK_CORE_ID);
+        result = s_service.task != NULL ? ESP_OK : ESP_ERR_NO_MEM;
+    }
+    if (result == ESP_OK)
+    {
+        atomic_store_explicit(&s_worker_task,
+                              (uintptr_t)s_service.task,
+                              memory_order_release);
     }
     if (result == ESP_OK && s_service.bluetooth_enabled)
     {
@@ -2292,26 +2419,10 @@ esp_err_t device_link_service_init(const device_link_service_config_t *config)
                      DEVICE_LINK_SERVICE_BLE_HOST_SYNC_TIMEOUT_MS);
         if (result != ESP_OK)
         {
+            s_service.stop_phase = DEVICE_LINK_SERVICE_STOP_READY;
             LOG_E("host sync wait during init failed: %s",
                   esp_err_to_name(result));
         }
-    }
-    if (result == ESP_OK)
-    {
-        s_service.task = xTaskCreateStaticPinnedToCore(
-                             _device_link_service_worker,
-                             "device_link", CONFIG_DEVICE_LINK_SERVICE_TASK_STACK,
-                             NULL, config->task_priority,
-                             s_service.task_stack, &s_service.task_control,
-                             CONFIG_MAIN_PROJECT_TASK_CORE_ID);
-        result = s_service.task != NULL ? ESP_OK : ESP_ERR_NO_MEM;
-    }
-    if (result == ESP_OK)
-    {
-        atomic_store_explicit(&s_worker_task,
-                              (uintptr_t)s_service.task,
-                              memory_order_release);
-        _device_link_service_wake_worker(NULL);
     }
     if (result == ESP_OK && s_service.bluetooth_enabled &&
             !s_service.startup_gate_released)
@@ -2359,7 +2470,7 @@ esp_err_t device_link_service_init(const device_link_service_config_t *config)
          * RUNNING while still holding the mutex so no STARTING callback
          * can update state between the refresh and the store. */
         _device_link_service_refresh_snapshot_locked();
-        s_service.snapshot.generation = 1U;
+        s_service.snapshot.generation++;
         (void)_device_link_service_transition(
             DEVICE_LINK_SERVICE_LIFECYCLE_STARTING,
             DEVICE_LINK_SERVICE_LIFECYCLE_RUNNING);
@@ -2469,9 +2580,7 @@ esp_err_t device_link_service_deinit(uint32_t timeout_ms)
     {
         return _device_link_service_deinit_return(ESP_OK);
     }
-    const bool command_admitted = atomic_load_explicit(
-                                      &s_deinit_command_admitted,
-                                      memory_order_acquire);
+    const bool command_admitted = s_service.deinit_command_admitted;
     const bool entered_stopping = lifecycle ==
                                   DEVICE_LINK_SERVICE_LIFECYCLE_RUNNING;
 
@@ -2514,7 +2623,7 @@ esp_err_t device_link_service_deinit(uint32_t timeout_ms)
         }
         vTaskDelay(1U);
     }
-    if (!command_admitted)
+    if (!command_admitted && s_service.task != NULL)
     {
         const device_link_service_command_t command =
         {
@@ -2534,45 +2643,12 @@ esp_err_t device_link_service_deinit(uint32_t timeout_ms)
             }
             return _device_link_service_deinit_return(ESP_ERR_TIMEOUT);
         }
-        atomic_store_explicit(&s_deinit_command_admitted, true,
-                              memory_order_release);
+        s_service.deinit_command_admitted = true;
         _device_link_service_wake_worker(NULL);
     }
-    if (s_service.task != NULL && (!command_admitted ||
-                                   !atomic_load_explicit(&s_worker_exited, memory_order_acquire)))
-    {
-        /* The first deinit always waits for the worker's exit signal: the
-         * give happens-before the take returns, so the worker can no
-         * longer touch the semaphore afterwards. A retry skips the wait
-         * because the signal was already consumed; a rollback that never
-         * created the worker has no signal to wait for. */
-        const TickType_t remaining =
-            _device_link_service_remaining_timeout(started, timeout);
-
-        if (xSemaphoreTake(s_service.stopped, remaining) != pdTRUE)
-        {
-            /* The worker never exited: keep STOPPING so a retry can wait
-             * again instead of resuming a half-torn-down service. */
-            return _device_link_service_deinit_return(ESP_ERR_TIMEOUT);
-        }
-    }
-    /* The worker has parked (or returned) and cannot touch service state
-     * anymore, but it is NOT deleted yet: the host task may still deliver a
-     * straggler TX completion that notifies the parked task, and deleting
-     * a task that is concurrently notified is unsafe. The runtime teardown
-     * below stops the host first; release_resources deletes the task
-     * afterwards. */
-    /* The worker confirmed the shared cleanup fixed point. A runtime
-     * teardown failure keeps STOPPING and every remaining dependency. */
-    esp_err_t result = (esp_err_t)atomic_load_explicit(&s_worker_result,
-        memory_order_acquire);
-    esp_err_t teardown_result = _device_link_service_runtime_teardown();
-
-    if (result == ESP_OK)
-    {
-        result = teardown_result;
-    }
-    if (teardown_result == ESP_OK && s_service.router_registered)
+    esp_err_t result = _device_link_service_wait_for_stop(
+                           _device_link_service_remaining_timeout(started, timeout));
+    if (result == ESP_OK && s_service.router_registered)
     {
         /* Unregister only after the host task stopped, so the router table
          * is never mutated while a dispatch runs. */
@@ -2586,25 +2662,24 @@ esp_err_t device_link_service_deinit(uint32_t timeout_ms)
         }
         else
         {
-            if (result == ESP_OK)
-            {
-                result = unregister_result;
-            }
-            teardown_result = unregister_result;
+            result = unregister_result;
         }
     }
-    if (teardown_result == ESP_OK)
+    if (result == ESP_OK)
     {
-        _device_link_service_release_resources();
+        const TickType_t remaining = _device_link_service_remaining_timeout(started, timeout);
+        const uint32_t drain_ms = remaining >= pdMS_TO_TICKS(DEVICE_LINK_SERVICE_BRIDGE_DRAIN_MS) ?
+                                  DEVICE_LINK_SERVICE_BRIDGE_DRAIN_MS :
+                                  (uint32_t)((uint64_t)remaining * 1000U / configTICK_RATE_HZ);
+        result = _device_link_service_release_resources(drain_ms);
+    }
+    if (result == ESP_OK)
+    {
         (void)_device_link_service_transition(
             DEVICE_LINK_SERVICE_LIFECYCLE_STOPPING,
             DEVICE_LINK_SERVICE_LIFECYCLE_STOPPED);
-        return _device_link_service_deinit_return(result);
     }
-    /* The runtime could not be stopped (or unregistered): keep STOPPING
-     * with the parked worker and resources so deinit can be retried. */
-    return _device_link_service_deinit_return(
-               result != ESP_OK ? result : teardown_result);
+    return _device_link_service_deinit_return(result);
 }
 
 static esp_err_t _device_link_service_enqueue(
@@ -2683,9 +2758,23 @@ esp_err_t device_link_service_revoke_binding(void)
     {
         .type = DEVICE_LINK_SERVICE_COMMAND_REVOKE,
     };
+    xSemaphoreTake(s_service.mutex, portMAX_DELAY);
+    if (s_service.snapshot.revoke_pending || s_service.revoke_in_progress)
+    {
+        xSemaphoreGive(s_service.mutex);
+        _device_link_service_api_release();
+        return ESP_OK;
+    }
     const esp_err_t result = xQueueSend(s_service.queue, &command, 0U) ==
                              pdTRUE ? ESP_OK : ESP_ERR_NO_MEM;
 
+    if (result == ESP_OK)
+    {
+        s_service.snapshot.revoke_pending = true;
+        s_service.snapshot.revoke_error = ESP_OK;
+        s_service.snapshot.generation++;
+    }
+    xSemaphoreGive(s_service.mutex);
     if (result == ESP_OK)
     {
         _device_link_service_wake_worker(NULL);

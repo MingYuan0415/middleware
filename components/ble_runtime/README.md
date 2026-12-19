@@ -98,7 +98,10 @@ The TX scheduler permits one indication in flight. A two-second absolute
 deadline retires the exact operation on timeout while keeping a raw-callback
 tombstone until a late NimBLE completion or ACL teardown consumes it. This
 prevents a completion without an application token from confirming a newer
-indication that reused the same handle tuple.
+indication that reused the same handle tuple. Until the tuple is released,
+command writes return the pending-indication ATT error and the worker leaves
+unsolicited frames pending. Queue depth does not change the protocol's
+495-byte maximum ATT value.
 
 The service freezes generation, handle, and non-recycling flow before output;
 the scheduler assigns the completion token. SENT is not a terminal result.
@@ -174,7 +177,8 @@ is `ble_nimble_port_revoke_journal` (versioned `ble.revoke` blob in
 `nv_storage`): `begin` persists the intent, `pending` fails closed on a
 malformed blob, and `end` clears it only after the verified-empty sweep. A
 revoke request only queues host-core work; Device Link observes journal absence
-before declaring completion and retries while the marker remains. `begin`
+before declaring completion. The next poll reports a failed host retry batch
+while the marker remains. `begin`
 rewrites malformed markers, including blobs larger than the current version.
 
 The root build pins the required ESP-IDF v6.1 behavior, including
@@ -204,7 +208,7 @@ early MTU/CCCD, and advertising feedback/recovery with real production helpers.
 GATT, service, engine, and scheduler together. It covers disconnect/reset with
 same-handle reconnect, stale disconnect isolation, complete retained scan results
 and ACK retirement, immutable terminal retries, Bluetooth-off worker deadlines,
-and bridge retirement at product deinit. Its fake host closes the ACL on stop
+and bridge drain and recovery across service restarts. Its fake host closes the ACL on stop
 and retains GATT registration across Bluetooth restarts; SDK callbacks and radio
 hardware remain outside this harness.
 These helpers do not simulate all of `ble_nimble_port.c` or the SDK. On x86_64,

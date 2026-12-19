@@ -82,6 +82,8 @@ SC/MITM bond、CCCD 状态、尺寸以及唯一未完成的 indication。所有�
 TX 调度器允许一个 indication 在途。两秒绝对截止时间在超时时退役确切的操作，
 同时保留原始回调墓碑，直到迟到的 NimBLE 完成或 ACL 拆除将其消耗。这防止
 一个没有应用 token 的完成去确认一个复用了相同 handle 元组的新 indication。
+在该元组释放前，命令写入返回 indication 待确认的 ATT 错误，工作任务保留
+待主动发送的帧。队列深度不改变协议规定的 ATT 值上限（495 字节）。
 
 服务在输出之前冻结 generation、handle 与非复用 flow；调度器分配完成 token。
 SENT 不是终态结果。匹配的确认、错误、超时或拆除会恰好退役该 flow 一次。
@@ -142,7 +144,7 @@ Peer 清理会验证 OUR_SEC、PEER_SEC、CCCD 及适用隐私记录的移除。
 `ble_nimble_port_revoke_journal`（`nv_storage` 中带版本的 `ble.revoke` blob）：
 `begin` 持久化意图，`pending` 对格式错误的 blob 采取 fail-closed，`end` 只在
 验证为空的清扫之后清除它。撤销请求只排队 host 核心工作；Device Link 在声明
-完成之前观察日志不存在，并在标记仍存在时重试。`begin` 会重写格式错误的标记，
+完成之前确认日志不存在。标记仍存在时，下次轮询会收到主机重试耗尽的错误。`begin` 会重写格式错误的标记，
 包括大于当前版本的 blob。
 
 根构建固定所需的 ESP-IDF v6.1 行为，包括
@@ -170,7 +172,7 @@ GATT/service/engine/scheduler 扫描投递与保留结果恢复；
 `test_ble_wifi_recovery` 将产品事件消费者、适配器、事件总线、GATT、service、
 engine 与调度器一起运行。它覆盖同 handle 重连下的断开/重置、陈旧断开的隔离、
 完整保留扫描结果与 ACK 退役、不可变终态重试、蓝牙关闭的 worker 截止时间，
-以及产品 deinit 时的桥接退役。其 fake host 在 stop 时关闭 ACL，并在蓝牙重启
+以及服务重启时的桥接排空与恢复。其 fake host 在 stop 时关闭 ACL，并在蓝牙重启
 之间保留 GATT 注册；SDK 回调与射频硬件仍在此 harness 之外。
 这些辅助函数不模拟 `ble_nimble_port.c` 或 SDK 的全部内容。在 x86_64 上，当
 `setarch` 可用时 CTest 会为 TSan 禁用 ASLR。

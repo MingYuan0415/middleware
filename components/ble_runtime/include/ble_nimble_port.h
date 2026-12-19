@@ -140,6 +140,9 @@ esp_err_t ble_nimble_port_begin_cleanup_drain(void);
  */
 bool ble_nimble_port_cleanup_pending(void);
 
+/** @brief First unrecoverable peer-store error in the current host lifetime. */
+esp_err_t ble_nimble_port_storage_error(void);
+
 /**
  * @brief Synchronously set the pairing-window SMP admission gate.
  *

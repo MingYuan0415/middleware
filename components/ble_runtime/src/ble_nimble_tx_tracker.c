@@ -49,6 +49,21 @@ void ble_nimble_tx_tracker_init(
     }
 }
 
+bool ble_nimble_tx_tracker_indication_pending(
+    const ble_nimble_tx_tracker_t *tracker,
+    uint16_t conn_handle, uint16_t value_handle)
+{
+    for (size_t index = 0U; index < tracker->count; ++index)
+    {
+        if (_ble_nimble_tx_tracker_same_tuple(
+                    &tracker->entries[index], conn_handle, value_handle, true))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 esp_err_t ble_nimble_tx_tracker_retain(
     ble_nimble_tx_tracker_t *tracker,
     const ble_link_operation_identity_t *identity,
@@ -62,20 +77,10 @@ esp_err_t ble_nimble_tx_tracker_retain(
     {
         return ESP_ERR_INVALID_ARG;
     }
-    if (indication)
+    if (indication && ble_nimble_tx_tracker_indication_pending(
+                tracker, identity->conn_handle, value_handle))
     {
-        for (size_t i = 0U; i < tracker->count; ++i)
-        {
-            if (_ble_nimble_tx_tracker_same_tuple(
-                        &tracker->entries[i], identity->conn_handle,
-                        value_handle, true))
-            {
-                /* NimBLE's terminal callback has no operation token. Keep
-                 * one unambiguous indication per raw callback tuple; a
-                 * retired timeout tombstone must be consumed first. */
-                return ESP_ERR_INVALID_STATE;
-            }
-        }
+        return ESP_ERR_INVALID_STATE;
     }
     if (tracker->entries == NULL || tracker->count >= tracker->capacity)
     {

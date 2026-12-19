@@ -26,7 +26,12 @@ device_link_v1_status_t device_link_wifi_adapter_submit(
     uint32_t operation_id, void *arg);
 
 esp_err_t device_link_wifi_adapter_bridge_start(void);
-void device_link_wifi_adapter_bridge_stop(void);
+/**
+ * @brief Detach the subscription, retaining the operation for this boot.
+ * @param timeout_ms Remaining time to drain publisher callbacks.
+ * @return ESP_OK once drained, or an error allowing a later retry.
+ */
+esp_err_t device_link_wifi_adapter_bridge_stop(uint32_t timeout_ms);
 
 /** @brief Retry a retained Wi-Fi terminal completion from the owner task. */
 void device_link_wifi_adapter_tick(void);

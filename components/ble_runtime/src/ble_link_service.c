@@ -27,6 +27,7 @@ typedef struct ble_link_service
 {
     bool initialized;
     ble_link_service_output_t output;
+    ble_link_indication_pending_fn_t indication_pending;
     void *output_arg;
     ble_link_v1_owner_ops_t owner_ops;
     void *owner_arg;
@@ -314,13 +315,20 @@ static esp_err_t _ble_link_service_submit_tx(const uint8_t *value, size_t length
     return result;
 }
 
+static bool _ble_link_service_transport_busy(void)
+{
+    return s_service.rx_reserved || s_service.tx_identity.flow_id != 0U ||
+           (s_service.connection_valid && s_service.indication_pending != NULL &&
+            s_service.indication_pending(s_service.conn_handle));
+}
+
 static esp_err_t _ble_link_service_pump_locked(void)
 {
     uint8_t value[DEVICE_LINK_V1_MAX_ATT_VALUE_BYTES];
     size_t length = 0U;
     device_link_v1_tx_kind_t kind;
 
-    if (s_service.rx_reserved || s_service.tx_identity.flow_id != 0U)
+    if (_ble_link_service_transport_busy())
     {
         return ESP_OK;
     }
@@ -383,6 +391,13 @@ void ble_link_service_reset(void)
     }
 }
 
+void ble_link_service_set_indication_pending(ble_link_indication_pending_fn_t pending)
+{
+    _ble_link_service_lock();
+    s_service.indication_pending = pending;
+    _ble_link_service_unlock();
+}
+
 void ble_link_service_set_v1_ops(const ble_link_v1_owner_ops_t *ops, void *arg)
 {
     _ble_link_service_lock();
@@ -393,6 +408,7 @@ void ble_link_service_set_v1_ops(const ble_link_v1_owner_ops_t *ops, void *arg)
     else
     {
         memset(&s_service.owner_ops, 0, sizeof(s_service.owner_ops));
+        device_link_v1_engine_detach_status(&s_service.engine);
     }
     s_service.owner_arg = arg;
     _ble_link_service_unlock();
@@ -406,12 +422,22 @@ void ble_link_service_observe_snapshot(const device_link_v1_snapshot_t *snapshot
     _ble_link_service_wake();
 }
 
+static void _ble_link_service_expire_operation_locked(void)
+{
+    if (device_link_v1_engine_tick(&s_service.engine,
+                                   (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS)))
+    {
+        _ble_link_service_wake();
+    }
+}
+
 esp_err_t ble_link_service_complete_operation(
     uint32_t operation_id, device_link_v1_wifi_failure_t failure,
     const device_link_v1_network_t *networks, uint8_t count,
     const device_link_v1_snapshot_t *snapshot)
 {
     _ble_link_service_lock();
+    _ble_link_service_expire_operation_locked();
     const device_link_v1_operation_record_t *record =
         device_link_v1_engine_record(&s_service.engine);
 
@@ -445,7 +471,7 @@ esp_err_t ble_link_service_accept(
         return ESP_ERR_INVALID_ARG;
     }
     _ble_link_service_lock();
-    if (s_service.rx_reserved ||
+    if (_ble_link_service_transport_busy() ||
             device_link_v1_engine_write_blocked(&s_service.engine))
     {
         _ble_link_service_unlock();
@@ -527,6 +553,7 @@ esp_err_t ble_link_service_execute(ble_link_work_t *work)
         _ble_link_service_unlock();
         return ESP_ERR_INVALID_STATE;
     }
+    _ble_link_service_expire_operation_locked();
     memset(&input, 0, sizeof(input));
     input.att_mtu = work->att_mtu;
     input.att_value_length = work->length;
@@ -715,7 +742,7 @@ esp_err_t ble_link_service_tx_completed(
 bool ble_link_service_write_blocked(void)
 {
     _ble_link_service_lock();
-    const bool blocked = s_service.rx_reserved ||
+    const bool blocked = _ble_link_service_transport_busy() ||
                          device_link_v1_engine_write_blocked(&s_service.engine);
 
     _ble_link_service_unlock();

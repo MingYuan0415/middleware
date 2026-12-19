@@ -27,6 +27,7 @@ typedef struct device_link_v1_engine
     uint32_t deadline_ms;
     uint8_t response_request_id;
     bool record_present;
+    bool record_detached;
     bool deadline_armed;
     bool accepted_confirmed;
     bool terminal_emitted;
@@ -129,6 +130,12 @@ uint32_t device_link_v1_engine_deadline_remaining_ms(
  * A terminal is omitted but retained for GET_OPERATION; responses are not confirmed.
  */
 void device_link_v1_engine_reject_tx(device_link_v1_engine_t *engine);
+
+/**
+ * @brief Drop live Wi-Fi status after draining the manager subscription.
+ * @param engine The slot whose retained result must not update the next subscription.
+ */
+void device_link_v1_engine_detach_status(device_link_v1_engine_t *engine);
 
 /** @brief Observe a new Wi-Fi snapshot and retain at most one ordinary event. */
 void device_link_v1_engine_observe_snapshot(

@@ -16,6 +16,7 @@
 #include "device_link_service_test_hooks.h"
 #include "event_bus.h"
 
+extern void event_bus_fake_timeout_next_drain(void);
 extern void connectivity_manager_fake_reset(void);
 extern void connectivity_manager_fake_set_status(
     const connectivity_manager_status_snapshot_t *snapshot);
@@ -176,7 +177,7 @@ static void test_request_mapping_is_atomic_for_all_operations(void)
         _publish_terminal(operations[i], probe.manager_id, 11U);
         assert(ble_link_service_fake_complete_count() == 1U);
         assert(pthread_barrier_destroy(&probe.barrier) == 0);
-        device_link_wifi_adapter_bridge_stop();
+        device_link_wifi_adapter_bridge_stop(1000U);
     }
 }
 
@@ -207,7 +208,7 @@ static void test_failed_and_retired_requests_do_not_replace_mapping(void)
     _publish_terminal(DEVICE_LINK_V1_OPERATION_SCAN, 3U, 13U);
     assert(ble_link_service_fake_complete_count() == 2U);
     assert(ble_link_service_fake_last_complete_id() == 34U);
-    device_link_wifi_adapter_bridge_stop();
+    device_link_wifi_adapter_bridge_stop(1000U);
 }
 
 static void test_fill_info(void)
@@ -247,7 +248,7 @@ static void test_submit_save_credentials(void)
         assert(memcmp(saved->ssid, "cafe", 4U) == 0);
         assert(saved->security == CONNECTIVITY_MANAGER_SECURITY_PERSONAL);
     }
-    device_link_wifi_adapter_bridge_stop();
+    device_link_wifi_adapter_bridge_stop(1000U);
 }
 
 static void test_status_event_observes_snapshot(void)
@@ -271,7 +272,7 @@ static void test_status_event_observes_snapshot(void)
     assert(ble_link_service_fake_observe_count() >= 1U);
     assert(ble_link_service_fake_last_snapshot()->state ==
            DEVICE_LINK_V1_WIFI_CONNECTED);
-    device_link_wifi_adapter_bridge_stop();
+    device_link_wifi_adapter_bridge_stop(1000U);
 }
 
 static void test_scan_event_completes_operation(void)
@@ -298,7 +299,7 @@ static void test_scan_event_completes_operation(void)
                            &scan, sizeof(scan));
     assert(ble_link_service_fake_complete_count() == 1U);
     assert(ble_link_service_fake_last_complete_id() == 11U);
-    device_link_wifi_adapter_bridge_stop();
+    device_link_wifi_adapter_bridge_stop(1000U);
 
     /* A failed delivery retains the first terminal payload, even if a later
      * backend snapshot reports another outcome for the same operation. */
@@ -321,7 +322,7 @@ static void test_scan_event_completes_operation(void)
     assert(ble_link_service_fake_last_network_count() == 1U);
     const device_link_v1_network_t *network = ble_link_service_fake_last_networks();
     assert(network[0].ssid_length == 4U && memcmp(network[0].ssid, "cafe", 4U) == 0);
-    device_link_wifi_adapter_bridge_stop();
+    device_link_wifi_adapter_bridge_stop(1000U);
 }
 
 static void test_status_event_completes_save(void)
@@ -364,7 +365,7 @@ static void test_status_event_completes_save(void)
                            &status, sizeof(status));
     assert(ble_link_service_fake_complete_count() == 1U);
     assert(ble_link_service_fake_last_complete_id() == 9U);
-    device_link_wifi_adapter_bridge_stop();
+    device_link_wifi_adapter_bridge_stop(1000U);
 }
 
 static void test_canceled_connect_completes_timeout(void)
@@ -394,7 +395,7 @@ static void test_canceled_connect_completes_timeout(void)
     assert(ble_link_service_fake_complete_count() == 1U);
     assert(ble_link_service_fake_last_failure() ==
            DEVICE_LINK_V1_WIFI_FAILURE_TIMEOUT);
-    device_link_wifi_adapter_bridge_stop();
+    device_link_wifi_adapter_bridge_stop(1000U);
 }
 
 static void test_scan_timeout_maps_timeout(void)
@@ -418,7 +419,7 @@ static void test_scan_timeout_maps_timeout(void)
     assert(ble_link_service_fake_complete_count() == 1U);
     assert(ble_link_service_fake_last_failure() ==
            DEVICE_LINK_V1_WIFI_FAILURE_TIMEOUT);
-    device_link_wifi_adapter_bridge_stop();
+    device_link_wifi_adapter_bridge_stop(1000U);
 }
 
 static void test_complete_failure_keeps_bridge_id(void)
@@ -452,7 +453,7 @@ static void test_complete_failure_keeps_bridge_id(void)
                            &status, sizeof(status));
     assert(ble_link_service_fake_complete_count() == 2U);
     assert(ble_link_service_fake_last_complete_id() == 23U);
-    device_link_wifi_adapter_bridge_stop();
+    device_link_wifi_adapter_bridge_stop(1000U);
 }
 
 static void test_terminal_completion_retries_on_owner_tick(void)
@@ -483,7 +484,7 @@ static void test_terminal_completion_retries_on_owner_tick(void)
     assert(ble_link_service_fake_last_complete_id() == 24U);
     device_link_wifi_adapter_tick();
     assert(ble_link_service_fake_complete_count() == 2U);
-    device_link_wifi_adapter_bridge_stop();
+    device_link_wifi_adapter_bridge_stop(1000U);
 }
 
 static void test_nonterminal_status_keeps_pending_terminal(void)
@@ -536,10 +537,10 @@ static void test_nonterminal_status_keeps_pending_terminal(void)
     assert(ble_link_service_fake_complete_count() == 4U);
     assert(ble_link_service_fake_last_failure() ==
            DEVICE_LINK_V1_WIFI_FAILURE_TIMEOUT);
-    device_link_wifi_adapter_bridge_stop();
+    device_link_wifi_adapter_bridge_stop(1000U);
 }
 
-static void test_bridge_stop_drops_terminal_retry(void)
+static void test_bridge_stop_pauses_terminal_retry(void)
 {
     connectivity_manager_status_snapshot_t status;
 
@@ -561,11 +562,14 @@ static void test_bridge_stop_drops_terminal_retry(void)
                            CONNECTIVITY_MANAGER_MSG_SUB_TYPE_STATUS_SNAPSHOT,
                            &status, sizeof(status));
     assert(ble_link_service_fake_complete_count() == 1U);
-    device_link_wifi_adapter_bridge_stop();
+    device_link_wifi_adapter_bridge_stop(1000U);
     ble_link_service_fake_set_complete_result(ESP_OK);
     device_link_wifi_adapter_tick();
     assert(ble_link_service_fake_complete_count() == 1U);
-    device_link_wifi_adapter_bridge_stop();
+    assert(device_link_wifi_adapter_bridge_start() == ESP_OK);
+    assert(ble_link_service_fake_complete_count() == 2U);
+    assert(ble_link_service_fake_last_complete_id() == 26U);
+    device_link_wifi_adapter_bridge_stop(1000U);
 }
 
 static void test_missing_engine_operation_drops_terminal(void)
@@ -593,7 +597,7 @@ static void test_missing_engine_operation_drops_terminal(void)
     ble_link_service_fake_set_complete_result(ESP_OK);
     device_link_wifi_adapter_tick();
     assert(ble_link_service_fake_complete_count() == 1U);
-    device_link_wifi_adapter_bridge_stop();
+    device_link_wifi_adapter_bridge_stop(1000U);
 }
 
 static void test_bridge_start_seeds_saved_profile(void)
@@ -618,7 +622,7 @@ static void test_bridge_start_seeds_saved_profile(void)
     assert(ble_link_service_fake_last_snapshot()->profile_ssid_length == 4U);
     assert(memcmp(ble_link_service_fake_last_snapshot()->profile_ssid,
                   "cafe", 4U) == 0);
-    device_link_wifi_adapter_bridge_stop();
+    device_link_wifi_adapter_bridge_stop(1000U);
 }
 
 static void test_bridge_start_seeds_generation_zero(void)
@@ -662,7 +666,7 @@ static void test_bridge_start_seeds_generation_zero(void)
                            &status, sizeof(status));
     assert(ble_link_service_fake_last_snapshot()->state ==
            DEVICE_LINK_V1_WIFI_CONNECTED);
-    device_link_wifi_adapter_bridge_stop();
+    device_link_wifi_adapter_bridge_stop(1000U);
 }
 
 static void test_deferred_radio_state(void)
@@ -687,7 +691,7 @@ static void test_deferred_radio_state(void)
     event_bus_fake_publish(CONNECTIVITY_MANAGER_MSG, CONNECTIVITY_MANAGER_MSG_SUB_TYPE_STATUS_SNAPSHOT,
                            &status, sizeof(status));
     assert(ble_link_service_fake_last_snapshot()->state == DEVICE_LINK_V1_WIFI_UNAVAILABLE);
-    device_link_wifi_adapter_bridge_stop();
+    device_link_wifi_adapter_bridge_stop(1000U);
 }
 
 static void test_radio_unavailable_keeps_saved_profile(void)
@@ -714,7 +718,7 @@ static void test_radio_unavailable_keeps_saved_profile(void)
     assert(ble_link_service_fake_last_snapshot()->profile_ssid_length == 4U);
     assert(memcmp(ble_link_service_fake_last_snapshot()->profile_ssid,
                   "cafe", 4U) == 0);
-    device_link_wifi_adapter_bridge_stop();
+    device_link_wifi_adapter_bridge_stop(1000U);
 }
 
 static void test_connect_requires_saved_profile(void)
@@ -744,7 +748,60 @@ static void test_connect_requires_saved_profile(void)
     assert(device_link_wifi_adapter_submit(DEVICE_LINK_V1_OPERATION_CONNECT,
                                            NULL, 52U, NULL) ==
            DEVICE_LINK_V1_STATUS_ACCEPTED);
-    device_link_wifi_adapter_bridge_stop();
+    device_link_wifi_adapter_bridge_stop(1000U);
+}
+
+static void test_bridge_recovers_cached_completion(void)
+{
+    connectivity_manager_fake_reset();
+    ble_link_service_fake_reset();
+    assert(device_link_wifi_adapter_bridge_start() == ESP_OK);
+    assert(device_link_wifi_adapter_submit(DEVICE_LINK_V1_OPERATION_SCAN, NULL, 61U, NULL) ==
+           DEVICE_LINK_V1_STATUS_ACCEPTED);
+    assert(device_link_wifi_adapter_bridge_stop(1000U) == ESP_OK);
+    const connectivity_manager_scan_snapshot_t scan =
+    {
+        .generation = 7U, .operation_id = 1U, .last_error = ESP_ERR_TIMEOUT,
+    };
+    connectivity_manager_fake_set_scan(&scan);
+    assert(device_link_wifi_adapter_bridge_start() == ESP_OK);
+    assert(ble_link_service_fake_complete_count() == 1U);
+    assert(ble_link_service_fake_last_complete_id() == 61U);
+    assert(ble_link_service_fake_last_failure() == DEVICE_LINK_V1_WIFI_FAILURE_TIMEOUT);
+    assert(device_link_wifi_adapter_submit(DEVICE_LINK_V1_OPERATION_DISCONNECT, NULL, 62U, NULL) ==
+           DEVICE_LINK_V1_STATUS_ACCEPTED);
+    assert(device_link_wifi_adapter_bridge_stop(1000U) == ESP_OK);
+    const connectivity_manager_status_snapshot_t status =
+    {
+        .generation = 8U, .operation_id = 2U, .operation_complete = true,
+        .available = true, .state = CONNECTIVITY_MANAGER_STATE_IDLE,
+    };
+    connectivity_manager_fake_set_status(&status);
+    assert(device_link_wifi_adapter_bridge_start() == ESP_OK);
+    assert(ble_link_service_fake_complete_count() == 2U);
+    assert(ble_link_service_fake_last_complete_id() == 62U);
+    assert(ble_link_service_fake_last_failure() == DEVICE_LINK_V1_WIFI_FAILURE_NONE);
+    assert(device_link_wifi_adapter_submit(DEVICE_LINK_V1_OPERATION_SCAN, NULL, 63U, NULL) ==
+           DEVICE_LINK_V1_STATUS_ACCEPTED);
+    assert(device_link_wifi_adapter_bridge_stop(1000U) == ESP_OK);
+    const connectivity_manager_status_snapshot_t stopped = {.state = CONNECTIVITY_MANAGER_STATE_OFFLINE};
+    connectivity_manager_fake_set_status(&stopped);
+    assert(device_link_wifi_adapter_bridge_start() == ESP_OK);
+    assert(ble_link_service_fake_complete_count() == 3U);
+    assert(ble_link_service_fake_last_complete_id() == 63U);
+    assert(ble_link_service_fake_last_failure() == DEVICE_LINK_V1_WIFI_FAILURE_INTERNAL);
+    assert(device_link_wifi_adapter_bridge_stop(1000U) == ESP_OK);
+}
+
+static void test_bridge_drain_timeout_requires_retry(void)
+{
+    connectivity_manager_fake_reset();
+    assert(device_link_wifi_adapter_bridge_start() == ESP_OK);
+    event_bus_fake_timeout_next_drain();
+    assert(device_link_wifi_adapter_bridge_stop(1000U) == ESP_ERR_TIMEOUT);
+    assert(device_link_wifi_adapter_bridge_start() == ESP_ERR_INVALID_STATE);
+    assert(device_link_wifi_adapter_bridge_stop(1000U) == ESP_OK);
+    test_status_event_observes_snapshot();
 }
 
 int main(void)
@@ -754,7 +811,8 @@ int main(void)
     test_fill_info();
     test_submit_save_credentials();
     test_connect_requires_saved_profile();
-    test_status_event_observes_snapshot();
+    test_bridge_drain_timeout_requires_retry();
+    test_bridge_recovers_cached_completion();
     test_scan_event_completes_operation();
     test_status_event_completes_save();
     test_canceled_connect_completes_timeout();
@@ -762,7 +820,7 @@ int main(void)
     test_complete_failure_keeps_bridge_id();
     test_terminal_completion_retries_on_owner_tick();
     test_nonterminal_status_keeps_pending_terminal();
-    test_bridge_stop_drops_terminal_retry();
+    test_bridge_stop_pauses_terminal_retry();
     test_missing_engine_operation_drops_terminal();
     test_bridge_start_seeds_saved_profile();
     test_bridge_start_seeds_generation_zero();

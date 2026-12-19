@@ -64,6 +64,7 @@
 #include "ble_link_timer_deadline.h"
 #include "ble_runtime.h"
 #include "ble_tx_scheduler.h"
+#include "device_link_v1.h"
 static ble_nimble_smp_io_t s_smp_io;
 static bool s_smp_io_initialized;
 #if CONFIG_ESP_HOSTED_HOST_FEAT_BT
@@ -116,8 +117,8 @@ static void _ble_nimble_port_clear_provisional_tracking(void);
 /* Profile framing caps one ATT value at 495 bytes (preferred ATT MTU 498
  * minus the three-byte ATT write header); the negotiated MTU must never
  * exceed it on the server side. */
-#define BLE_NIMBLE_PORT_PREFERRED_ATT_MTU 498U
-#define BLE_NIMBLE_PORT_MAX_ATT_VALUE_BYTES 495U
+#define BLE_NIMBLE_PORT_PREFERRED_ATT_MTU DEVICE_LINK_V1_REQUIRED_ATT_MTU
+#define BLE_NIMBLE_PORT_MAX_ATT_VALUE_BYTES DEVICE_LINK_V1_MAX_ATT_VALUE_BYTES
 #define BLE_NIMBLE_PORT_ADV_QUEUE_DEPTH 4U
 #define BLE_NIMBLE_PORT_ADV_TASK_STACK 2048U
 #define BLE_NIMBLE_PORT_ADV_TASK_PRIORITY 2U
@@ -586,6 +587,7 @@ static bool _ble_nimble_port_execute_unpair(
  * executing a revoke, so a worker retry cannot enqueue duplicates that
  * would re-run the full bond deletion after the journal is gone. */
 static atomic_bool s_revoke_command_pending;
+static atomic_int s_revoke_command_error;
 
 /* The static queue carries retained security-control work only. Timer
  * deadlines never depend on queue capacity. */
@@ -935,6 +937,20 @@ static void _ble_nimble_port_reset_static_host_events(void)
                                 _ble_nimble_port_terminate_event,
                                 _ble_nimble_port_cleanup_drain_event,
                                 _ble_nimble_port_smp_io_event);
+}
+
+static bool _ble_nimble_port_indication_pending(uint16_t conn_handle)
+{
+    const uint16_t value_handle = ble_link_gatt_server_tx_handle();
+    if (s_link_state_lock == NULL ||
+            xSemaphoreTakeRecursive(s_link_state_lock, portMAX_DELAY) != pdTRUE)
+    {
+        return true;
+    }
+    const bool pending = ble_nimble_tx_tracker_indication_pending(
+                             &s_tx_tracker, conn_handle, value_handle);
+    xSemaphoreGiveRecursive(s_link_state_lock);
+    return pending;
 }
 
 static esp_err_t _ble_nimble_port_tx_tracker_retain(
@@ -1708,6 +1724,7 @@ static TickType_t _ble_nimble_port_timer_wait_ticks(uint64_t remaining_us)
 
 static void _ble_nimble_port_timer_teardown(void)
 {
+    atomic_store_explicit(&s_revoke_command_error, ESP_OK, memory_order_release);
     atomic_store_explicit(&s_revoke_command_pending, false,
                           memory_order_release);
     atomic_store_explicit(&s_timer_wake_task, 0U, memory_order_release);
@@ -2080,8 +2097,10 @@ static void _ble_nimble_port_timer_owner(void *arg)
                     vTaskDelay(pdMS_TO_TICKS(
                                    BLE_NIMBLE_PORT_SECURITY_COMMAND_DELAY_MS));
                 }
-                if (revoke_result != ESP_OK)
+                if (revoke_result != ESP_OK && revoke_result != ESP_ERR_NOT_FINISHED)
                 {
+                    atomic_store_explicit(&s_revoke_command_error, revoke_result,
+                                          memory_order_release);
                     LOG_W("binding revoke incomplete result=%d",
                           revoke_result);
                 }
@@ -2613,7 +2632,7 @@ static esp_err_t _ble_nimble_port_tx_manager_init(void)
     static ble_tx_scheduler_config_t scheduler_config =
     {
         .queue_depth = CONFIG_BLE_RUNTIME_TX_QUEUE_DEPTH,
-        .max_frame_bytes = CONFIG_BLE_RUNTIME_TX_FRAME_BYTES,
+        .max_frame_bytes = DEVICE_LINK_V1_MAX_ATT_VALUE_BYTES,
         .ops = NULL,
         .completed = _ble_nimble_port_tx_completed,
         .completed_arg = NULL,
@@ -4316,7 +4335,7 @@ esp_err_t ble_nimble_port_revoke_binding(void)
     }
     else if (!pending)
     {
-        result = ESP_OK;
+        atomic_store_explicit(&s_revoke_command_error, ESP_OK, memory_order_release);
     }
     else if (atomic_exchange_explicit(&s_revoke_command_pending, true,
                                       memory_order_acq_rel))
@@ -4327,11 +4346,17 @@ esp_err_t ble_nimble_port_revoke_binding(void)
     }
     else
     {
-        if (!_ble_nimble_port_timer_enqueue_control(BLE_NIMBLE_PORT_CONTROL_REVOKE, 0U))
+        result = atomic_exchange_explicit(&s_revoke_command_error, ESP_OK,
+                                          memory_order_acq_rel);
+        if (result == ESP_OK &&
+                !_ble_nimble_port_timer_enqueue_control(BLE_NIMBLE_PORT_CONTROL_REVOKE, 0U))
+        {
+            result = ESP_ERR_NO_MEM;
+        }
+        if (result != ESP_OK)
         {
             atomic_store_explicit(&s_revoke_command_pending, false,
                                   memory_order_release);
-            result = ESP_ERR_NO_MEM;
         }
     }
     _ble_nimble_port_storage_unlock();
@@ -4506,6 +4531,11 @@ esp_err_t ble_nimble_port_begin_cleanup_drain(void)
         }
     }
     return ESP_OK;
+}
+
+esp_err_t ble_nimble_port_storage_error(void)
+{
+    return _ble_nimble_port_storage_error_load();
 }
 
 bool ble_nimble_port_cleanup_pending(void)
@@ -5166,10 +5196,14 @@ static int _ble_nimble_port_gap_event(
         port_event.attr_handle = event->notify_tx.attr_handle;
         port_event.status = event->notify_tx.status;
         port_event.indication = event->notify_tx.indication != 0;
-        (void)_ble_nimble_port_tx_tracker_translate(
-            event->notify_tx.conn_handle, event->notify_tx.attr_handle,
-            port_event.indication, event->notify_tx.status != 0,
-            &port_event.identity);
+        if (_ble_nimble_port_tx_tracker_translate(
+                    event->notify_tx.conn_handle, event->notify_tx.attr_handle,
+                    port_event.indication, event->notify_tx.status != 0,
+                    &port_event.identity) && port_event.indication &&
+                event->notify_tx.status != 0)
+        {
+            ble_link_service_wake_owner();
+        }
         if (event->notify_tx.status == 0)
         {
             port_event.tx_result = BLE_PORT_TX_SENT;
@@ -6055,6 +6089,7 @@ static esp_err_t _ble_nimble_port_init(void)
             gatt_config.boot_id = 1U;
         }
         gatt_config.att_mtu = 23U;
+        ble_link_service_set_indication_pending(_ble_nimble_port_indication_pending);
         result = ble_link_gatt_init(&gatt_config);
         if (result != ESP_OK)
         {

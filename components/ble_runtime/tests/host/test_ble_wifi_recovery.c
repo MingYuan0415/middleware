@@ -458,6 +458,11 @@ esp_err_t ble_nimble_port_begin_cleanup_drain(void)
 {
     return ESP_OK;
 }
+esp_err_t ble_nimble_port_storage_error(void)
+{
+    return ESP_OK;
+}
+
 bool ble_nimble_port_cleanup_pending(void)
 {
     return false;
@@ -968,16 +973,24 @@ static void test_disconnect_recovers_scan_and_connect(void)
     puts("recovery: disconnect/reset -> original ID, succeeded, complete scan payload, ACK -> not found");
 }
 
-static void _assert_link_lost(void)
+static void _assert_wifi_status(device_link_v1_wifi_state_t state,
+                                device_link_v1_wifi_failure_t failure,
+                                uint8_t profile_length)
 {
     const uint8_t status[] = {DEVICE_LINK_V1_GET_STATUS, 3U};
     uint8_t response[DEVICE_LINK_V1_MAX_ATT_VALUE_BYTES];
     size_t length = 0U;
     _write_command_response(status, sizeof(status), response, &length);
-    TEST_ASSERT(length >= 6U);
+    TEST_ASSERT_EQUAL(6U + profile_length, length);
     TEST_ASSERT_EQUAL(DEVICE_LINK_V1_STATUS_OK, response[2]);
-    TEST_ASSERT_EQUAL(DEVICE_LINK_V1_WIFI_ERROR, response[3]);
-    TEST_ASSERT_EQUAL(DEVICE_LINK_V1_WIFI_FAILURE_LINK_LOST, response[4]);
+    TEST_ASSERT_EQUAL(state, response[3]);
+    TEST_ASSERT_EQUAL(failure, response[4]);
+    TEST_ASSERT_EQUAL(profile_length, response[5]);
+}
+
+static void _assert_link_lost(void)
+{
+    _assert_wifi_status(DEVICE_LINK_V1_WIFI_ERROR, DEVICE_LINK_V1_WIFI_FAILURE_LINK_LOST, 9U);
 }
 
 static void test_transient_terminal_retry_and_late_completion_isolation(void)
@@ -1001,6 +1014,40 @@ static void test_transient_terminal_retry_and_late_completion_isolation(void)
                    DEVICE_LINK_V1_WIFI_FAILURE_RADIO);
     _assert_link_lost();
     puts("recovery: blocked terminal -> disconnect -> worker retry retains original failure");
+}
+
+static void *_publish_during_drain(void *arg)
+{
+    (void)arg;
+    _publish_scan(atomic_load(&s_last_manager_id), 16U, ESP_OK);
+    return NULL;
+}
+
+static void test_deinit_limits_callback_drain(void)
+{
+    const uint8_t scan[] = { DEVICE_LINK_V1_SCAN, 4U };
+    const uint32_t operation_id = _write_command(scan, sizeof(scan));
+    TEST_ASSERT_EQUAL(ESP_OK, device_link_service_set_enabled(false, 2000U));
+    const unsigned before = atomic_load(&s_wrapped_completion_calls);
+    pthread_t publisher;
+    (void)pthread_mutex_lock(&s_observation_lock);
+    TEST_ASSERT_EQUAL(0, pthread_create(&publisher, NULL, _publish_during_drain, NULL));
+    for (unsigned attempt = 0U; attempt < 1000U &&
+            atomic_load(&s_wrapped_completion_calls) == before; ++attempt)
+    {
+        vTaskDelay(1U);
+    }
+    TEST_ASSERT(atomic_load(&s_wrapped_completion_calls) > before);
+    const TickType_t started = xTaskGetTickCount();
+    TEST_ASSERT_EQUAL(ESP_ERR_TIMEOUT, device_link_service_deinit(30U));
+    TEST_ASSERT(xTaskGetTickCount() - started < pdMS_TO_TICKS(250U));
+    (void)pthread_mutex_unlock(&s_observation_lock);
+    TEST_ASSERT_EQUAL(0, pthread_join(publisher, NULL));
+    _deinit_fixture();
+    TEST_ASSERT_EQUAL(ESP_OK, device_link_service_init(&s_service_config));
+    TEST_ASSERT_EQUAL(ESP_OK, device_link_service_set_enabled(true, 2000U));
+    _connect();
+    _query_and_ack(operation_id, DEVICE_LINK_V1_OPERATION_SCAN, DEVICE_LINK_V1_WIFI_FAILURE_NONE);
 }
 
 static void test_disabled_bluetooth_deadline_and_deinit_retirement(void)
@@ -1037,6 +1084,12 @@ static void test_disabled_bluetooth_deadline_and_deinit_retirement(void)
     _publish_scan(retired_manager_id, 21U, ESP_OK);
     device_link_wifi_adapter_tick();
     TEST_ASSERT_EQUAL(completions, atomic_load(&s_wrapped_completion_calls));
+    host_freertos_advance_ticks(pdMS_TO_TICKS(DEVICE_LINK_V1_OPERATION_TIMEOUT_MS));
+    TEST_ASSERT_EQUAL(ESP_OK, device_link_service_init(&s_service_config));
+    _connect();
+    _query_and_ack(retired_id, DEVICE_LINK_V1_OPERATION_SCAN,
+                   DEVICE_LINK_V1_WIFI_FAILURE_TIMEOUT);
+    _deinit_fixture();
     puts("recovery: Bluetooth-off worker deadline -> timeout record; deinit retires pending bridge");
 }
 
@@ -1096,6 +1149,83 @@ static void test_late_terminal_keeps_newer_wifi_status(void)
     _assert_link_lost();
 }
 
+static void test_restart_keeps_inflight_scan(void)
+{
+    const uint8_t scan[] = { DEVICE_LINK_V1_SCAN, 1U };
+    const uint32_t operation_id = _write_command(scan, sizeof(scan));
+    const uint32_t manager_id = atomic_load(&s_last_manager_id);
+    _deinit_fixture();
+    TEST_ASSERT_EQUAL(ESP_OK, device_link_service_init(&s_service_config));
+    _connect();
+    _publish_scan(manager_id + 1U, 14U, ESP_OK);
+    TEST_ASSERT(ble_link_service_operation_timeout_remaining_ms() != UINT32_MAX);
+    _publish_scan(manager_id, 15U, ESP_OK);
+    _wait_bridge_result(operation_id, ESP_OK);
+    _query_and_ack(operation_id, DEVICE_LINK_V1_OPERATION_SCAN, DEVICE_LINK_V1_WIFI_FAILURE_NONE);
+}
+
+static void test_restart_offline_replaces_live_status(bool pending_result)
+{
+    const uint8_t scan[] = { DEVICE_LINK_V1_SCAN, 1U };
+    const connectivity_manager_status_snapshot_t offline =
+    {
+        .state = CONNECTIVITY_MANAGER_STATE_OFFLINE,
+        .failure = CONNECTIVITY_MANAGER_FAILURE_RADIO_UNAVAILABLE,
+        .last_error = ESP_ERR_INVALID_STATE,
+    };
+    connectivity_manager_status_snapshot_t original;
+    TEST_ASSERT_EQUAL(ESP_OK, connectivity_manager_get_status(&original));
+    _publish_status(0U, 42U, false, ESP_OK, CONNECTIVITY_MANAGER_FAILURE_NONE,
+                    CONNECTIVITY_MANAGER_STATE_IP_READY);
+    _assert_wifi_status(DEVICE_LINK_V1_WIFI_CONNECTED, DEVICE_LINK_V1_WIFI_FAILURE_NONE, 9U);
+    const uint32_t operation_id = _write_command(scan, sizeof(scan));
+    if (pending_result)
+    {
+        s_block_completion = true;
+        _publish_scan(atomic_load(&s_last_manager_id), 43U, ESP_OK);
+        _wait_bridge_result(operation_id, ESP_FAIL);
+    }
+    _deinit_fixture();
+    s_block_completion = false;
+    connectivity_manager_fake_set_status(&offline);
+    TEST_ASSERT_EQUAL(ESP_OK, device_link_service_init(&s_service_config));
+    _connect();
+    _assert_wifi_status(DEVICE_LINK_V1_WIFI_UNAVAILABLE, DEVICE_LINK_V1_WIFI_FAILURE_RADIO, 0U);
+    _query_and_ack(operation_id, DEVICE_LINK_V1_OPERATION_SCAN,
+                   pending_result ? DEVICE_LINK_V1_WIFI_FAILURE_NONE : DEVICE_LINK_V1_WIFI_FAILURE_INTERNAL);
+    _assert_wifi_status(DEVICE_LINK_V1_WIFI_UNAVAILABLE, DEVICE_LINK_V1_WIFI_FAILURE_RADIO, 0U);
+    connectivity_manager_fake_set_status(&original);
+    _publish_status(0U, 3U, false, ESP_OK, CONNECTIVITY_MANAGER_FAILURE_LINK_LOST,
+                    CONNECTIVITY_MANAGER_STATE_OFFLINE);
+    _publish_status(0U, 2U, false, ESP_OK, CONNECTIVITY_MANAGER_FAILURE_NONE,
+                    CONNECTIVITY_MANAGER_STATE_IP_READY);
+    _assert_link_lost();
+}
+
+static void test_restart_keeps_terminal_record(void)
+{
+    const uint8_t scan[] = { DEVICE_LINK_V1_SCAN, 1U };
+    const uint32_t first = _write_command(scan, sizeof(scan));
+    _disconnect(s_current_generation);
+    _publish_scan(atomic_load(&s_last_manager_id), 12U, ESP_OK);
+    _wait_bridge_result(first, ESP_OK);
+    _connect();
+    device_link_service_status_t status;
+    TEST_ASSERT_EQUAL(ESP_OK, device_link_service_get_status(&status));
+    const uint64_t generation = status.generation;
+    _deinit_fixture();
+    TEST_ASSERT_EQUAL(ESP_OK, device_link_service_init(&s_service_config));
+    TEST_ASSERT_EQUAL(ESP_OK, device_link_service_get_status(&status));
+    TEST_ASSERT(status.generation > generation);
+    _connect();
+    _query_and_ack(first, DEVICE_LINK_V1_OPERATION_SCAN, DEVICE_LINK_V1_WIFI_FAILURE_NONE);
+    const uint32_t second = _write_command(scan, sizeof(scan));
+    TEST_ASSERT(second > first);
+    _publish_scan(atomic_load(&s_last_manager_id), 13U, ESP_OK);
+    _wait_bridge_result(second, ESP_OK);
+    _query_and_ack(second, DEVICE_LINK_V1_OPERATION_SCAN, DEVICE_LINK_V1_WIFI_FAILURE_NONE);
+}
+
 int main(int argc, char **argv)
 {
     _init_fixture(argc == 2 && strcmp(argv[1], "disabled") == 0);
@@ -1103,6 +1233,11 @@ int main(int argc, char **argv)
     test_late_terminal_keeps_newer_wifi_status();
     test_disconnect_recovers_scan_and_connect();
     test_transient_terminal_retry_and_late_completion_isolation();
+    test_restart_keeps_terminal_record();
+    test_restart_keeps_inflight_scan();
+    test_restart_offline_replaces_live_status(false);
+    test_restart_offline_replaces_live_status(true);
+    test_deinit_limits_callback_drain();
     test_disabled_bluetooth_deadline_and_deinit_retirement();
     puts("ble wifi recovery: passed");
     return 0;

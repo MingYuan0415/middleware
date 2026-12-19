@@ -15,7 +15,7 @@ extern "C" {
 #endif
 
 /** @brief Device Link ATT MTU cap (profile preferred_att_mtu). */
-#define BLE_LINK_GATT_ATT_MTU_MAX 498U
+#define BLE_LINK_GATT_ATT_MTU_MAX DEVICE_LINK_V1_REQUIRED_ATT_MTU
 
 /**
  * @brief GATT wiring configuration.

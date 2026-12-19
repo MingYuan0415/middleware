@@ -53,10 +53,12 @@ typedef struct ble_link_confirmation_snapshot
 typedef struct ble_link_work ble_link_work_t;
 typedef esp_err_t (*ble_link_work_submit_fn)(ble_link_work_t *work, void *arg);
 typedef void (*ble_link_service_wake_fn_t)(void *arg);
+typedef bool (*ble_link_indication_pending_fn_t)(uint16_t conn_handle);
 
 /** @brief Initialize the single-indication transport with its output callback. */
 void ble_link_service_init(ble_link_service_output_t output, void *arg);
 void ble_link_service_reset(void);
+void ble_link_service_set_indication_pending(ble_link_indication_pending_fn_t pending);
 void ble_link_service_set_v1_ops(const ble_link_v1_owner_ops_t *ops, void *arg);
 
 /**

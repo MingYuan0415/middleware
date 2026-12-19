@@ -9,7 +9,11 @@
 #include "freertos/semphr.h"
 
 extern atomic_bool fake_cleanup_pending;
+extern atomic_int fake_storage_error;
+extern atomic_int fake_bridge_stop_result;
 extern atomic_bool fake_revoke_pending;
+extern atomic_uint fake_journal_failures;
+extern atomic_uint fake_journal_calls;
 extern atomic_uint fake_location_clears;
 extern atomic_bool fake_location_fail;
 extern atomic_bool fake_delay_adv;
@@ -29,6 +33,8 @@ extern atomic_int fake_deinit_result;
 extern atomic_int fake_sync_result;
 extern atomic_int fake_gate_event;
 extern atomic_int fake_gate_result;
+extern atomic_uint fake_gate_calls;
+extern atomic_int fake_disconnect_result;
 extern atomic_uint fake_flags;
 extern atomic_uint fake_start_calls;
 extern atomic_uint fake_stop_calls;

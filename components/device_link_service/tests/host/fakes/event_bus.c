@@ -10,6 +10,12 @@ static event_bus_cb_t s_callback = NULL;
 static void *s_callback_arg = NULL;
 static uint32_t s_sub_type = EVENT_BUS_SUB_TYPE_ANY;
 static event_bus_sub_handle_t s_next_handle = 1U;
+static bool s_timeout_on_drain;
+
+void event_bus_fake_timeout_next_drain(void)
+{
+    s_timeout_on_drain = true;
+}
 
 esp_err_t event_bus_init(void)
 {
@@ -41,7 +47,13 @@ esp_err_t event_bus_unsubscribe_sync(event_bus_sub_handle_t handle,
                                      uint32_t timeout_ms)
 {
     (void)timeout_ms;
-    return event_bus_unsubscribe(handle);
+    const esp_err_t result = event_bus_unsubscribe(handle);
+    if (result == ESP_OK && s_timeout_on_drain)
+    {
+        s_timeout_on_drain = false;
+        return ESP_ERR_TIMEOUT;
+    }
+    return result;
 }
 
 esp_err_t event_bus_unsubscribe(event_bus_sub_handle_t handle)

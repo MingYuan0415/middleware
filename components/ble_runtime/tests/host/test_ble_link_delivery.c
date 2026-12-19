@@ -9,8 +9,10 @@
 #include "ble_link_gatt.h"
 #include "ble_link_service.h"
 #include "ble_link_session.h"
+#include "ble_nimble_tx_tracker.h"
 #include "ble_tx_scheduler.h"
 #include "device_link_v1.h"
+#include "host_freertos.h"
 
 #define TEST_ASSERT_TRUE(condition) \
     do \
@@ -787,13 +789,77 @@ static void test_disconnect_isolation(bool terminal_in_flight)
            terminal_in_flight ? "terminal" : "ordinary", CONN_HANDLE);
 }
 
+static ble_nimble_tx_tracker_t s_tracker;
+
+static bool _indication_pending(uint16_t conn_handle)
+{
+    return ble_nimble_tx_tracker_indication_pending(
+               &s_tracker, conn_handle, TX_HANDLE);
+}
+
+static void test_raw_timeout_blocks_delivery_until_terminal(void)
+{
+    _reset();
+    ble_nimble_tx_tracker_entry_t entry;
+    ble_nimble_tx_tracker_init(&s_tracker, &entry, 1U);
+    ble_link_service_set_indication_pending(_indication_pending);
+    _command(DEVICE_LINK_V1_GET_INFO, 1U);
+    ble_link_operation_identity_t identity = _last_frame()->identity;
+    TEST_ASSERT_EQUAL(ESP_OK, ble_nimble_tx_tracker_retain(
+                          &s_tracker, &identity, TX_HANDLE, true));
+    TEST_ASSERT_TRUE(ble_nimble_tx_tracker_retire_identity(&s_tracker, &identity));
+    TEST_ASSERT_EQUAL(ESP_OK, ble_tx_scheduler_handle_indication_timeout(identity.token));
+    const uint8_t scan[] = { DEVICE_LINK_V1_SCAN, 2U };
+    TEST_ASSERT_EQUAL(DEVICE_LINK_V1_ATT_TX_INDICATION_PENDING,
+                      _write(scan, sizeof(scan)));
+    TEST_ASSERT_EQUAL(0U, s_backend_submits);
+    _observe_scanning();
+    TEST_ASSERT_EQUAL(1U, s_frame_count);
+    TEST_ASSERT_TRUE(!ble_nimble_tx_tracker_translate(
+                         &s_tracker, CONN_HANDLE, RX_HANDLE, true, true, &identity));
+    TEST_ASSERT_TRUE(ble_link_service_write_blocked());
+    TEST_ASSERT_TRUE(ble_nimble_tx_tracker_translate(
+                         &s_tracker, CONN_HANDLE, TX_HANDLE, true, true, &identity));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND, _tx_event(&identity, BLE_PORT_TX_CONFIRMED));
+    _pump();
+    _assert_status(DEVICE_LINK_V1_WIFI_SCANNING);
+    _finish(BLE_PORT_TX_CONFIRMED);
+    _start_scan();
+    _finish(BLE_PORT_TX_CONFIRMED);
+    ble_link_service_set_indication_pending(NULL);
+}
+
+static void test_deadline_precedes_callback_and_query(bool callback_first)
+{
+    _reset();
+    _start_scan();
+    _finish(BLE_PORT_TX_CONFIRMED);
+    host_freertos_advance_ticks(pdMS_TO_TICKS(DEVICE_LINK_V1_OPERATION_TIMEOUT_MS));
+    if (callback_first)
+    {
+        const device_link_v1_snapshot_t idle = {.state = DEVICE_LINK_V1_WIFI_IDLE};
+        TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND, ble_link_service_complete_operation(
+                              s_operation_id, DEVICE_LINK_V1_WIFI_FAILURE_NONE, NULL, 0U, &idle));
+    }
+    _command(DEVICE_LINK_V1_GET_OPERATION, 2U);
+    TEST_ASSERT_TRUE(_last_frame()->length >= 11U);
+    TEST_ASSERT_EQUAL(DEVICE_LINK_V1_OPERATION_FAILED, _last_frame()->value[8]);
+    TEST_ASSERT_EQUAL(DEVICE_LINK_V1_WIFI_FAILURE_TIMEOUT, _last_frame()->value[9]);
+    _finish(BLE_PORT_TX_CONFIRMED);
+    _ack();
+    _finish(BLE_PORT_TX_CONFIRMED);
+}
+
 int main(void)
 {
     ble_gatt_registry_init();
+    test_deadline_precedes_callback_and_query(true);
+    test_deadline_precedes_callback_and_query(false);
     test_scan_delivery();
     test_terminal_failure(false);
     test_terminal_failure(true);
     test_lost_accepted();
+    test_raw_timeout_blocks_delivery_until_terminal();
     test_disconnect_isolation(false);
     test_disconnect_isolation(true);
     ble_tx_scheduler_deinit();

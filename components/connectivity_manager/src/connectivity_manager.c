@@ -72,7 +72,6 @@ typedef struct manager_terminal_event
 
 typedef struct manager_shared
 {
-    atomic_uint_fast64_t generation;
     SemaphoreHandle_t mutex;
     SemaphoreHandle_t control_mutex;
     SemaphoreHandle_t control_done;
@@ -117,6 +116,7 @@ typedef struct manager_shared
 } manager_shared_t;
 
 static manager_shared_t s_manager;
+static atomic_uint_fast64_t s_manager_generation;
 #ifdef ESP_PLATFORM
     static EXT_RAM_BSS_ATTR manager_terminal_event_t
 #else
@@ -177,12 +177,12 @@ static void _manager_command_pool_release(manager_command_t *command)
 static uint64_t _manager_next_generation(void)
 {
     uint64_t generation = atomic_fetch_add_explicit(
-                              &s_manager.generation, 1U,
+                              &s_manager_generation, 1U,
                               memory_order_relaxed) + 1U;
     if (generation == 0U)
     {
         generation = atomic_fetch_add_explicit(
-                         &s_manager.generation, 1U,
+                         &s_manager_generation, 1U,
                          memory_order_relaxed) + 1U;
     }
     return generation;
@@ -2211,7 +2211,6 @@ esp_err_t connectivity_manager_init(
     }
 
     memset(&s_manager, 0, sizeof(s_manager));
-    atomic_init(&s_manager.generation, 0U);
     atomic_init(&s_manager.outstanding, 0U);
     atomic_init(&s_manager.control_completed_generation, 0U);
     atomic_init(&s_manager.control_result, ESP_ERR_INVALID_STATE);
