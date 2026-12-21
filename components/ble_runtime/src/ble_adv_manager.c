@@ -91,9 +91,7 @@ static uint32_t _ble_adv_manager_retry_delay_ms(uint8_t attempts)
         }
         delay_ms *= 2U;
     }
-    return delay_ms > BLE_ADV_MANAGER_RETRY_MAX_MS
-           ? BLE_ADV_MANAGER_RETRY_MAX_MS
-           : delay_ms;
+    return delay_ms;
 }
 
 static void _ble_adv_manager_schedule_retry(
@@ -512,12 +510,9 @@ esp_err_t ble_adv_manager_acquire_lease(
     {
         _ble_adv_manager_arm_fast_window(true);
     }
-    if (out != NULL)
-    {
-        out->lease_id = s_manager.leases[slot].id;
-        out->mode = mode;
-        out->bindable = bindable;
-    }
+    out->lease_id = s_manager.leases[slot].id;
+    out->mode = mode;
+    out->bindable = bindable;
     const esp_err_t result = _ble_adv_manager_converge();
 
     LOG_I("lease acquire result=%d count=%u", (int)result,

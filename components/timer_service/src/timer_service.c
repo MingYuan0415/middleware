@@ -105,11 +105,7 @@ static void _timer_update_locked(int64_t now_us)
         uint64_t completed = s_timer.snapshot.focus_completed_cycles;
         timer_service_focus_phase_t phase = s_timer.snapshot.focus_phase;
         uint64_t remaining = s_timer.snapshot.focus_remaining_ms;
-        if (remaining == 0U || work == 0U || pause == 0U)
-        {
-            elapsed = 0U;
-        }
-        else if (elapsed < remaining)
+        if (elapsed < remaining)
         {
             remaining -= elapsed;
             elapsed = 0U;

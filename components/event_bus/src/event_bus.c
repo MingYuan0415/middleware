@@ -218,11 +218,6 @@ static esp_err_t _event_bus_validate_publish(event_bus_msg_id_t msg_id,
 static void _event_bus_dispatch_batch(void *arg)
 {
     const int envelope_index = (int)(uintptr_t)arg - 1;
-    if (envelope_index < 0
-            || envelope_index >= EVENT_BUS_MAX_PENDING_UI_BATCHES)
-    {
-        return;
-    }
 
     _event_bus_lock();
     event_bus_envelope_t *envelope = &s_core.envelopes[envelope_index];

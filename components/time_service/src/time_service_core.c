@@ -122,10 +122,6 @@ bool time_service_core_epoch_to_utc(int64_t epoch, struct tm *value)
     unsigned month;
     unsigned day;
     _civil_from_days(days, &year, &month, &day);
-    if (year < 1 || year > 9999)
-    {
-        return false;
-    }
 
     memset(value, 0, sizeof(*value));
     value->tm_year = year - 1900;

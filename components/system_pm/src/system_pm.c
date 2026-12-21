@@ -86,17 +86,10 @@ static esp_err_t _cleanup_cpu_lock(void)
 
     if (s_cpu_lock_count > 0)
     {
-        if (s_cpu_max_lock == NULL)
+        result = esp_pm_lock_release(s_cpu_max_lock);
+        if (result == ESP_OK)
         {
-            result = ESP_ERR_INVALID_STATE;
-        }
-        else
-        {
-            result = esp_pm_lock_release(s_cpu_max_lock);
-            if (result == ESP_OK)
-            {
-                s_cpu_lock_count = 0;
-            }
+            s_cpu_lock_count = 0;
         }
     }
     if (result == ESP_OK && s_cpu_max_lock != NULL)
@@ -846,7 +839,6 @@ esp_err_t system_pm_cancel_standby(void)
 esp_err_t system_pm_acquire_cpu_max_freq(void)
 {
     esp_err_t result = ESP_ERR_INVALID_STATE;
-    bool mutex_owned = false;
     if (!s_initialized || s_cpu_max_lock == NULL || s_cpu_lock_mutex == NULL)
     {
         return ESP_ERR_INVALID_STATE;
@@ -855,7 +847,6 @@ esp_err_t system_pm_acquire_cpu_max_freq(void)
     {
         return ESP_FAIL;
     }
-    mutex_owned = true;
     result = ESP_OK;
     if (s_cpu_lock_count == 0)
     {
@@ -866,17 +857,13 @@ esp_err_t system_pm_acquire_cpu_max_freq(void)
         ++s_cpu_lock_count;
     }
 
-    if (mutex_owned)
-    {
-        xSemaphoreGive(s_cpu_lock_mutex);
-    }
+    xSemaphoreGive(s_cpu_lock_mutex);
     return result;
 }
 
 esp_err_t system_pm_release_cpu_max_freq(void)
 {
     esp_err_t result = ESP_ERR_INVALID_STATE;
-    bool mutex_owned = false;
     if (!s_initialized || s_cpu_max_lock == NULL || s_cpu_lock_mutex == NULL)
     {
         return ESP_ERR_INVALID_STATE;
@@ -885,7 +872,6 @@ esp_err_t system_pm_release_cpu_max_freq(void)
     {
         return ESP_FAIL;
     }
-    mutex_owned = true;
     result = ESP_OK;
     if (s_cpu_lock_count == 0)
     {
@@ -904,9 +890,6 @@ esp_err_t system_pm_release_cpu_max_freq(void)
         --s_cpu_lock_count;
     }
 
-    if (mutex_owned)
-    {
-        xSemaphoreGive(s_cpu_lock_mutex);
-    }
+    xSemaphoreGive(s_cpu_lock_mutex);
     return result;
 }

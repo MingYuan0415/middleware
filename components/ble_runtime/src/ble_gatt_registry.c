@@ -98,8 +98,7 @@ static esp_err_t _ble_gatt_registry_validate_service(
     {
         return ESP_ERR_INVALID_STATE;
     }
-    if (s_registry.characteristic_count > BLE_GATT_REGISTRY_MAX_CHARACTERISTICS ||
-            service->characteristic_count >
+    if (service->characteristic_count >
             BLE_GATT_REGISTRY_MAX_CHARACTERISTICS -
             s_registry.characteristic_count)
     {

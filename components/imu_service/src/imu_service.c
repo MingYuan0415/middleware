@@ -67,16 +67,8 @@ static TickType_t _timeout_to_ticks(uint32_t timeout_ms)
 
 static TickType_t _sample_period_ticks(void)
 {
-    uint32_t rate = s_config.sample_rate_hz;
-    if (rate == 0U)
-    {
-        rate = 1U;
-    }
+    const uint32_t rate = s_config.sample_rate_hz;
     uint64_t ticks = ((uint64_t)configTICK_RATE_HZ + rate - 1U) / rate;
-    if (ticks == 0U)
-    {
-        ticks = 1U;
-    }
     if (ticks >= (uint64_t)portMAX_DELAY)
     {
         ticks = (uint64_t)portMAX_DELAY - 1U;
@@ -162,11 +154,6 @@ static bool _hardware_available(void)
 static esp_err_t _read_hardware(imu_service_sample_t *sample,
                                 SemaphoreHandle_t io_mutex)
 {
-    if (!s_ops_registered || s_ops.read == NULL || io_mutex == NULL)
-    {
-        return ESP_ERR_INVALID_STATE;
-    }
-
     xSemaphoreTake(io_mutex, portMAX_DELAY);
     esp_err_t result = s_ops.read(sample);
     if (result == ESP_OK)

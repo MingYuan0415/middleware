@@ -2061,7 +2061,7 @@ static esp_err_t _recorder_stop_now(void)
 
 static esp_err_t _recorder_play_now(const recorder_service_target_t *target)
 {
-    if (!s_initialized || target == NULL ||
+    if (!s_initialized ||
             memchr(target->name, '\0', sizeof(target->name)) == NULL)
     {
         return ESP_ERR_INVALID_ARG;
@@ -2192,7 +2192,7 @@ static esp_err_t _recorder_stop_playback_now(void)
 
 static esp_err_t _recorder_delete_now(const recorder_service_target_t *target)
 {
-    if (!s_initialized || target == NULL ||
+    if (!s_initialized ||
             memchr(target->name, '\0', sizeof(target->name)) == NULL)
     {
         return ESP_ERR_INVALID_ARG;
