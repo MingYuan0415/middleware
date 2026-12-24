@@ -1,0 +1,51 @@
+#ifndef __PHOTO_CODEC_H__
+#define __PHOTO_CODEC_H__
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "esp_err.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * @brief Encode the native camera preview as a lossless RGB PNG in memory.
+ *
+ * @param pixels points to the packed RGB565 little-endian preview pixels.
+ * @param data receives a malloc'd PNG buffer owned by the caller.
+ * @param size receives the encoded PNG byte count.
+ * @return ESP_OK on success; ESP_ERR_INVALID_ARG for NULL parameters;
+ *         ESP_ERR_NO_MEM on allocation failure; ESP_FAIL on encode failure.
+ */
+esp_err_t photo_codec_encode(const uint16_t *pixels, uint8_t **data,
+                             size_t *size);
+
+/**
+ * @brief Decode a PNG or baseline JPEG into a fitted RGB565 preview.
+ *
+ * PNG alpha is composited on black. The output preserves aspect ratio, fits
+ * within the camera preview bounds, and is downsampled with nearest sampling
+ * without upscaling.
+ *
+ * @param data points to the encoded image bytes.
+ * @param size is the encoded byte count.
+ * @param pixels receives malloc'd packed RGB565 little-endian pixels owned by
+ *        the caller.
+ * @param width receives the output width.
+ * @param height receives the output height.
+ * @return ESP_OK on success; ESP_ERR_INVALID_ARG for invalid arguments;
+ *         ESP_ERR_INVALID_SIZE for unsupported image dimensions;
+ *         ESP_ERR_NO_MEM on allocation failure; ESP_ERR_INVALID_RESPONSE for
+ *         invalid or unsupported image data.
+ */
+esp_err_t photo_codec_decode(const uint8_t *data, size_t size,
+                             uint16_t **pixels, uint16_t *width,
+                             uint16_t *height);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* __PHOTO_CODEC_H__ */

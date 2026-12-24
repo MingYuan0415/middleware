@@ -20,7 +20,7 @@ builds with ESP-IDF 6.1.x.
 | `power_service` | Samples the PMU through the board-level ops table and consumes latched IRQs on an independent period; caches snapshots and publishes state/IRQ events | `event_bus`; `mt_log`, `esp_timer` (private) |
 | `imu_service` | Periodically samples the QMI8658C adapter, caches a three-axis snapshot with sequence, and publishes state/interrupt events | `event_bus`; `mt_log`, `esp_timer` (private) |
 | `audio_service` | Manages BSP ES8311/NS4150B full-duplex PCM, volume, mute, and PA lifecycle under an exclusive lease | `bsp`; `freertos`, `mt_log` (private) |
-| `camera_service` | Owns camera preview lifecycle and two-buffer 320x480 RGB565 preview slots | `bsp`; `freertos`, `heap` (private) |
+| `camera_service` | Double-buffered 320x480 RGB565 preview, SD snapshots and album decoding on P4 | `bsp`, `freertos`, `heap`, `sd_storage_service`, `vfs`, `espressif__libpng`, `espressif__esp_new_jpeg` (private) |
 | `sd_storage_service` | Manages the removable storage lifecycle through board-level mount adapters without binding to SDSPI/SDMMC implementations; exposes phase/generation snapshots, capacity queries, and formatting, and coordinates consumers with generation-validated ACCESS/SESSION/MAINTENANCE usage rights | `freertos`, `mt_log` (private) |
 | `file_service` | Dedicated worker executes asynchronous storage control and UTF-8 file browsing; 4 sessions, 16-entry batches, PSRAM-first bounded pool at init, slot reference queue, copied results, deletion with generation/revision and maintenance confirmation | `sd_storage_service`; `fatfs`, `freertos`, `heap`, `mt_log` (private) |
 | `timer_service` | Maintains countdown, stopwatch, and focus phases on monotonic time; provides a thread-safe snapshot, completion callbacks, and a command state machine | `esp_common`, `freertos` |
@@ -188,6 +188,17 @@ and the UI dispatcher have stopped.
   return it with `camera_service_release_preview(session, &view)`. Deinit never
   force-releases a borrowed slot: on stop/borrow failure it keeps the session and
   returns the error so runtime stop can block and retry before BSP release.
+  `camera_photo.h` accepts one background job at a time. Saves copy the
+  preview and acquire a SESSION lease. Loads acquire an ACCESS lease. Poll
+  results live until the caller releases the job. An accepted save continues
+  after release. The worker writes a lossless PNG to an exclusive temporary
+  file, syncs and closes it, publishes it under an unused name such as
+  `DCIM/IMG00001.PNG`, then advances the content revision. Numbering wraps
+  after 99999. The album scans only visible files directly in `DCIM`, in
+  descending bytewise name order. It accepts PNG and baseline JPEG
+  (`.jpg`/`.jpeg`/`.png`, case-insensitive) with names up to 255 bytes.
+  Decode limits are 4 MiB per file, 2048 per axis and 2,097,152 pixels.
+  Large images scale down proportionally and small images keep their size.
 - `recorder_service`'s public start/pause/resume/stop/play/delete only accept
   the command and return immediately; the actual file system and audio I/O run
   serially on the Recorder's dedicated worker. Recording or playback main loops
