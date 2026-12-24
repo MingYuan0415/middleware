@@ -20,6 +20,7 @@ builds with ESP-IDF 6.1.x.
 | `power_service` | Samples the PMU through the board-level ops table and consumes latched IRQs on an independent period; caches snapshots and publishes state/IRQ events | `event_bus`; `mt_log`, `esp_timer` (private) |
 | `imu_service` | Periodically samples the QMI8658C adapter, caches a three-axis snapshot with sequence, and publishes state/interrupt events | `event_bus`; `mt_log`, `esp_timer` (private) |
 | `audio_service` | Manages BSP ES8311/NS4150B full-duplex PCM, volume, mute, and PA lifecycle under an exclusive lease | `bsp`; `freertos`, `mt_log` (private) |
+| `camera_service` | Owns camera preview lifecycle and two-buffer 320x480 RGB565 preview slots | `bsp`; `freertos`, `heap` (private) |
 | `sd_storage_service` | Manages the removable storage lifecycle through board-level mount adapters without binding to SDSPI/SDMMC implementations; exposes phase/generation snapshots, capacity queries, and formatting, and coordinates consumers with generation-validated ACCESS/SESSION/MAINTENANCE usage rights | `freertos`, `mt_log` (private) |
 | `file_service` | Dedicated worker executes asynchronous storage control and UTF-8 file browsing; 4 sessions, 16-entry batches, PSRAM-first bounded pool at init, slot reference queue, copied results, deletion with generation/revision and maintenance confirmation | `sd_storage_service`; `fatfs`, `freertos`, `heap`, `mt_log` (private) |
 | `timer_service` | Maintains countdown, stopwatch, and focus phases on monotonic time; provides a thread-safe snapshot, completion callbacks, and a command state machine | `esp_common`, `freertos` |
@@ -177,6 +178,16 @@ and the UI dispatcher have stopped.
   never point at the new instance; only init and concurrent deinit require the
   caller to serialize. In sleep coordination this service suspends first and
   resumes last.
+- `camera_service_init(ops)`/`camera_service_deinit()` are called by the
+  runtime (the BSP ops table must outlive deinit); `camera_service_start()`/
+  `camera_service_stop()` are called by UI and must not overlap lifecycle calls.
+  The worker center-crops/subsamples 1280x960 RGB565 frames to 320x480 previews.
+  In the LVGL timer context, start with a zeroed `camera_preview_t` (`{0}`) and
+  call `camera_service_acquire_preview(session, &view)`, pass the same `view`
+  back to swap frames (a borrowed view stays valid on `ESP_ERR_NOT_FOUND`), and
+  return it with `camera_service_release_preview(session, &view)`. Deinit never
+  force-releases a borrowed slot: on stop/borrow failure it keeps the session and
+  returns the error so runtime stop can block and retry before BSP release.
 - `recorder_service`'s public start/pause/resume/stop/play/delete only accept
   the command and return immediately; the actual file system and audio I/O run
   serially on the Recorder's dedicated worker. Recording or playback main loops
@@ -368,6 +379,12 @@ ctest --test-dir /tmp/mt-audio --output-on-failure
 cmake -S components/sd_storage_service/tests/host -B /tmp/mt-sd -G Ninja
 cmake --build /tmp/mt-sd
 ctest --test-dir /tmp/mt-sd --output-on-failure
+```
+
+Run the camera service host suite (from the repository root):
+
+```sh
+python3 tools/agent/mt.py test camera-service --profile address
 ```
 
 All listed `*_SANITIZER` options (including `BSP_SANITIZER`,
