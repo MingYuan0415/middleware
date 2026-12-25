@@ -1,4 +1,7 @@
 #include "photo_service.h"
+#ifdef MT_CAMERA_PROBE
+    #include "camera_probe.h"
+#endif
 
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -50,6 +53,18 @@ static void _photo_service_worker(void *arg)
         {
             err = photo_store_save(&job->usage, data, size, result->name);
         }
+#ifdef MT_CAMERA_PROBE
+        if (camera_probe_readback(job->input))
+        {
+            uint8_t *saved = NULL;
+            size_t saved_size = 0;
+            if (err == ESP_OK)
+            {
+                (void)photo_store_read(&job->usage, result->name, &saved, &saved_size);
+            }
+            camera_probe_photo(saved, saved_size, result->name);
+        }
+#endif
         free(job->input);
         result->revision = photo_service_revision();
     }

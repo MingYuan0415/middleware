@@ -656,6 +656,56 @@ static void test_png_fit_alpha_and_limit(void)
     assert(pixels == NULL && width == 0U && height == 0U);
 }
 
+static void test_rgb_png_half_filter(void)
+{
+    const uint8_t rgb[4U * 4U * 3U] =
+    {
+        255, 0, 31,    7, 255, 128,   0, 0, 0,       255, 255, 255,
+        250, 3, 7,     8, 4, 255,     255, 0, 255,   0, 255, 0,
+        16, 32, 64,    16, 32, 64,    255, 255, 255, 255, 255, 255,
+        16, 32, 64,    16, 32, 64,    255, 255, 255, 255, 255, 255,
+    };
+    png_image image =
+    {
+        .version = PNG_IMAGE_VERSION,
+        .format = PNG_FORMAT_RGB,
+        .width = 4U,
+        .height = 4U,
+    };
+    uint8_t encoded[2048];
+    png_alloc_size_t size = sizeof(encoded);
+    assert(png_image_write_to_memory(&image, encoded, &size, 0, rgb, 0, NULL));
+
+    uint16_t *pixels = NULL;
+    uint16_t width = 0U;
+    uint16_t height = 0U;
+    assert(photo_codec_fit(encoded, size, 2, 2, &pixels, &width, &height) == ESP_OK);
+    assert(width == 2U && height == 2U);
+    assert(pixels[0] == 0x7A0CU && pixels[1] == 0x7BEFU);
+    assert(pixels[2] == 0x1108U && pixels[3] == 0xFFFFU);
+    free(pixels);
+
+    pixels = NULL;
+    assert(photo_codec_fit(encoded, size, 1, 1, &pixels, &width, &height) == ESP_OK);
+    assert(width == 1U && height == 1U && pixels[0] == 0xF803U);
+    free(pixels);
+
+    pixels = NULL;
+    assert(photo_codec_fit(encoded, size, 4, 2, &pixels, &width, &height) == ESP_OK);
+    assert(width == 2U && height == 2U);
+    assert(pixels[0] == 0x7A0CU && pixels[1] == 0x7BEFU);
+    assert(pixels[2] == 0x1108U && pixels[3] == 0xFFFFU);
+    free(pixels);
+
+    pixels = NULL;
+    assert(photo_codec_fit(encoded, size, 3, 3, &pixels, &width, &height) == ESP_OK);
+    assert(width == 3U && height == 3U);
+    assert(pixels[0] == 0xF803U && pixels[1] == 0x07F0U && pixels[2] == 0x0000U);
+    assert(pixels[3] == 0xF800U && pixels[4] == 0x083FU && pixels[5] == 0xF81FU);
+    assert(pixels[6] == 0x1108U && pixels[7] == 0x1108U && pixels[8] == 0xFFFFU);
+    free(pixels);
+}
+
 static void test_interlaced_png_sampling(void)
 {
     FILE *file = tmpfile();
@@ -747,6 +797,7 @@ int main(void)
     test_size_limits_and_save_collisions();
     test_failed_save_cleanup();
     test_png_fit_alpha_and_limit();
+    test_rgb_png_half_filter();
     test_interlaced_png_sampling();
     test_jpeg_decode();
 

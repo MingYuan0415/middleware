@@ -95,6 +95,28 @@ static void _photo_png_read(png_structp png_ptr, png_bytep out,
     memory->offset += (size_t)length;
 }
 
+static void _photo_half_rgb_row(const uint8_t *top_row, const uint8_t *bottom_row,
+                                uint16_t *out, uint32_t out_width)
+{
+    for (uint32_t out_x = 0U; out_x < out_width; ++out_x)
+    {
+        const uint8_t *top = top_row + (size_t)(out_x * 2U) * 3U;
+        const uint8_t *bottom = bottom_row + (size_t)(out_x * 2U) * 3U;
+        const uint8_t *samples[4] = {top, top + 3U, bottom, bottom + 3U};
+        uint32_t red = 0U;
+        uint32_t green = 0U;
+        uint32_t blue = 0U;
+        for (uint32_t sample = 0U; sample < 4U; ++sample)
+        {
+            red += samples[sample][0] >> 3;
+            green += samples[sample][1] >> 2;
+            blue += samples[sample][2] >> 3;
+        }
+        out[out_x] = (uint16_t)(((red / 4U) << 11) |
+                                ((green / 4U) << 5) | (blue / 4U));
+    }
+}
+
 static esp_err_t _photo_decode_png(const uint8_t *data, size_t size,
                                    uint16_t max_width, uint16_t max_height,
                                    uint16_t **pixels, uint16_t *width,
@@ -180,7 +202,11 @@ static esp_err_t _photo_decode_png(const uint8_t *data, size_t size,
         err = ESP_ERR_INVALID_RESPONSE;
         goto exit;
     }
-    row = calloc(1U, row_bytes);
+    const bool half_rgb = !interlaced && !has_alpha && bit_depth == 8 &&
+                          color_type == PNG_COLOR_TYPE_RGB &&
+                          out_width * 2U == png_width &&
+                          out_height * 2U == png_height;
+    row = calloc(half_rgb ? 2U : 1U, row_bytes);
     if (row == NULL)
     {
         err = ESP_ERR_NO_MEM;
@@ -197,6 +223,16 @@ static esp_err_t _photo_decode_png(const uint8_t *data, size_t size,
         for (uint32_t y = 0U; y < png_height; ++y)
         {
             png_read_row(png_ptr, row, NULL);
+            if (half_rgb)
+            {
+                png_bytep bottom_row = row + row_bytes;
+                png_read_row(png_ptr, bottom_row, NULL);
+                _photo_half_rgb_row(row, bottom_row,
+                                    out + (size_t)(y / 2U) * out_width,
+                                    out_width);
+                ++y;
+                continue;
+            }
             if (interlaced && !PNG_ROW_IN_INTERLACE_PASS(y, pass))
             {
                 continue;

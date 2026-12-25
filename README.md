@@ -20,7 +20,7 @@ builds with ESP-IDF 6.1.x.
 | `power_service` | Samples the PMU through the board-level ops table and consumes latched IRQs on an independent period; caches snapshots and publishes state/IRQ events | `event_bus`; `mt_log`, `esp_timer` (private) |
 | `imu_service` | Periodically samples the QMI8658C adapter, caches a three-axis snapshot with sequence, and publishes state/interrupt events | `event_bus`; `mt_log`, `esp_timer` (private) |
 | `audio_service` | Manages BSP ES8311/NS4150B full-duplex PCM, volume, mute, and PA lifecycle under an exclusive lease | `bsp`; `freertos`, `mt_log` (private) |
-| `camera_service` | Double-buffered 320x480 RGB565 preview on P4 | `bsp`, `freertos`, `heap` (private) |
+| `camera_service` | Triple-buffered 320x480 RGB565 preview on P4 | `bsp`, `freertos`, `heap`, `esp_driver_ppa` (private) |
 | `photo_service` | SD photo indexing, image decoding and PNG saves | `freertos`, `heap`, `sd_storage_service`, `vfs`, `espressif__libpng`, `espressif__esp_new_jpeg` (private) |
 | `sd_storage_service` | Manages the removable storage lifecycle through board-level mount adapters without binding to SDSPI/SDMMC implementations; exposes phase/generation snapshots, capacity queries, and formatting, and coordinates consumers with generation-validated ACCESS/SESSION/MAINTENANCE usage rights | `freertos`, `mt_log` (private) |
 | `file_service` | Dedicated worker executes asynchronous storage control and UTF-8 file browsing; 4 sessions, 16-entry batches, PSRAM-first bounded pool at init, slot reference queue, copied results, deletion with generation/revision and maintenance confirmation | `sd_storage_service`; `fatfs`, `freertos`, `heap`, `mt_log` (private) |
@@ -182,7 +182,12 @@ and the UI dispatcher have stopped.
 - `camera_service_init(ops)`/`camera_service_deinit()` are called by the
   runtime (the BSP ops table must outlive deinit); `camera_service_start()`/
   `camera_service_stop()` are called by UI and must not overlap lifecycle calls.
-  The worker center-crops/subsamples 1280x960 RGB565 frames to 320x480 previews.
+  The worker crops the central 640x960 area of each 1280x960 RGB565 frame and
+  averages each 2x2 block per channel to produce a 320x480 preview. P4 uses
+  blocking PPA scaling on packed input and falls back to software for padded
+  rows or unavailable hardware. Three PSRAM slots allow the worker to scale
+  while one frame is borrowed and another is ready. Only the latest ready
+  frame is retained.
   In the LVGL timer context, start with a zeroed `camera_preview_t` (`{0}`) and
   call `camera_service_acquire_preview(session, &view)`, pass the same `view`
   back to swap frames (a borrowed view stays valid on `ESP_ERR_NOT_FOUND`), and
@@ -203,6 +208,8 @@ and the UI dispatcher have stopped.
   (`.jpg`/`.jpeg`/`.png`, case-insensitive) with names up to 255 bytes.
   Decode limits are 4 MiB per file, 2048 per axis and 2,097,152 pixels.
   Large images scale down proportionally and small images keep their size.
+  When both dimensions halve, non-interlaced opaque 8-bit RGB PNGs use
+  the same 2x2 RGB565 averaging as the camera preview.
 - `recorder_service`'s public start/pause/resume/stop/play/delete only accept
   the command and return immediately; the actual file system and audio I/O run
   serially on the Recorder's dedicated worker. Recording or playback main loops

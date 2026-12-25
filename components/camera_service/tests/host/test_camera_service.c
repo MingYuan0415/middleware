@@ -163,6 +163,14 @@ static void put_pixel(uint32_t x, uint32_t y, uint16_t value)
     p[1] = (uint8_t)(value >> 8);
 }
 
+static void _camera_fill_block(uint32_t x, uint32_t y, uint16_t value)
+{
+    put_pixel(x, y, value);
+    put_pixel(x + 1U, y, value);
+    put_pixel(x, y + 1U, value);
+    put_pixel(x + 1U, y + 1U, value);
+}
+
 static void fill_pattern(uint16_t seed)
 {
     for (uint32_t y = 0; y < SRC_H; ++y)
@@ -477,10 +485,17 @@ static void test_crop_borrow_and_sessions(void)
         pthread_cond_wait(&g_cam.cv, &g_cam.mu);
     }
     fill_pattern(0xA55AU);
-    put_pixel(CROP_X, 0U, 0x1111U);
-    put_pixel(CROP_X + 2U * (CAMERA_PREVIEW_WIDTH - 1U), 0U, 0x2222U);
-    put_pixel(CROP_X, 2U * (CAMERA_PREVIEW_HEIGHT - 1U), 0x3333U);
-    put_pixel(CROP_X + 2U * (CAMERA_PREVIEW_WIDTH - 1U), 2U * (CAMERA_PREVIEW_HEIGHT - 1U), 0x4444U);
+    _camera_fill_block(CROP_X, 0U, 0x1111U);
+    _camera_fill_block(CROP_X + 2U * (CAMERA_PREVIEW_WIDTH - 1U), 0U, 0x2222U);
+    _camera_fill_block(CROP_X, 2U * (CAMERA_PREVIEW_HEIGHT - 1U), 0x3333U);
+    _camera_fill_block(CROP_X + 2U * (CAMERA_PREVIEW_WIDTH - 1U), 2U * (CAMERA_PREVIEW_HEIGHT - 1U), 0x4444U);
+    /* Four different samples test channel separation and PPA truncation. */
+    put_pixel(CROP_X + 2U, 0U, 0xF800U);
+    put_pixel(CROP_X + 3U, 0U, 0x07E0U);
+    put_pixel(CROP_X + 2U, 1U, 0x001FU);
+    put_pixel(CROP_X + 3U, 1U, 0xFFFFU);
+    _camera_fill_block(CROP_X + 4U, 0U, 0xFFFFU);
+    _camera_fill_block(CROP_X + 6U, 0U, 0x0000U);
     put_pixel(CROP_X - 1U, 0U, 0xEEEEU);
     g_cam.pending = true;
     pthread_cond_signal(&g_cam.cv);
@@ -493,6 +508,9 @@ static void test_crop_borrow_and_sessions(void)
     const uint16_t *first_ptr = view.pixels;
     uint32_t first_seq = view.sequence;
     assert(view.pixels[0] == 0x1111U);
+    assert(view.pixels[1] == 0x7BEFU);
+    assert(view.pixels[2] == 0xFFFFU);
+    assert(view.pixels[3] == 0x0000U);
     assert(view.pixels[CAMERA_PREVIEW_WIDTH - 1U] == 0x2222U);
     assert(view.pixels[(CAMERA_PREVIEW_HEIGHT - 1U) * CAMERA_PREVIEW_WIDTH] == 0x3333U);
     assert(view.pixels[CAMERA_PREVIEW_HEIGHT * CAMERA_PREVIEW_WIDTH - 1U] == 0x4444U);
@@ -516,7 +534,8 @@ static void test_crop_borrow_and_sessions(void)
     assert(view.pixels[0] == 0x1111U);
     assert(view.pixels[CAMERA_PREVIEW_HEIGHT * CAMERA_PREVIEW_WIDTH - 1U] == 0x4444U);
     wait_acquire(s1, &view);
-    assert(view.pixels != first_ptr && view.sequence != first_seq);
+    /* While one view was borrowed, newer frames replaced the queued view. */
+    assert(view.pixels != first_ptr && view.sequence > first_seq + 1U);
     assert(camera_service_release_preview(s1, &view) == ESP_OK);
     assert(view.pixels == NULL && view.sequence == 0U);
 

@@ -1,14 +1,21 @@
 #include "camera_service.h"
+#ifdef MT_CAMERA_PROBE
+    #include "camera_probe.h"
+#endif
 
 #include <stdbool.h>
 #include <stdlib.h>
+#include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #ifdef ESP_PLATFORM
     #include "esp_heap_caps.h"
+    #include "driver/ppa.h"
 #endif
 #include "bsp_hal.h"
 
+/* One borrowed image, one ready image and a separate scaling destination. */
+#define PREVIEW_SLOTS 3
 #define SRC_WIDTH 1280U
 #define SRC_HEIGHT 960U
 #define CROP_X 320U
@@ -31,19 +38,39 @@ static bool s_stop_requested = false;
 static bool s_worker_exited = true;
 static camera_service_status_t s_status = {CAMERA_SERVICE_UNAVAILABLE, ESP_OK};
 static esp_err_t s_bsp_stop_err = ESP_OK;
-static uint16_t *s_bufs[2] = {NULL, NULL};
-static slot_state_t s_slot_state[2] = {SLOT_FREE, SLOT_FREE};
-static uint32_t s_slot_seq[2] = {0U, 0U};
+static uint16_t *s_bufs[PREVIEW_SLOTS];
+static slot_state_t s_slot_state[PREVIEW_SLOTS];
+static uint32_t s_slot_seq[PREVIEW_SLOTS];
 static uint32_t s_publish_seq = 0U;
 
 static void *_alloc_frame_buf(void)
 {
 #ifdef ESP_PLATFORM
-    return heap_caps_malloc(CAMERA_PREVIEW_WIDTH * CAMERA_PREVIEW_HEIGHT * sizeof(uint16_t),
-                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    /* The entire output must occupy dedicated cache lines for DMA. */
+    return heap_caps_aligned_alloc(128U, CAMERA_PREVIEW_WIDTH * CAMERA_PREVIEW_HEIGHT * sizeof(uint16_t),
+                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 #else
     return malloc(CAMERA_PREVIEW_WIDTH * CAMERA_PREVIEW_HEIGHT * sizeof(uint16_t));
 #endif
+}
+
+static void _camera_free_buffers(uint16_t *buffers[PREVIEW_SLOTS])
+{
+    for (int i = 0; i < PREVIEW_SLOTS; ++i)
+    {
+        free(buffers[i]);
+    }
+}
+
+/* Caller holds s_lock and the producer has not started or has exited. */
+static void _camera_reset_slots(uint16_t *buffers[PREVIEW_SLOTS])
+{
+    for (int i = 0; i < PREVIEW_SLOTS; ++i)
+    {
+        s_bufs[i] = buffers ? buffers[i] : NULL;
+        s_slot_state[i] = SLOT_FREE;
+        s_slot_seq[i] = 0U;
+    }
 }
 
 static void _set_error(esp_err_t err)
@@ -65,19 +92,65 @@ static bool _valid_frame(const bsp_camera_frame_t *frame)
     return needed <= (uint64_t)frame->size;
 }
 
+/* Move green into the upper half so four RGB565 samples can be summed
+ * without carrying between channels. memcpy also handles unaligned rows. */
+#define CAMERA_RGB_LANES 0x07E0F81FU
+
+static inline uint32_t _camera_pair_sum(const uint8_t *src)
+{
+    uint32_t pair;
+    memcpy(&pair, src, sizeof(pair));
+    uint32_t swapped = (pair << 16) | (pair >> 16);
+    return (pair & CAMERA_RGB_LANES) + (swapped & CAMERA_RGB_LANES);
+}
+
 static void _crop_frame(const bsp_camera_frame_t *frame, uint16_t *dst)
 {
-    const uint8_t *base = (const uint8_t *)frame->data;
+    const uint8_t *base = (const uint8_t *)frame->data + CROP_X * 2U;
     for (uint32_t row = 0; row < CAMERA_PREVIEW_HEIGHT; ++row)
     {
-        const uint8_t *src = base + (size_t)(row * 2U) * frame->stride + CROP_X * 2U;
+        const uint8_t *top = base + (size_t)(row * 2U) * frame->stride;
+        const uint8_t *bottom = top + frame->stride;
         for (uint32_t col = 0; col < CAMERA_PREVIEW_WIDTH; ++col)
         {
-            const uint8_t *p = src + (size_t)(col * 2U) * 2U;
-            dst[row * CAMERA_PREVIEW_WIDTH + col] = (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+            uint32_t sum = _camera_pair_sum(top + col * 4U) +
+                           _camera_pair_sum(bottom + col * 4U);
+            uint32_t mean = (sum >> 2) & CAMERA_RGB_LANES;
+            dst[row * CAMERA_PREVIEW_WIDTH + col] = (uint16_t)(mean | (mean >> 16));
         }
     }
 }
+
+#ifdef ESP_PLATFORM
+static esp_err_t _camera_scale(ppa_client_handle_t client, const bsp_camera_frame_t *frame,
+                               uint16_t *dst)
+{
+    const ppa_srm_oper_config_t scale =
+    {
+        .in = {
+            .buffer = frame->data,
+            .pic_w = SRC_WIDTH,
+            .pic_h = SRC_HEIGHT,
+            .block_offset_x = CROP_X,
+            .block_w = CAMERA_PREVIEW_WIDTH * 2U,
+            .block_h = CAMERA_PREVIEW_HEIGHT * 2U,
+            .srm_cm = PPA_SRM_COLOR_MODE_RGB565,
+        },
+        .out = {
+            .buffer = dst,
+            .buffer_size = CAMERA_PREVIEW_WIDTH * CAMERA_PREVIEW_HEIGHT * sizeof(*dst),
+            .pic_w = CAMERA_PREVIEW_WIDTH,
+            .pic_h = CAMERA_PREVIEW_HEIGHT,
+            .srm_cm = PPA_SRM_COLOR_MODE_RGB565,
+        },
+        .scale_x = 0.5f,
+        .scale_y = 0.5f,
+        .mode = PPA_TRANS_MODE_BLOCKING,
+    };
+    /* Finish DMA before releasing the CSI frame or publishing the preview. */
+    return ppa_do_scale_rotate_mirror(client, &scale);
+}
+#endif
 
 static void _worker_main(void *arg)
 {
@@ -100,6 +173,11 @@ static void _worker_main(void *arg)
     }
     taskEXIT_CRITICAL(&s_lock);
 
+#ifdef ESP_PLATFORM
+    ppa_client_handle_t scaler = NULL;
+    const ppa_client_config_t config = {.oper_type = PPA_OPERATION_SRM};
+    bool accelerated = run && ppa_register_client(&config, &scaler) == ESP_OK;
+#endif
     while (run)
     {
         taskENTER_CRITICAL(&s_lock);
@@ -141,7 +219,7 @@ static void _worker_main(void *arg)
         taskENTER_CRITICAL(&s_lock);
         cancel = s_stop_requested;
         int slot = -1;
-        for (int i = 0; i < 2; ++i)
+        for (int i = 0; i < PREVIEW_SLOTS; ++i)
         {
             if (s_slot_state[i] == SLOT_FREE)
             {
@@ -154,7 +232,21 @@ static void _worker_main(void *arg)
 
         if (!cancel && dst != NULL)
         {
-            _crop_frame(&frame, dst);
+            bool scaled = false;
+#ifdef ESP_PLATFORM
+            if (accelerated && frame.stride == SRC_WIDTH * 2U)
+            {
+                scaled = _camera_scale(scaler, &frame, dst) == ESP_OK;
+                accelerated = scaled;
+            }
+#endif
+            if (!scaled)
+            {
+                _crop_frame(&frame, dst);
+            }
+#ifdef MT_CAMERA_PROBE
+            camera_probe_source(frame.data, frame.stride, dst, s_publish_seq + 1U, scaled);
+#endif
         }
 
         esp_err_t rel_err = ops->release_frame(&frame);
@@ -169,7 +261,7 @@ static void _worker_main(void *arg)
             taskENTER_CRITICAL(&s_lock);
             if (!s_stop_requested && s_slot_state[slot] == SLOT_FREE)
             {
-                for (int i = 0; i < 2; ++i)
+                for (int i = 0; i < PREVIEW_SLOTS; ++i)
                 {
                     if (i != slot && s_slot_state[i] == SLOT_READY)
                     {
@@ -183,6 +275,12 @@ static void _worker_main(void *arg)
         }
     }
 
+#ifdef ESP_PLATFORM
+    if (scaler != NULL)
+    {
+        (void)ppa_unregister_client(scaler);
+    }
+#endif
     esp_err_t stop_err = ops->stop();
     taskENTER_CRITICAL(&s_lock);
     s_bsp_stop_err = stop_err;
@@ -230,7 +328,7 @@ esp_err_t camera_service_stop(uint32_t session)
         taskEXIT_CRITICAL(&s_lock);
         return ESP_OK;
     }
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < PREVIEW_SLOTS; ++i)
     {
         if (s_slot_state[i] == SLOT_BORROWED)
         {
@@ -274,19 +372,15 @@ esp_err_t camera_service_stop(uint32_t session)
     }
 
     taskENTER_CRITICAL(&s_lock);
-    uint16_t *buf0 = s_bufs[0];
-    uint16_t *buf1 = s_bufs[1];
-    s_bufs[0] = NULL;
-    s_bufs[1] = NULL;
-    s_slot_state[0] = SLOT_FREE;
-    s_slot_state[1] = SLOT_FREE;
+    uint16_t *buffers[PREVIEW_SLOTS];
+    memcpy(buffers, s_bufs, sizeof(buffers));
+    _camera_reset_slots(NULL);
     s_session = 0U;
     s_status.state = CAMERA_SERVICE_IDLE;
     s_status.error = ESP_OK;
     taskEXIT_CRITICAL(&s_lock);
 
-    free(buf0);
-    free(buf1);
+    _camera_free_buffers(buffers);
     return ESP_OK;
 }
 
@@ -351,21 +445,22 @@ esp_err_t camera_service_start(uint32_t *session)
         return ESP_ERR_NOT_FOUND;
     }
 
-    uint16_t *buf0 = (uint16_t *)_alloc_frame_buf();
-    uint16_t *buf1 = (uint16_t *)_alloc_frame_buf();
-    if (buf0 == NULL || buf1 == NULL)
+    uint16_t *buffers[PREVIEW_SLOTS] = {0};
+    for (int i = 0; i < PREVIEW_SLOTS; ++i)
     {
-        free(buf0);
-        free(buf1);
-        return ESP_ERR_NO_MEM;
+        buffers[i] = _alloc_frame_buf();
+        if (buffers[i] == NULL)
+        {
+            _camera_free_buffers(buffers);
+            return ESP_ERR_NO_MEM;
+        }
     }
 
     taskENTER_CRITICAL(&s_lock);
     if (s_session != 0U)
     {
         taskEXIT_CRITICAL(&s_lock);
-        free(buf0);
-        free(buf1);
+        _camera_free_buffers(buffers);
         return ESP_ERR_INVALID_STATE;
     }
     ++s_generation;
@@ -373,12 +468,7 @@ esp_err_t camera_service_start(uint32_t *session)
     {
         ++s_generation;
     }
-    s_bufs[0] = buf0;
-    s_bufs[1] = buf1;
-    s_slot_state[0] = SLOT_FREE;
-    s_slot_state[1] = SLOT_FREE;
-    s_slot_seq[0] = 0U;
-    s_slot_seq[1] = 0U;
+    _camera_reset_slots(buffers);
     s_session = s_generation;
     uint32_t new_session = s_session;
     s_stop_requested = false;
@@ -391,16 +481,12 @@ esp_err_t camera_service_start(uint32_t *session)
     if (xTaskCreatePinnedToCore(_worker_main, "camera_service", 6144, NULL, 4, NULL, 0) != pdPASS)
     {
         taskENTER_CRITICAL(&s_lock);
-        s_bufs[0] = NULL;
-        s_bufs[1] = NULL;
-        s_slot_state[0] = SLOT_FREE;
-        s_slot_state[1] = SLOT_FREE;
+        _camera_reset_slots(NULL);
         s_session = 0U;
         s_worker_exited = true;
         s_status.state = CAMERA_SERVICE_IDLE;
         taskEXIT_CRITICAL(&s_lock);
-        free(buf0);
-        free(buf1);
+        _camera_free_buffers(buffers);
         return ESP_ERR_NO_MEM;
     }
     *session = new_session;
@@ -444,7 +530,7 @@ esp_err_t camera_service_acquire_preview(uint32_t session, camera_preview_t *vie
 
     int borrowed = -1;
     int best = -1;
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < PREVIEW_SLOTS; ++i)
     {
         if (s_slot_state[i] == SLOT_BORROWED)
         {
@@ -499,7 +585,7 @@ esp_err_t camera_service_release_preview(uint32_t session, camera_preview_t *vie
         taskEXIT_CRITICAL(&s_lock);
         return ESP_ERR_INVALID_STATE;
     }
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < PREVIEW_SLOTS; ++i)
     {
         if (s_slot_state[i] == SLOT_BORROWED && s_bufs[i] == view->pixels &&
                 s_slot_seq[i] == view->sequence)

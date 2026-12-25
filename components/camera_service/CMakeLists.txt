@@ -7,5 +7,5 @@ endif()
 idf_component_register(
     SRCS "src/camera_service.c"
     INCLUDE_DIRS "include"
-    PRIV_REQUIRES bsp freertos heap
+    PRIV_REQUIRES bsp freertos heap esp_driver_ppa
 )

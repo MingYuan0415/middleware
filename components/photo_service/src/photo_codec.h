@@ -26,8 +26,9 @@ esp_err_t photo_codec_encode(const uint16_t *pixels, uint8_t **data,
  * @brief Decode a PNG or baseline JPEG into a fitted RGB565 image.
  *
  * PNG alpha is composited on black. The output preserves aspect ratio, fits
- * within the given maximum bounds, and is downsampled with nearest sampling
- * without upscaling.
+ * within the given maximum bounds without upscaling. Non-interlaced opaque
+ * 8-bit RGB PNGs at an exact 2:1 reduction average quantized RGB565 channels
+ * per 2x2 block; other reductions use nearest sampling.
  *
  * @param data points to the encoded image bytes.
  * @param size is the encoded byte count.
