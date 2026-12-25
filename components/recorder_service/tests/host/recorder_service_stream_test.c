@@ -319,6 +319,7 @@ static void _quick_restart(const recorder_service_target_t *target, bool next_pl
     assert(host_caps_task_count() == s_base_caps + 1U);
     _stop_blocked(false);
     _reaped(owners + 1U);
+    assert(!recorder_service_is_busy());
 }
 
 static void _is_busy_covers_active_session(const recorder_service_target_t *target)

@@ -1044,6 +1044,9 @@ static void _recorder_finish(bool failed, esp_err_t error, bool medium_eio)
         s_recorder.snapshot.playback_position_ms =
             s_recorder.snapshot.playback_duration_ms;
     }
+    /* The stream has acknowledged STOP and released its file. A stale request
+     * would keep power management busy until another stream starts. */
+    s_recorder.stop_requested = false;
     s_recorder.snapshot.last_error = final_error;
     ++s_recorder.snapshot.generation;
     atomic_store_explicit(&s_recorder.task_running, false,
