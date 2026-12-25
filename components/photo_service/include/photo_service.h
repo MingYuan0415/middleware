@@ -1,0 +1,70 @@
+#ifndef __PHOTO_SERVICE_H__
+#define __PHOTO_SERVICE_H__
+
+#include <stdint.h>
+#include "esp_err.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define PHOTO_NAME_BYTES 256U
+#define PHOTO_CAPTURE_WIDTH 320U
+#define PHOTO_CAPTURE_HEIGHT 480U
+
+typedef struct photo_job photo_job_t;
+
+/** @brief File metadata sorted by decreasing modification time, then decreasing name. */
+typedef struct photo_entry
+{
+    const char *name;
+    int64_t modified;
+} photo_entry_t;
+
+/** @brief Immutable job result. All referenced storage belongs to the job. */
+typedef struct photo_result
+{
+    esp_err_t error;
+    uint32_t generation;
+    uint32_t revision;
+    const photo_entry_t *entries;
+    uint32_t count;
+    char name[PHOTO_NAME_BYTES];
+    uint16_t width;
+    uint16_t height;
+    const uint16_t *pixels;
+} photo_result_t;
+
+/** @brief Return the current SD mount generation, or zero when unavailable. */
+uint32_t photo_service_generation(void);
+
+/** @brief Return the current SD content revision without performing I/O. */
+uint32_t photo_service_revision(void);
+
+/** @brief Copy a 320x480 RGB565 preview for asynchronous PNG publication.
+ * The caller supplies an empty job slot. ESP_ERR_TIMEOUT means another job is busy.
+ * A successful result includes the published name and volume version.
+ */
+esp_err_t photo_service_save(photo_job_t **job, const uint16_t *pixels);
+
+/** @brief Start a DCIM metadata scan. An empty album yields count zero. */
+esp_err_t photo_service_index(photo_job_t **job);
+
+/** @brief Load an exact indexed name, fitting the image inside the requested bounds.
+ * The expected volume version is checked before and after the read. As with save
+ * and index, pass an empty job slot and retry ESP_ERR_TIMEOUT after the active job.
+ */
+esp_err_t photo_service_load(photo_job_t **job, const char *name,
+                             uint32_t generation, uint32_t revision,
+                             uint16_t max_width, uint16_t max_height);
+
+/** @brief Return NULL while pending. Completed results are valid until release. */
+const photo_result_t *photo_service_poll(const photo_job_t *job);
+
+/** @brief Drop the caller reference and clear the slot. Accepted saves still finish. */
+void photo_service_release(photo_job_t **job);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* __PHOTO_SERVICE_H__ */

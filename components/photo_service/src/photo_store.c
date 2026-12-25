@@ -15,11 +15,16 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#ifdef ESP_PLATFORM
+    #include "esp_heap_caps.h"
+#endif
+
 #define PHOTO_DIR_BYTES 80U
-#define PHOTO_PATH_BYTES (PHOTO_DIR_BYTES + PHOTO_NAME_BYTES)
+#define PHOTO_PATH_BYTES (PHOTO_DIR_BYTES + PHOTO_NAME_BYTES + 1U)
 #define PHOTO_MAX_FILE_BYTES (4U * 1024U * 1024U)
 #define PHOTO_RETRY_MAX 64U
 #define PHOTO_CAPTURE_MAX 99999U
+#define PHOTO_INDEX_BATCH 16U
 
 static bool _photo_image_extension(const char *name)
 {
@@ -36,18 +41,60 @@ static bool _photo_visible_image_name(const char *name)
            strlen(name) < PHOTO_NAME_BYTES && _photo_image_extension(name);
 }
 
-static bool _photo_entry_regular(const char *dir_path, const struct dirent *entry)
+static void *_photo_alloc(size_t bytes)
 {
 #ifdef ESP_PLATFORM
-    (void)dir_path;
-    return entry->d_type == DT_REG;
+    void *ptr = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (ptr == NULL)
+    {
+        ptr = heap_caps_malloc(bytes, MALLOC_CAP_8BIT);
+    }
+    return ptr;
 #else
-    char path[PHOTO_PATH_BYTES];
-    struct stat info;
-    const int length = snprintf(path, sizeof(path), "%s/%s", dir_path, entry->d_name);
-    return length >= 0 && (size_t)length < sizeof(path) &&
-           lstat(path, &info) == 0 && S_ISREG(info.st_mode);
+    return malloc(bytes);
 #endif
+}
+
+static char *_photo_strdup(const char *text)
+{
+    const size_t bytes = strlen(text) + 1U;
+    char *copy = _photo_alloc(bytes);
+    if (copy != NULL)
+    {
+        memcpy(copy, text, bytes);
+    }
+    return copy;
+}
+
+static photo_entry_t *_photo_entries_resize(photo_entry_t *old,
+        uint32_t old_count, uint32_t new_capacity)
+{
+    photo_entry_t *grown = _photo_alloc((size_t)new_capacity * sizeof(*grown));
+    if (grown == NULL)
+    {
+        return NULL;
+    }
+    if (old_count > 0U)
+    {
+        memcpy(grown, old, (size_t)old_count * sizeof(*grown));
+    }
+    free(old);
+    return grown;
+}
+
+static int _photo_entry_compare(const void *left, const void *right)
+{
+    const photo_entry_t *a = (const photo_entry_t *)left;
+    const photo_entry_t *b = (const photo_entry_t *)right;
+    if (a->modified > b->modified)
+    {
+        return -1;
+    }
+    if (a->modified < b->modified)
+    {
+        return 1;
+    }
+    return strcmp(b->name, a->name);
 }
 
 static bool _photo_capture_number(const char *name, unsigned int *number)
@@ -77,7 +124,7 @@ static esp_err_t _photo_errno_error(
     {
         (void)sd_storage_service_usage_report_fault(usage, ESP_FAIL);
     }
-    return system_error == ENOSPC ? ESP_ERR_NO_MEM : ESP_FAIL;
+    return system_error == ENOSPC ? ESP_ERR_INVALID_SIZE : ESP_FAIL;
 }
 
 static bool _photo_path(char *out, size_t bytes, const char *dir,
@@ -129,13 +176,41 @@ static esp_err_t _photo_check_mount(const sd_storage_service_usage_t *usage,
     return ESP_OK;
 }
 
-esp_err_t photo_store_save(const sd_storage_service_usage_t *usage,
-                           const uint8_t *data, size_t size)
+static int _photo_entry_stat(const char *dir_path, const struct dirent *entry,
+                             struct stat *info)
 {
-    if (data == NULL || size == 0U)
+#ifdef ESP_PLATFORM
+    if (entry->d_type != DT_REG)
+    {
+        return 1;
+    }
+#endif
+    char path[PHOTO_PATH_BYTES];
+    if (!_photo_path(path, sizeof(path), dir_path, entry->d_name))
+    {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+#ifdef ESP_PLATFORM
+    if (stat(path, info) != 0)
+#else
+    if (lstat(path, info) != 0)
+#endif
+    {
+        return errno == ENOENT ? 1 : -1;
+    }
+    return S_ISREG(info->st_mode) ? 0 : 1;
+}
+
+esp_err_t photo_store_save(const sd_storage_service_usage_t *usage,
+                           const uint8_t *data, size_t size,
+                           char name[PHOTO_NAME_BYTES])
+{
+    if (data == NULL || size == 0U || name == NULL)
     {
         return ESP_ERR_INVALID_ARG;
     }
+    name[0] = '\0';
     char dir_path[PHOTO_DIR_BYTES];
     esp_err_t err = _photo_check_mount(usage, dir_path, sizeof(dir_path));
     if (err != ESP_OK)
@@ -191,10 +266,11 @@ esp_err_t photo_store_save(const sd_storage_service_usage_t *usage,
 
     char final_path[PHOTO_PATH_BYTES] = {0};
     char tmp_path[PHOTO_PATH_BYTES] = {0};
+    char published_name[24] = {0};
     int fd = -1;
     bool temp_created = false;
     unsigned int attempt = 0U;
-    err = ESP_ERR_NO_MEM;
+    err = ESP_ERR_INVALID_SIZE;
     for (unsigned int i = 0U; i < PHOTO_CAPTURE_MAX && attempt < PHOTO_RETRY_MAX; ++i)
     {
         const unsigned int candidate = (highest + i) % PHOTO_CAPTURE_MAX + 1U;
@@ -202,13 +278,14 @@ esp_err_t photo_store_save(const sd_storage_service_usage_t *usage,
         {
             continue;
         }
-        char name[24];
-        snprintf(name, sizeof(name), "IMG%05u.PNG", candidate);
+        snprintf(published_name, sizeof(published_name), "IMG%05u.PNG",
+                 candidate);
         char tmp_name[24];
         snprintf(tmp_name, sizeof(tmp_name), "IMG%05u_%u.TMP",
                  candidate, attempt);
         ++attempt;
-        if (!_photo_path(final_path, sizeof(final_path), dir_path, name) ||
+        if (!_photo_path(final_path, sizeof(final_path), dir_path,
+                         published_name) ||
                 !_photo_path(tmp_path, sizeof(tmp_path), dir_path, tmp_name))
         {
             err = ESP_ERR_INVALID_SIZE;
@@ -295,24 +372,21 @@ exit:
         if (err == ESP_OK)
         {
             (void)sd_storage_service_usage_report_success(usage);
+            _photo_copy_name(name, published_name);
         }
     }
     return err;
 }
 
-esp_err_t photo_store_read(const sd_storage_service_usage_t *usage,
-                           const char *cursor, int direction,
-                           char name[PHOTO_NAME_BYTES], uint32_t *count,
-                           uint8_t **data, size_t *size)
+esp_err_t photo_store_index(const sd_storage_service_usage_t *usage,
+                            photo_entry_t **entries, uint32_t *count)
 {
-    if (name == NULL || count == NULL || data == NULL || size == NULL)
+    if (entries == NULL || count == NULL)
     {
         return ESP_ERR_INVALID_ARG;
     }
-    name[0] = '\0';
+    *entries = NULL;
     *count = 0U;
-    *data = NULL;
-    *size = 0U;
 
     char dir_path[PHOTO_DIR_BYTES];
     esp_err_t err = _photo_check_mount(usage, dir_path, sizeof(dir_path));
@@ -324,69 +398,116 @@ esp_err_t photo_store_read(const sd_storage_service_usage_t *usage,
     if (directory == NULL)
     {
         const int saved = errno;
-        return saved == ENOENT || saved == ENOTDIR ?
-               ESP_ERR_NOT_FOUND : _photo_errno_error(usage, saved);
+        if (saved == ENOENT || saved == ENOTDIR)
+        {
+            return ESP_OK;
+        }
+        return _photo_errno_error(usage, saved);
     }
 
-    char fallback[PHOTO_NAME_BYTES] = {0};
-    char best[PHOTO_NAME_BYTES] = {0};
+    photo_entry_t *items = NULL;
+    uint32_t capacity = 0U;
     uint32_t total = 0U;
-    bool has_best = false;
-    int scan_errno = 0;
-    const bool has_cursor = cursor != NULL && cursor[0] != '\0';
-    const bool higher_first = has_cursor && direction < 0;
-
+    err = ESP_OK;
     for (;;)
     {
         errno = 0;
         struct dirent *entry = readdir(directory);
         if (entry == NULL)
         {
-            scan_errno = errno;
+            if (errno != 0)
+            {
+                err = _photo_errno_error(usage, errno);
+            }
             break;
         }
-        if (!_photo_visible_image_name(entry->d_name) ||
-                !_photo_entry_regular(dir_path, entry))
+        if (!_photo_visible_image_name(entry->d_name))
         {
             continue;
         }
-        ++total;
-        if (total == 1U ||
-                (higher_first ? strcmp(entry->d_name, fallback) < 0 :
-                 strcmp(entry->d_name, fallback) > 0))
+        struct stat info;
+        const int status = _photo_entry_stat(dir_path, entry, &info);
+        if (status > 0)
         {
-            _photo_copy_name(fallback, entry->d_name);
+            continue;
         }
-        if (has_cursor)
+        if (status < 0)
         {
-            const int cmp = strcmp(entry->d_name, cursor);
-            if ((direction == 0 && cmp == 0) ||
-                    (direction > 0 && cmp < 0 &&
-                     (!has_best || strcmp(entry->d_name, best) > 0)) ||
-                    (direction < 0 && cmp > 0 &&
-                     (!has_best || strcmp(entry->d_name, best) < 0)))
+            err = _photo_errno_error(usage, errno);
+            break;
+        }
+        if (total == capacity)
+        {
+            const size_t next = capacity == 0U ? PHOTO_INDEX_BATCH : (size_t)capacity * 2U;
+            if (next <= capacity || next > UINT32_MAX / sizeof(photo_entry_t))
             {
-                _photo_copy_name(best, entry->d_name);
-                has_best = true;
+                err = ESP_ERR_NO_MEM;
+                break;
             }
+            photo_entry_t *grown = _photo_entries_resize(items, total, next);
+            if (grown == NULL)
+            {
+                err = ESP_ERR_NO_MEM;
+                break;
+            }
+            items = grown;
+            capacity = next;
         }
+        char *copy = _photo_strdup(entry->d_name);
+        if (copy == NULL)
+        {
+            err = ESP_ERR_NO_MEM;
+            break;
+        }
+        items[total].name = copy;
+        items[total].modified = (int64_t)info.st_mtime;
+        ++total;
     }
-    if (closedir(directory) != 0 && scan_errno == 0)
+    if (closedir(directory) != 0 && err == ESP_OK)
     {
-        scan_errno = errno;
+        err = _photo_errno_error(usage, errno);
     }
-    if (scan_errno != 0)
+    if (err != ESP_OK)
     {
-        return _photo_errno_error(usage, scan_errno);
+        goto exit;
     }
+    if (total > 1U)
+    {
+        qsort(items, total, sizeof(*items), _photo_entry_compare);
+    }
+    (void)sd_storage_service_usage_report_success(usage);
+    *entries = items;
     *count = total;
-    if (total == 0U)
+    items = NULL;
+
+exit:
+    if (items != NULL)
     {
-        return ESP_ERR_NOT_FOUND;
+        photo_store_free(items, total);
+    }
+    return err;
+}
+
+esp_err_t photo_store_read(const sd_storage_service_usage_t *usage,
+                           const char *name, uint8_t **data, size_t *size)
+{
+    if (name == NULL || data == NULL || size == NULL)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *data = NULL;
+    *size = 0U;
+    if (!_photo_visible_image_name(name))
+    {
+        return ESP_ERR_INVALID_ARG;
     }
 
-    _photo_copy_name(name, has_best ? best : fallback);
-
+    char dir_path[PHOTO_DIR_BYTES];
+    esp_err_t err = _photo_check_mount(usage, dir_path, sizeof(dir_path));
+    if (err != ESP_OK)
+    {
+        return err;
+    }
     char full_path[PHOTO_PATH_BYTES];
     if (!_photo_path(full_path, sizeof(full_path), dir_path, name))
     {
@@ -397,13 +518,18 @@ esp_err_t photo_store_read(const sd_storage_service_usage_t *usage,
 #else
     int fd = open(full_path, O_RDONLY);
 #endif
-    uint8_t *buffer = NULL;
-    size_t file_size = 0U;
     if (fd < 0)
     {
-        return _photo_errno_error(usage, errno);
+        const int saved = errno;
+        if (saved == ENOENT || saved == ENOTDIR)
+        {
+            return ESP_ERR_NOT_FOUND;
+        }
+        return _photo_errno_error(usage, saved);
     }
 
+    uint8_t *buffer = NULL;
+    size_t file_size = 0U;
     struct stat info;
     if (fstat(fd, &info) != 0)
     {
@@ -421,7 +547,7 @@ esp_err_t photo_store_read(const sd_storage_service_usage_t *usage,
         goto exit;
     }
     file_size = (size_t)info.st_size;
-    buffer = malloc(file_size);
+    buffer = _photo_alloc(file_size);
     if (buffer == NULL)
     {
         err = ESP_ERR_NO_MEM;
@@ -459,4 +585,17 @@ exit:
     *size = file_size;
     (void)sd_storage_service_usage_report_success(usage);
     return ESP_OK;
+}
+
+void photo_store_free(const photo_entry_t *entries, uint32_t count)
+{
+    if (entries == NULL)
+    {
+        return;
+    }
+    for (uint32_t i = 0U; i < count; ++i)
+    {
+        free((void *)entries[i].name);
+    }
+    free((void *)entries);
 }

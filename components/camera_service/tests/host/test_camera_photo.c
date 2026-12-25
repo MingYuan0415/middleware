@@ -15,7 +15,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#include "camera_photo.h"
+#include "photo_service.h"
 #include "camera_service.h"
 #include "freertos/task.h"
 #include "photo_codec.h"
@@ -98,10 +98,10 @@ static void _photo_run_pending_task(void)
     fn(arg);
 }
 
-static const camera_photo_result_t *_photo_finish_job(camera_photo_t **job)
+static const photo_result_t *_photo_finish_job(photo_job_t **job)
 {
     _photo_run_pending_task();
-    const camera_photo_result_t *result = camera_photo_poll(*job);
+    const photo_result_t *result = photo_service_poll(*job);
     assert(result != NULL);
     return result;
 }
@@ -204,7 +204,7 @@ static void _photo_mount_fresh(const char **out_root)
     ++s_root_count;
     const sd_storage_service_config_t config = {dir, 16, 0U};
     assert(sd_storage_service_init(&config) == ESP_OK);
-    assert(camera_photo_generation() > 0U);
+    assert(photo_service_generation() > 0U);
     *out_root = s_roots[s_root_count - 1U];
 }
 
@@ -242,28 +242,28 @@ static void _photo_remove_tree(const char *path)
 static void test_no_card_and_arguments(void)
 {
     static const uint16_t pixels[PIXEL_COUNT];
-    camera_photo_t *job = NULL;
+    photo_job_t *job = NULL;
 
     assert(sd_storage_service_deinit() == ESP_OK);
     assert(!sd_storage_service_is_mounted());
-    assert(camera_photo_generation() == 0U);
-    assert(camera_photo_save(&job, pixels) == ESP_ERR_INVALID_STATE);
+    assert(photo_service_generation() == 0U);
+    assert(photo_service_save(&job, pixels) == ESP_ERR_INVALID_STATE);
     assert(job == NULL);
-    assert(camera_photo_load(&job, NULL, 0) == ESP_ERR_INVALID_STATE);
+    assert(photo_service_index(&job) == ESP_ERR_INVALID_STATE);
     assert(job == NULL);
 
-    assert(camera_photo_save(NULL, pixels) == ESP_ERR_INVALID_ARG);
-    assert(camera_photo_save(&job, NULL) == ESP_ERR_INVALID_ARG);
-    assert(camera_photo_load(NULL, NULL, 0) == ESP_ERR_INVALID_ARG);
-    assert(camera_photo_load(&job, "", 2) == ESP_ERR_INVALID_ARG);
+    assert(photo_service_save(NULL, pixels) == ESP_ERR_INVALID_ARG);
+    assert(photo_service_save(&job, NULL) == ESP_ERR_INVALID_ARG);
+    assert(photo_service_index(NULL) == ESP_ERR_INVALID_ARG);
+    assert(photo_service_load(&job, "", 0, 0, 120, 120) == ESP_ERR_INVALID_ARG);
     char long_cursor[257];
     memset(long_cursor, 'a', sizeof(long_cursor) - 1U);
     long_cursor[sizeof(long_cursor) - 1U] = '\0';
-    assert(camera_photo_load(&job, long_cursor, 1) == ESP_ERR_INVALID_ARG);
+    assert(photo_service_load(&job, long_cursor, 0, 0, 120, 120) == ESP_ERR_INVALID_ARG);
     assert(job == NULL);
-    assert(camera_photo_poll(NULL) == NULL);
-    camera_photo_release(NULL);
-    camera_photo_release(&job);
+    assert(photo_service_poll(NULL) == NULL);
+    photo_service_release(NULL);
+    photo_service_release(&job);
 }
 
 static void _photo_fill_preview(uint16_t *pixels)
@@ -284,45 +284,57 @@ static void test_save_roundtrip_and_inflight_lease(void)
     _photo_fill_preview(pixels);
     memcpy(expected, pixels, PIXEL_COUNT * sizeof(*pixels));
 
-    const uint32_t generation = camera_photo_generation();
+    const uint32_t generation = photo_service_generation();
     const uint32_t revision = sd_storage_service_content_revision();
-    camera_photo_t *job = NULL;
-    assert(camera_photo_save(&job, pixels) == ESP_OK);
+    photo_job_t *job = NULL;
+    assert(photo_service_save(&job, pixels) == ESP_OK);
     memset(pixels, 0xA5, PIXEL_COUNT * sizeof(*pixels));
 
     sd_storage_service_snapshot_t snap = _photo_snapshot();
     assert(snap.session_users == 1U && snap.access_users == 0U);
-    assert(camera_photo_poll(job) == NULL);
-    camera_photo_t *other = NULL;
-    assert(camera_photo_save(&other, pixels) == ESP_ERR_TIMEOUT);
-    assert(camera_photo_load(&other, NULL, 0) == ESP_ERR_TIMEOUT);
+    assert(photo_service_poll(job) == NULL);
+    photo_job_t *other = NULL;
+    assert(photo_service_save(&other, pixels) == ESP_ERR_TIMEOUT);
+    assert(photo_service_index(&other) == ESP_ERR_TIMEOUT);
     assert(other == NULL);
-    assert(camera_photo_save(&job, pixels) == ESP_ERR_INVALID_STATE);
+    assert(photo_service_save(&job, pixels) == ESP_ERR_INVALID_STATE);
     assert(sd_storage_service_unmount(generation) == ESP_ERR_INVALID_STATE);
     assert(sd_storage_service_format(NULL, generation) == ESP_ERR_INVALID_STATE);
 
-    const camera_photo_result_t *result = _photo_finish_job(&job);
+    const photo_result_t *result = _photo_finish_job(&job);
     assert(result->error == ESP_OK && result->pixels == NULL);
     assert(result->generation == generation);
+    assert(result->revision == revision + 1U);
+    assert(strcmp(result->name, "IMG00001.PNG") == 0);
     snap = _photo_snapshot();
     assert(snap.session_users == 0U && snap.access_users == 0U);
     assert(snap.revision == revision + 1U);
-    camera_photo_release(&job);
+    photo_service_release(&job);
     assert(job == NULL);
 
-    assert(camera_photo_load(&job, NULL, 0) == ESP_OK);
+    assert(photo_service_load(&job, "IMG00001.PNG", generation, revision, 320, 480) ==
+           ESP_ERR_INVALID_STATE);
+    assert(photo_service_load(&job, "IMG00001.PNG", generation, revision + 1U, 320, 480) == ESP_OK);
     snap = _photo_snapshot();
     assert(snap.access_users == 1U && snap.session_users == 0U);
     assert(sd_storage_service_unmount(generation) == ESP_ERR_INVALID_STATE);
     result = _photo_finish_job(&job);
     assert(result->error == ESP_OK);
-    assert(strcmp(result->name, "IMG00001.PNG") == 0 && result->count == 1U);
+    assert(strcmp(result->name, "IMG00001.PNG") == 0);
     assert(result->width == CAMERA_PREVIEW_WIDTH && result->height == CAMERA_PREVIEW_HEIGHT);
     assert(result->pixels != NULL);
     assert(memcmp(result->pixels, expected, PIXEL_COUNT * sizeof(*expected)) == 0);
     assert(sd_storage_service_content_revision() == revision + 1U);
-    camera_photo_release(&job);
+    photo_service_release(&job);
     assert(_photo_snapshot().access_users == 0U);
+    assert(photo_service_load(&job, "IMG00001.PNG", generation, revision + 1U, 368, 448) == ESP_OK);
+    result = _photo_finish_job(&job);
+    assert(result->error == ESP_OK && result->width == 298 && result->height == 448);
+    photo_service_release(&job);
+    assert(photo_service_load(&job, "IMG00001.PNG", generation, revision + 1U, 96, 96) == ESP_OK);
+    result = _photo_finish_job(&job);
+    assert(result->error == ESP_OK && result->width == 64 && result->height == 96);
+    photo_service_release(&job);
     free(pixels);
     free(expected);
     (void)root;
@@ -335,23 +347,23 @@ static void test_pending_release_and_unmount(void)
     uint16_t *pixels = malloc(PIXEL_COUNT * sizeof(*pixels));
     assert(pixels != NULL);
     _photo_fill_preview(pixels);
-    const uint32_t generation = camera_photo_generation();
+    const uint32_t generation = photo_service_generation();
 
-    camera_photo_t *job = NULL;
-    assert(camera_photo_save(&job, pixels) == ESP_OK);
-    camera_photo_release(&job);
+    photo_job_t *job = NULL;
+    assert(photo_service_save(&job, pixels) == ESP_OK);
+    photo_service_release(&job);
     assert(job == NULL);
     assert(_photo_snapshot().session_users == 1U);
-    assert(camera_photo_generation() == generation);
+    assert(photo_service_generation() == generation);
 
-    camera_photo_t *other = NULL;
-    assert(camera_photo_load(&other, NULL, 0) == ESP_ERR_TIMEOUT);
+    photo_job_t *other = NULL;
+    assert(photo_service_index(&other) == ESP_ERR_TIMEOUT);
     assert(other == NULL);
     _photo_run_pending_task();
     assert(_photo_snapshot().session_users == 0U);
-    assert(camera_photo_generation() == generation);
+    assert(photo_service_generation() == generation);
     assert(sd_storage_service_unmount(generation) == ESP_OK);
-    assert(camera_photo_generation() == 0U && !s_card_mounted);
+    assert(photo_service_generation() == 0U && !s_card_mounted);
     free(pixels);
 }
 
@@ -361,19 +373,19 @@ static void test_launch_failure_rollback(void)
     _photo_mount_fresh(&root);
     uint16_t *pixels = calloc(PIXEL_COUNT, sizeof(*pixels));
     assert(pixels != NULL);
-    camera_photo_t *job = NULL;
+    photo_job_t *job = NULL;
 
     s_fail_task = true;
-    assert(camera_photo_save(&job, pixels) == ESP_ERR_NO_MEM);
+    assert(photo_service_save(&job, pixels) == ESP_ERR_NO_MEM);
     assert(job == NULL && !s_has_pending);
-    assert(camera_photo_load(&job, NULL, 0) == ESP_ERR_NO_MEM);
+    assert(photo_service_index(&job) == ESP_ERR_NO_MEM);
     assert(job == NULL && !s_has_pending);
     sd_storage_service_snapshot_t snap = _photo_snapshot();
     assert(snap.session_users == 0U && snap.access_users == 0U);
 
     s_fail_task = false;
-    assert(camera_photo_save(&job, pixels) == ESP_OK);
-    camera_photo_release(&job);
+    assert(photo_service_save(&job, pixels) == ESP_OK);
+    photo_service_release(&job);
     _photo_run_pending_task();
     snap = _photo_snapshot();
     assert(snap.session_users == 0U && snap.access_users == 0U);
@@ -388,23 +400,7 @@ static sd_storage_service_usage_t _photo_acquire_usage(void)
     return usage;
 }
 
-static void _photo_assert_store_pick(sd_storage_service_usage_t *usage,
-                                     const char *cursor, int direction,
-                                     const char *expected_name, uint32_t expected_count)
-{
-    char name[PHOTO_NAME_BYTES];
-    uint32_t count = 0U;
-    uint8_t *data = NULL;
-    size_t size = 0U;
-    assert(photo_store_read(usage, cursor, direction, name, &count,
-                            &data, &size) == ESP_OK);
-    assert(strcmp(name, expected_name) == 0 && count == expected_count);
-    assert(data != NULL && size == strlen(expected_name) + 1U);
-    assert(memcmp(data, expected_name, size) == 0);
-    free(data);
-}
-
-static void test_store_filters_wrap_and_generation(void)
+static void test_store_order_filters_and_generation(void)
 {
     const char *root = NULL;
     _photo_mount_fresh(&root);
@@ -415,22 +411,22 @@ static void test_store_filters_wrap_and_generation(void)
     assert(symlink("target_dir", dcim) == 0);
 
     sd_storage_service_usage_t usage = _photo_acquire_usage();
-    char name[PHOTO_NAME_BYTES] = "preset";
+    char name[PHOTO_NAME_BYTES];
+    photo_entry_t *entries = NULL;
     uint32_t count = 99U;
     uint8_t *data = NULL;
-    size_t size = 99U;
-    assert(photo_store_read(&usage, NULL, 0, name, &count, &data, &size) == ESP_FAIL);
-    assert(name[0] == '\0' && count == 0U && data == NULL && size == 0U);
+    size_t size = 0U;
+    assert(photo_store_index(&usage, &entries, &count) == ESP_FAIL);
+    assert(entries == NULL && count == 0U);
     assert(unlink(dcim) == 0);
-
-    assert(photo_store_read(&usage, NULL, 0, name, &count, &data, &size) == ESP_ERR_NOT_FOUND);
+    assert(photo_store_index(&usage, &entries, &count) == ESP_OK && count == 0U);
     _photo_make_subdir(dcim);
-    assert(photo_store_read(&usage, NULL, 0, name, &count, &data, &size) == ESP_ERR_NOT_FOUND);
+    assert(photo_store_index(&usage, &entries, &count) == ESP_OK && count == 0U);
 
     sd_storage_service_usage_t stale = usage;
     stale.generation += 1U;
-    assert(photo_store_read(&stale, NULL, 0, name, &count, &data, &size) == ESP_ERR_INVALID_STATE);
-    assert(photo_store_save(&stale, (const uint8_t *)"x", 1U) == ESP_ERR_INVALID_STATE);
+    assert(photo_store_index(&stale, &entries, &count) == ESP_ERR_INVALID_STATE);
+    assert(photo_store_save(&stale, (const uint8_t *)"x", 1U, name) == ESP_ERR_INVALID_STATE);
 
     const char *names[] = {"IMG00001.PNG", "IMG00002.PNG", "b.jpg", "c.JPEG"};
     for (size_t i = 0U; i < sizeof(names) / sizeof(names[0]); ++i)
@@ -438,6 +434,8 @@ static void test_store_filters_wrap_and_generation(void)
         char file_path[200];
         _photo_join_path(file_path, sizeof(file_path), dcim, names[i]);
         _photo_write_bytes(file_path, names[i], strlen(names[i]) + 1U);
+        struct timespec times[2] = {{.tv_sec = 100}, {.tv_sec = i == 0U ? 200 : 100}};
+        assert(utimensat(AT_FDCWD, file_path, times, 0) == 0);
     }
     _photo_join_path(path, sizeof(path), dcim, "notes.txt");
     _photo_write_bytes(path, "text", 5U);
@@ -452,34 +450,70 @@ static void test_store_filters_wrap_and_generation(void)
     _photo_join_path(path, sizeof(path), dcim, "link.png");
     assert(symlink("c.JPEG", path) == 0);
 
-    _photo_assert_store_pick(&usage, NULL, 0, "c.JPEG", 4U);
-    _photo_assert_store_pick(&usage, "c.JPEG", 1, "b.jpg", 4U);
-    _photo_assert_store_pick(&usage, "b.jpg", 1, "IMG00002.PNG", 4U);
-    _photo_assert_store_pick(&usage, "IMG00002.PNG", 1, "IMG00001.PNG", 4U);
-    _photo_assert_store_pick(&usage, "IMG00001.PNG", 1, "c.JPEG", 4U);
-    _photo_assert_store_pick(&usage, "c.JPEG", -1, "IMG00001.PNG", 4U);
-    _photo_assert_store_pick(&usage, "IMG00001.PNG", -1, "IMG00002.PNG", 4U);
+    assert(photo_store_index(&usage, &entries, &count) == ESP_OK && count == 4U);
+    const char *order[] = {"IMG00001.PNG", "c.JPEG", "b.jpg", "IMG00002.PNG"};
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        assert(strcmp(entries[i].name, order[i]) == 0);
+        assert(photo_store_read(&usage, order[i], &data, &size) == ESP_OK);
+        assert(size == strlen(order[i]) + 1U && strcmp((const char *)data, order[i]) == 0);
+        free(data);
+        data = NULL;
+    }
+    photo_store_free(entries, count);
+    assert(photo_store_read(&usage, "../evil.png", &data, &size) != ESP_OK);
+    assert(photo_store_read(&usage, "link.png", &data, &size) != ESP_OK);
     assert(_photo_snapshot().access_users == 1U);
     assert(sd_storage_service_usage_release(&usage) == ESP_OK);
 
-    camera_photo_t *job = NULL;
-    assert(camera_photo_load(&job, NULL, 0) == ESP_OK);
-    /* The symlink is skipped. The highest selected name still survives a decode error. */
-    const camera_photo_result_t *result = _photo_finish_job(&job);
-    assert(strcmp(result->name, "c.JPEG") == 0 && result->count == 4U);
-    assert(result->error == ESP_ERR_INVALID_RESPONSE && result->pixels == NULL);
-    camera_photo_release(&job);
+    photo_job_t *job = NULL;
+    assert(photo_service_index(&job) == ESP_OK);
+    const photo_result_t *result = _photo_finish_job(&job);
+    assert(result->error == ESP_OK && result->count == 4U);
+    assert(strcmp(result->entries[0].name, order[0]) == 0);
+    photo_service_release(&job);
+}
+
+static void test_large_index_and_stale_job(void)
+{
+    const char *root = NULL;
+    _photo_mount_fresh(&root);
+    char dcim[128], path[192];
+    _photo_join_path(dcim, sizeof(dcim), root, "DCIM");
+    _photo_make_subdir(dcim);
+    for (unsigned i = 0; i < 512; ++i)
+    {
+        snprintf(path, sizeof(path), "%s/%04u.png", dcim, i);
+        _photo_write_bytes(path, "bad", 3);
+    }
+    photo_job_t *job = NULL;
+    assert(photo_service_index(&job) == ESP_OK);
+    const photo_result_t *index = _photo_finish_job(&job);
+    assert(index->count == 512U && index->error == ESP_OK);
+    photo_job_t *load = NULL;
+    assert(photo_service_load(&load, index->entries[4].name, index->generation,
+                              index->revision, 80, 80) == ESP_OK);
+    photo_service_release(&job);
+    photo_service_release(&load);
+    _photo_run_pending_task();
+    assert(_photo_snapshot().access_users == 0U);
+    assert(photo_service_index(&job) == ESP_OK);
+    sd_storage_service_usage_t usage = _photo_acquire_usage();
+    assert(sd_storage_service_note_content_change(&usage) == ESP_OK);
+    assert(sd_storage_service_usage_release(&usage) == ESP_OK);
+    assert(_photo_finish_job(&job)->error == ESP_ERR_INVALID_STATE);
+    photo_service_release(&job);
 }
 
 static void test_missing_dcim_via_job_and_corrupt_files(void)
 {
     const char *root = NULL;
     _photo_mount_fresh(&root);
-    camera_photo_t *job = NULL;
-    assert(camera_photo_load(&job, NULL, 0) == ESP_OK);
-    const camera_photo_result_t *result = _photo_finish_job(&job);
-    assert(result->error == ESP_ERR_NOT_FOUND && result->count == 0U);
-    camera_photo_release(&job);
+    photo_job_t *job = NULL;
+    assert(photo_service_index(&job) == ESP_OK);
+    const photo_result_t *result = _photo_finish_job(&job);
+    assert(result->error == ESP_OK && result->count == 0U);
+    photo_service_release(&job);
 
     char dcim[128], path[160];
     _photo_join_path(dcim, sizeof(dcim), root, "DCIM");
@@ -490,19 +524,21 @@ static void test_missing_dcim_via_job_and_corrupt_files(void)
     const uint8_t jpeg_head[] = {0xFFU, 0xD8U, 0xFFU, 0xE0U, 0x00U};
     _photo_write_bytes(path, jpeg_head, sizeof(jpeg_head));
 
-    assert(camera_photo_load(&job, NULL, 0) == ESP_OK);
+    assert(photo_service_load(&job, "bad.png", photo_service_generation(),
+                              photo_service_revision(), 100, 100) == ESP_OK);
     result = _photo_finish_job(&job);
     assert(result->error == ESP_ERR_INVALID_RESPONSE);
-    assert(strcmp(result->name, "bad.png") == 0 && result->count == 2U);
+    assert(strcmp(result->name, "bad.png") == 0);
     assert(result->pixels == NULL && result->width == 0U && result->height == 0U);
-    camera_photo_release(&job);
+    photo_service_release(&job);
 
-    assert(camera_photo_load(&job, "bad.png", 1) == ESP_OK);
+    assert(photo_service_load(&job, "bad.jpg", photo_service_generation(),
+                              photo_service_revision(), 100, 100) == ESP_OK);
     result = _photo_finish_job(&job);
     assert(result->error == ESP_ERR_INVALID_RESPONSE);
-    assert(strcmp(result->name, "bad.jpg") == 0 && result->count == 2U);
+    assert(strcmp(result->name, "bad.jpg") == 0);
     assert(result->pixels == NULL);
-    camera_photo_release(&job);
+    photo_service_release(&job);
 }
 
 static void test_size_limits_and_save_collisions(void)
@@ -517,11 +553,10 @@ static void test_size_limits_and_save_collisions(void)
     _photo_join_path(path, sizeof(path), dcim, "zz_empty.png");
     _photo_write_bytes(path, "", 0U);
     char name[PHOTO_NAME_BYTES];
-    uint32_t count = 0U;
     uint8_t *data = NULL;
     size_t size = 0U;
-    assert(photo_store_read(&usage, NULL, 0, name, &count, &data, &size) == ESP_ERR_INVALID_SIZE);
-    assert(strcmp(name, "zz_empty.png") == 0 && data == NULL);
+    assert(photo_store_read(&usage, "zz_empty.png", &data, &size) == ESP_ERR_INVALID_SIZE);
+    assert(data == NULL);
     assert(unlink(path) == 0);
 
     _photo_join_path(path, sizeof(path), dcim, "zz_big.png");
@@ -529,8 +564,8 @@ static void test_size_limits_and_save_collisions(void)
     assert(fd >= 0);
     assert(ftruncate(fd, (off_t)(4U * 1024U * 1024U + 1U)) == 0);
     assert(close(fd) == 0);
-    assert(photo_store_read(&usage, NULL, 0, name, &count, &data, &size) == ESP_ERR_INVALID_SIZE);
-    assert(strcmp(name, "zz_big.png") == 0 && data == NULL);
+    assert(photo_store_read(&usage, "zz_big.png", &data, &size) == ESP_ERR_INVALID_SIZE);
+    assert(data == NULL);
     assert(unlink(path) == 0);
 
     _photo_join_path(path, sizeof(path), dcim, "IMG00005.PNG");
@@ -539,10 +574,10 @@ static void test_size_limits_and_save_collisions(void)
     _photo_write_bytes(path, "TMPKEEP", 8U);
 
     const uint32_t revision = sd_storage_service_content_revision();
-    assert(photo_store_save(&usage, (const uint8_t *)"PNG6", 5U) == ESP_OK);
+    assert(photo_store_save(&usage, (const uint8_t *)"PNG6", 5U, name) == ESP_OK);
     assert(sd_storage_service_content_revision() == revision + 1U);
-    assert(photo_store_read(&usage, NULL, 0, name, &count, &data, &size) == ESP_OK);
-    assert(strcmp(name, "IMG00007.PNG") == 0 && count == 2U);
+    assert(photo_store_read(&usage, name, &data, &size) == ESP_OK);
+    assert(strcmp(name, "IMG00007.PNG") == 0);
     assert(size == 5U && memcmp(data, "PNG6", 5U) == 0);
     free(data);
     data = NULL;
@@ -551,7 +586,7 @@ static void test_size_limits_and_save_collisions(void)
     _photo_join_path(path, sizeof(path), dcim, "IMG00006_0.TMP");
     _photo_assert_file_bytes(path, "TMPKEEP", 8U);
 
-    assert(photo_store_save(&usage, (const uint8_t *)"PNG7", 5U) == ESP_OK);
+    assert(photo_store_save(&usage, (const uint8_t *)"PNG7", 5U, name) == ESP_OK);
     assert(sd_storage_service_content_revision() == revision + 2U);
     _photo_join_path(path, sizeof(path), dcim, "IMG00005.PNG");
     _photo_assert_file_bytes(path, "KEEP5", 6U);
@@ -560,7 +595,7 @@ static void test_size_limits_and_save_collisions(void)
     _photo_write_bytes(path, "LAST", 5U);
     _photo_join_path(path, sizeof(path), dcim, "img00001.png");
     _photo_write_bytes(path, "FIRST", 6U);
-    assert(photo_store_save(&usage, (const uint8_t *)"NEXT", 5U) == ESP_OK);
+    assert(photo_store_save(&usage, (const uint8_t *)"NEXT", 5U, name) == ESP_OK);
     _photo_assert_file_bytes(path, "FIRST", 6U);
     _photo_join_path(path, sizeof(path), dcim, "IMG00002.PNG");
     _photo_assert_file_bytes(path, "NEXT", 5U);
@@ -576,11 +611,11 @@ static void test_failed_save_cleanup(void)
     _photo_mount_fresh(&root);
     const uint32_t revision = sd_storage_service_content_revision();
     static const uint16_t pixels[PIXEL_COUNT];
-    camera_photo_t *job = NULL;
+    photo_job_t *job = NULL;
     s_fail_sync = true;
-    assert(camera_photo_save(&job, pixels) == ESP_OK);
-    assert(_photo_finish_job(&job)->error == ESP_ERR_NO_MEM);
-    camera_photo_release(&job);
+    assert(photo_service_save(&job, pixels) == ESP_OK);
+    assert(_photo_finish_job(&job)->error == ESP_ERR_INVALID_SIZE);
+    photo_service_release(&job);
     s_fail_sync = false;
     assert(_photo_snapshot().session_users == 0U);
     assert(sd_storage_service_content_revision() == revision);
@@ -609,7 +644,7 @@ static void test_png_fit_alpha_and_limit(void)
     uint16_t *pixels = NULL;
     uint16_t width = 0U;
     uint16_t height = 0U;
-    assert(photo_codec_decode(encoded, size, &pixels, &width, &height) == ESP_OK);
+    assert(photo_codec_fit(encoded, size, 320, 480, &pixels, &width, &height) == ESP_OK);
     assert(width == 320U && height == 1U);
     assert(pixels[0] == 0x8000U && pixels[1] == 0U);
     free(pixels);
@@ -617,8 +652,57 @@ static void test_png_fit_alpha_and_limit(void)
     image.width = 2049U;
     size = sizeof(encoded);
     assert(png_image_write_to_memory(&image, encoded, &size, 0, rgba, 0, NULL));
-    assert(photo_codec_decode(encoded, size, &pixels, &width, &height) == ESP_ERR_INVALID_SIZE);
+    assert(photo_codec_fit(encoded, size, 320, 480, &pixels, &width, &height) == ESP_ERR_INVALID_SIZE);
     assert(pixels == NULL && width == 0U && height == 0U);
+}
+
+static void test_interlaced_png_sampling(void)
+{
+    FILE *file = tmpfile();
+    assert(file != NULL);
+    png_structp writer = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    assert(writer != NULL);
+    png_infop info = png_create_info_struct(writer);
+    assert(info != NULL);
+    png_init_io(writer, file);
+    png_set_IHDR(writer, info, 31, 23, 8, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_ADAM7,
+                 PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    uint8_t data[23][31 * 3];
+    png_bytep rows[23];
+    for (unsigned y = 0; y < 23; ++y)
+    {
+        rows[y] = data[y];
+        for (unsigned x = 0; x < 31; ++x)
+        {
+            rows[y][3 * x] = x * 8;
+            rows[y][3 * x + 1] = y * 4;
+            rows[y][3 * x + 2] = 255;
+        }
+    }
+    png_set_rows(writer, info, rows);
+    png_write_png(writer, info, PNG_TRANSFORM_IDENTITY, NULL);
+    png_destroy_write_struct(&writer, &info);
+    rewind(file);
+    uint8_t bytes[4096];
+    const size_t size = fread(bytes, 1U, sizeof(bytes), file);
+    assert(feof(file) && size > 0U);
+    assert(fclose(file) == 0);
+    uint16_t *pixels = NULL;
+    uint16_t width = 0, height = 0;
+    assert(photo_codec_fit(bytes, size, 17, 17, &pixels, &width, &height) == ESP_OK);
+    assert(width == 17 && height == 12);
+    for (unsigned y = 0; y < height; ++y)
+    {
+        for (unsigned x = 0; x < width; ++x)
+        {
+            assert(pixels[y * width + x] ==
+                   ((x * 31 / width) << 11 | (y * 23 / height) << 5 | 31U));
+        }
+    }
+    free(pixels);
+    assert(photo_codec_fit(bytes, size - 8U, 17, 17, &pixels, &width, &height) ==
+           ESP_ERR_INVALID_RESPONSE);
+    assert(pixels == NULL);
 }
 
 static void test_jpeg_decode(void)
@@ -632,8 +716,11 @@ static void test_jpeg_decode(void)
     uint16_t *pixels = NULL;
     uint16_t width = 0U;
     uint16_t height = 0U;
-    assert(photo_codec_decode(bytes, size, &pixels, &width, &height) == ESP_OK);
+    assert(photo_codec_fit(bytes, size, 320, 480, &pixels, &width, &height) == ESP_OK);
     assert(pixels != NULL && width == 88U && height == 31U);
+    free(pixels);
+    assert(photo_codec_fit(bytes, size, 24, 24, &pixels, &width, &height) == ESP_OK);
+    assert(pixels != NULL && width == 24U && height == 8U);
     free(pixels);
 }
 
@@ -654,11 +741,13 @@ int main(void)
     test_save_roundtrip_and_inflight_lease();
     test_pending_release_and_unmount();
     test_launch_failure_rollback();
-    test_store_filters_wrap_and_generation();
+    test_store_order_filters_and_generation();
+    test_large_index_and_stale_job();
     test_missing_dcim_via_job_and_corrupt_files();
     test_size_limits_and_save_collisions();
     test_failed_save_cleanup();
     test_png_fit_alpha_and_limit();
+    test_interlaced_png_sampling();
     test_jpeg_decode();
 
     assert(sd_storage_service_deinit() == ESP_OK);

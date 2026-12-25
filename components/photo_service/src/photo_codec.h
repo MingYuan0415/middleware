@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 /**
- * @brief Encode the native camera preview as a lossless RGB PNG in memory.
+ * @brief Encode the fixed 320x480 RGB565 preview as a lossless RGB PNG.
  *
  * @param pixels points to the packed RGB565 little-endian preview pixels.
  * @param data receives a malloc'd PNG buffer owned by the caller.
@@ -23,14 +23,16 @@ esp_err_t photo_codec_encode(const uint16_t *pixels, uint8_t **data,
                              size_t *size);
 
 /**
- * @brief Decode a PNG or baseline JPEG into a fitted RGB565 preview.
+ * @brief Decode a PNG or baseline JPEG into a fitted RGB565 image.
  *
  * PNG alpha is composited on black. The output preserves aspect ratio, fits
- * within the camera preview bounds, and is downsampled with nearest sampling
+ * within the given maximum bounds, and is downsampled with nearest sampling
  * without upscaling.
  *
  * @param data points to the encoded image bytes.
  * @param size is the encoded byte count.
+ * @param max_width is the maximum output width in pixels; must be non-zero.
+ * @param max_height is the maximum output height in pixels; must be non-zero.
  * @param pixels receives malloc'd packed RGB565 little-endian pixels owned by
  *        the caller.
  * @param width receives the output width.
@@ -40,9 +42,10 @@ esp_err_t photo_codec_encode(const uint16_t *pixels, uint8_t **data,
  *         ESP_ERR_NO_MEM on allocation failure; ESP_ERR_INVALID_RESPONSE for
  *         invalid or unsupported image data.
  */
-esp_err_t photo_codec_decode(const uint8_t *data, size_t size,
-                             uint16_t **pixels, uint16_t *width,
-                             uint16_t *height);
+esp_err_t photo_codec_fit(const uint8_t *data, size_t size,
+                          uint16_t max_width, uint16_t max_height,
+                          uint16_t **pixels, uint16_t *width,
+                          uint16_t *height);
 
 #ifdef __cplusplus
 }

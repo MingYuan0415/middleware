@@ -22,6 +22,7 @@ target_include_directories(camera_service_host_test PRIVATE
 target_link_libraries(camera_service_host_test PRIVATE pthread)
 
 get_filename_component(PROJECT_ROOT "${COMPONENT_DIR}/../../../.." ABSOLUTE)
+set(PHOTO_DIR "${PROJECT_ROOT}/layers/middleware/components/photo_service")
 set(SD_SERVICE_DIR "${PROJECT_ROOT}/layers/middleware/components/sd_storage_service")
 
 set(PNG_SHARED OFF)
@@ -44,9 +45,9 @@ target_compile_options(camera_photo_test_jpeg PRIVATE -Wno-unused-parameter)
 
 add_executable(camera_photo_host_test
     test_camera_photo.c
-    ${COMPONENT_DIR}/src/camera_photo.c
-    ${COMPONENT_DIR}/src/photo_store.c
-    ${COMPONENT_DIR}/src/photo_codec.c
+    ${PHOTO_DIR}/src/photo_service.c
+    ${PHOTO_DIR}/src/photo_store.c
+    ${PHOTO_DIR}/src/photo_codec.c
     ${SD_SERVICE_DIR}/src/sd_storage_service.c
 )
 target_include_directories(camera_photo_host_test PRIVATE
@@ -55,7 +56,8 @@ target_include_directories(camera_photo_host_test PRIVATE
     ${PROJECT_ROOT}/sim/third_party
     ${SD_SERVICE_DIR}/include
     ${COMPONENT_DIR}/include
-    ${COMPONENT_DIR}/src
+    ${PHOTO_DIR}/include
+    ${PHOTO_DIR}/src
 )
 target_link_libraries(camera_photo_host_test PRIVATE
     png_static camera_photo_test_jpeg pthread m
