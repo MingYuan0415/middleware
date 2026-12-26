@@ -24,6 +24,10 @@ destination address. The caller owns TLS and the choice of route.
   A busy channel returns `ESP_ERR_NOT_FINISHED`, denied destinations return
   `ESP_ERR_NOT_ALLOWED`, and DNS failures return `ESP_ERR_NOT_FOUND`. A terminal
   TCP timeout from the peer returns `ESP_FAIL`.
+- `dln_playback_id()` returns the current playback identifier and keeps it
+  across transient ACL loss. `dln_playback_begin()` pins a playback
+  connection to that identifier. Explicit revocation, a binding change or
+  shutdown invalidates it.
 - `dln_poll()`, `dln_read()` and `dln_write()` use millisecond budgets. Zero
   polls. A successful read of zero bytes means EOF. Advance by the returned
   count after a partial write. A timeout accepts zero bytes.

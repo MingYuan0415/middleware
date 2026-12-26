@@ -15,6 +15,23 @@ extern "C" {
 typedef struct dln_connection dln_connection_t;
 
 /**
+ * @brief Return the continuity identifier retained across transient ACL loss.
+ * @return Zero after explicit revocation or shutdown.
+ */
+uint32_t dln_playback_id(void);
+
+/**
+ * @brief Admit a phone audio socket only for the original sharing authorization.
+ * @param host DNS name.
+ * @param port HTTPS port.
+ * @param playback_id Value captured before the initial request.
+ * @param out Receives the connection on success.
+ * @return ESP_ERR_INVALID_STATE if the session was revoked or replaced.
+ */
+esp_err_t dln_playback_begin(const char *host, uint16_t port, uint32_t playback_id,
+                             dln_connection_t **out);
+
+/**
  * @brief Allocate and enqueue a phone connection without waiting for OPEN or CONNECTED.
  * @param host Public ASCII DNS name copied during the call.
  * @param port Destination port, currently 443.

@@ -126,6 +126,11 @@ static bool s_metered;
 static uint8_t s_route;
 static uint32_t s_generation;
 static uint32_t s_epoch;
+/* Network control has already authenticated the binding. An ACL loss
+ * retires its sockets, but only a policy change or rebind retires playback. */
+static uint8_t s_binding[16];
+static uint32_t s_playback_id;
+static uint32_t s_playback_counter;
 static uint32_t s_request;
 static uint32_t s_request_counter;
 static uint16_t s_last_id;
@@ -329,19 +334,36 @@ static uint32_t _dln_ticket(uint32_t generation)
     return ticket;
 }
 
-static esp_err_t _dln_state(uint32_t generation, uint8_t flags)
+static esp_err_t _dln_state(uint32_t generation, const uint8_t *binding, uint8_t flags)
 {
     if (flags != 0 && flags != 1 && flags != 3)
     {
         return ESP_ERR_INVALID_ARG;
     }
-    if (generation != s_generation || !flags)
+    /* A newly attached phone can publish an initial offline snapshot
+     * before Android has reported the network. Only revoke an active grant. */
+    const bool revoke = !flags && s_generation;
+    const bool rebound = memcmp(s_binding, binding, sizeof(s_binding)) != 0;
+    if (generation != s_generation || !flags || rebound)
     {
         _dln_offline();
     }
     if (!flags)
     {
+        if (revoke)
+        {
+            s_playback_id = 0;
+        }
         return ESP_OK;
+    }
+    if (!s_playback_id || rebound)
+    {
+        memcpy(s_binding, binding, sizeof(s_binding));
+        if (++s_playback_counter == 0)
+        {
+            ++s_playback_counter;
+        }
+        s_playback_id = s_playback_counter;
     }
     const bool metered = (flags & 2U) != 0;
     if (!s_generation || s_metered != metered)
@@ -393,7 +415,7 @@ static esp_err_t _dln_command(uint32_t generation, const uint8_t *bytes, size_t 
     }
     if (bytes[0] == 1)
     {
-        return size == 22 ? _dln_state(generation, bytes[21]) : ESP_ERR_INVALID_SIZE;
+        return size == 22 ? _dln_state(generation, bytes + 5, bytes[21]) : ESP_ERR_INVALID_SIZE;
     }
     if (generation != s_generation)
     {
@@ -885,7 +907,20 @@ static dln_connection_t *_dln_allocate(const char *host, bool playback)
     return NULL;
 }
 
-esp_err_t dln_connect_begin(const char *host, uint16_t port, bool playback, dln_connection_t **out)
+uint32_t dln_playback_id(void)
+{
+    if (!s_lock)
+    {
+        return 0;
+    }
+    _dln_lock();
+    const uint32_t id = s_playback_id;
+    _dln_unlock();
+    return id;
+}
+
+static esp_err_t _dln_begin(const char *host, uint16_t port, bool playback,
+                            uint32_t playback_id, dln_connection_t **out)
 {
     if (!out)
     {
@@ -902,13 +937,24 @@ esp_err_t dln_connect_begin(const char *host, uint16_t port, bool playback, dln_
     }
     _dln_lock();
     esp_err_t result = ESP_ERR_INVALID_STATE;
-    if (s_generation)
+    if (s_generation && (!playback || (playback_id && playback_id == s_playback_id)))
     {
         *out = _dln_allocate(host, playback);
         result = *out ? ESP_OK : ESP_ERR_NO_MEM;
     }
     _dln_unlock();
     return result;
+}
+
+esp_err_t dln_playback_begin(const char *host, uint16_t port, uint32_t playback_id,
+                             dln_connection_t **out)
+{
+    return _dln_begin(host, port, true, playback_id, out);
+}
+
+esp_err_t dln_connect_begin(const char *host, uint16_t port, bool playback, dln_connection_t **out)
+{
+    return _dln_begin(host, port, playback, playback ? dln_playback_id() : 0, out);
 }
 
 static bool _dln_pending(const dln_connection_t *conn)
@@ -1175,6 +1221,7 @@ void dln_stop(void)
     _dln_lock();
     const bool running = s_running;
     s_running = false;
+    s_playback_id = 0;
     _dln_offline();
     _dln_unlock();
     if (running)

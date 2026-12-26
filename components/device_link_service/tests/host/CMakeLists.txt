@@ -107,9 +107,8 @@ target_include_directories(test_device_link_lifecycle PRIVATE
     "${HOST_CONNECTIVITY}/include")
 target_link_libraries(test_device_link_lifecycle PRIVATE Threads::Threads)
 target_link_options(test_device_link_lifecycle PRIVATE
-    -Wl,--wrap=nv_storage_set_blob)
-add_test(NAME device_link_lifecycle COMMAND test_device_link_lifecycle)
-set_tests_properties(device_link_lifecycle PROPERTIES TIMEOUT 20)
+    -Wl,--wrap=nv_storage_set_blob
+    -Wl,--wrap=ulTaskNotifyTake)
 
 if(DEVICE_LINK_SERVICE_SANITIZER STREQUAL "address")
     foreach(target IN ITEMS test_device_link_wifi_adapter
@@ -147,10 +146,15 @@ if(DEVICE_LINK_SERVICE_SANITIZER STREQUAL "thread" AND
     add_test(NAME device_link_status_helpers COMMAND
         ${DEVICE_LINK_SERVICE_SETARCH} x86_64 -R
         $<TARGET_FILE:test_device_link_status_helpers>)
+    add_test(NAME device_link_lifecycle COMMAND
+        ${DEVICE_LINK_SERVICE_SETARCH} x86_64 -R
+        $<TARGET_FILE:test_device_link_lifecycle>)
 else()
     add_test(NAME device_link_wifi_adapter COMMAND
         test_device_link_wifi_adapter)
     add_test(NAME device_link_status_helpers COMMAND test_device_link_status_helpers)
+    add_test(NAME device_link_lifecycle COMMAND test_device_link_lifecycle)
 endif()
 set_tests_properties(device_link_wifi_adapter device_link_status_helpers
     PROPERTIES TIMEOUT 10)
+set_tests_properties(device_link_lifecycle PROPERTIES TIMEOUT 20)

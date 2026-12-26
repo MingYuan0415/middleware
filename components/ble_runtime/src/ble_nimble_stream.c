@@ -150,13 +150,13 @@ uint32_t ble_stream_network_notify(uint16_t handle, uint32_t generation)
     }
     uint8_t value[NETWORK_VALUE_SIZE];
     _stream_network_value(generation, value);
+    const bool pending = value[21] || value[22] || value[23] || value[24];
     if (s_notified && !memcmp(value, s_last_value, sizeof(value)))
     {
         const TickType_t elapsed = xTaskGetTickCount() - s_last_notify;
-        const bool pending = value[21] || value[22] || value[23] || value[24];
         if (!pending)
         {
-            return NETWORK_RETRY_MS;
+            return UINT32_MAX;
         }
         if (elapsed < pdMS_TO_TICKS(NETWORK_RETRY_MS))
         {
@@ -175,7 +175,7 @@ uint32_t ble_stream_network_notify(uint16_t handle, uint32_t generation)
     memcpy(s_last_value, value, sizeof(value));
     s_notified = true;
     s_last_notify = xTaskGetTickCount();
-    return NETWORK_RETRY_MS;
+    return pending ? NETWORK_RETRY_MS : UINT32_MAX;
 }
 
 static int _stream_info(uint16_t handle, uint16_t attr,

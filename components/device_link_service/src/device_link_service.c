@@ -1664,6 +1664,7 @@ static esp_err_t _device_link_service_wait_for_stop(TickType_t timeout)
 static void _device_link_service_worker(void *arg)
 {
     (void)arg;
+    bool startup_wake = false;
     for (;;)
     {
         device_link_service_command_t command;
@@ -1690,6 +1691,9 @@ static void _device_link_service_worker(void *arg)
                 continue;
             }
             (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            /* The publication wake can coalesce with a link event. Run
+             * the first owner tick before waiting for another notification. */
+            startup_wake = true;
             continue;
         }
 
@@ -1701,7 +1705,7 @@ static void _device_link_service_worker(void *arg)
             }
             _device_link_service_handle_command(&command);
         }
-        else
+        else if (!startup_wake)
         {
             /* Queue producers and TX completions notify this task. Owner
              * state and the link-service operation deadline supply every
@@ -1710,6 +1714,7 @@ static void _device_link_service_worker(void *arg)
                                    _device_link_service_wait_ticks(
                                        _device_link_service_next_wait_ms()));
         }
+        startup_wake = false;
         /* Converge the requested Bluetooth policy after every command/wake
          * so a superseded target never turns into a queued full cycle. */
         _device_link_service_bt_power_step();

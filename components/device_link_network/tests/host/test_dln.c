@@ -658,6 +658,73 @@ static void test_malformed(void)
     }
 }
 
+static void test_playback(void)
+{
+    uint8_t state[sizeof(s_vectors.state)];
+    memcpy(state, s_vectors.state, sizeof(state));
+    dln_connection_t *conn = NULL;
+
+    state[21] = 0;
+    assert(!s_provider->control(GENERATION, state, sizeof(state)));
+    assert(!dln_playback_id());
+
+    state[21] = 3;
+    assert(!s_provider->control(GENERATION, state, sizeof(state)));
+    const uint32_t id = dln_playback_id();
+    assert(id);
+    assert(!s_provider->control(GENERATION, state, sizeof(state)));
+    assert(dln_playback_id() == id);
+
+    conn = NULL;
+    assert(dln_playback_begin("example.com", 443, 0, &conn) == ESP_ERR_INVALID_STATE && !conn);
+    conn = NULL;
+    assert(dln_playback_begin("example.com", 443, id + 1, &conn) == ESP_ERR_INVALID_STATE && !conn);
+
+    _test_start_stream();
+    assert(!dln_playback_begin("example.com", 443, id, &conn));
+    assert(conn);
+    _test_out(s_vectors.connect, sizeof(s_vectors.connect), 1);
+    assert(dln_connect_wait(conn, 0) == ESP_ERR_TIMEOUT);
+    dln_cancel(conn);
+    dln_close(conn);
+    _test_out(s_vectors.reset, sizeof(s_vectors.reset), 1);
+    _test_stop_stream();
+
+    s_provider->lost(GENERATION);
+    assert(dln_playback_id() == id);
+    conn = NULL;
+    assert(dln_playback_begin("example.com", 443, id, &conn) == ESP_ERR_INVALID_STATE && !conn);
+
+    assert(!s_provider->control(GENERATION, state, sizeof(state)));
+    assert(dln_playback_id() == id);
+    assert(!dln_playback_begin("example.com", 443, id, &conn));
+    assert(conn);
+    dln_cancel(conn);
+    dln_close(conn);
+
+    state[21] = 0;
+    assert(!s_provider->control(GENERATION, state, sizeof(state)));
+    assert(!dln_playback_id());
+
+    state[21] = 3;
+    assert(!s_provider->control(GENERATION, state, sizeof(state)));
+    const uint32_t refreshed = dln_playback_id();
+    assert(refreshed && refreshed != id);
+    conn = NULL;
+    assert(dln_playback_begin("example.com", 443, id, &conn) == ESP_ERR_INVALID_STATE && !conn);
+
+    state[20] ^= 1;
+    assert(!s_provider->control(GENERATION, state, sizeof(state)));
+    const uint32_t rebound = dln_playback_id();
+    assert(rebound && rebound != refreshed);
+    conn = NULL;
+    assert(dln_playback_begin("example.com", 443, refreshed, &conn) == ESP_ERR_INVALID_STATE && !conn);
+    assert(!dln_playback_begin("example.com", 443, rebound, &conn));
+    assert(conn);
+    dln_cancel(conn);
+    dln_close(conn);
+}
+
 int main(void)
 {
     assert(fread(&s_vectors, 1, sizeof(s_vectors), stdin) == sizeof(s_vectors));
@@ -670,7 +737,9 @@ int main(void)
     test_generation();
     test_peer_errors();
     test_malformed();
+    test_playback();
     dln_stop();
+    assert(!dln_playback_id());
     assert(!pthread_join(s_control, NULL));
     assert(!s_provider);
     dln_stop();

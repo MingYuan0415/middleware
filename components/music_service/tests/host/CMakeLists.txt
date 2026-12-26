@@ -39,6 +39,16 @@ function(configure_music_host_target target)
     endif()
 endfunction()
 
+add_executable(music_stream_range_test music_stream_range_test.c ../../src/music_stream_range.c)
+add_executable(music_stream_buffer_test music_stream_buffer_test.c)
+target_link_libraries(music_stream_buffer_test PRIVATE Threads::Threads)
+foreach(target music_stream_range_test music_stream_buffer_test)
+    target_include_directories(${target} PRIVATE ../../src)
+    configure_music_host_target(${target})
+    add_test(NAME ${target} COMMAND ${target})
+    set_tests_properties(${target} PROPERTIES TIMEOUT 10)
+endforeach()
+
 add_executable(music_login_protocol_test
     music_login_protocol_test.c
     ../../src/music_login_protocol.c

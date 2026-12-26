@@ -168,11 +168,14 @@ waits at detach.
 before host startup. Info advertises capability 4 while registered. Network
 Control accepts authenticated reads, write requests and notifications. Reads
 and notifications carry the same 27-byte snapshot. A notification requires
-ATT MTU 30 or higher. The host coalesces snapshots and repeats a pending
-request every 750 ms. Subscription, authorized ACL generation and sharing
+ATT MTU 30 or higher. The host coalesces dirty snapshots and repeats a
+pending request every 750 ms. With no active channels or pending requests,
+the worker waits for a state change. Subscription, authorized ACL generation and sharing
 must hold at CoC admission and NETWORK OPEN. The Stream worker passes the
 provider a borrowed stream and periodically checks the same sharing epoch.
-Unsubscribe, authorization loss or shutdown revokes network access.
+Unsubscribe, authorization loss or shutdown revokes network access. Network
+shutdown interrupts I/O immediately. The phone has at least 750 ms to
+close the network CoC before the device initiates a local disconnect.
 
 [device_stream.h](include/device_stream.h) exposes the file transport.
 
@@ -204,6 +207,8 @@ The local CoC MPS is 247 bytes. The outbound
 SDU payload limit is the minimum of 245 bytes, the peer MTU and the peer MPS
 minus 2 bytes. With the 2-byte SDU length and 4-byte L2CAP header, a 245-byte
 payload fills one 251-byte link packet at the requested data length.
+On link encryption the port requests controller DLE at 251 octets and
+2120 us. The central owns preferred PHY selection.
 
 `CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS` defaults to off. Enabling it for a
 debug build adds echo, upload, download and duplex transfers with a SHA-256

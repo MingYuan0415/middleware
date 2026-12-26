@@ -1286,12 +1286,13 @@ static void test_generation_and_abort(void)
 }
 
 static atomic_uint s_ticket;
+static atomic_uint s_request = 7;
 static atomic_bool s_session;
 
 static void _test_snapshot(uint32_t generation, device_stream_network_status_t *status)
 {
     assert(generation == s_generation);
-    status->request = 7;
+    status->request = s_request;
     status->route = 2;
 }
 
@@ -1420,6 +1421,16 @@ static void test_network_control(void)
     host_freertos_advance_ticks(750);
     device_stream_network_changed();
     _test_notify_wait(2);
+
+    assert(!pthread_mutex_lock(&s_host));
+    s_request = 0;
+    assert(ble_stream_network_notify(HANDLE, s_generation) == UINT32_MAX);
+    assert(ble_stream_network_notify(HANDLE, s_generation) == UINT32_MAX);
+    assert(s_notifications == 3);
+    s_request = 7;
+    assert(!pthread_mutex_unlock(&s_host));
+    device_stream_network_changed();
+    _test_notify_wait(4);
 
     --access.write_len;
     assert(chr->access_cb(HANDLE, 19, &access, NULL) == BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN);
@@ -1704,6 +1715,31 @@ static dln_connection_t *_test_phone_connect(void)
     return conn;
 }
 
+static void test_peer_closes_network_on_revoke(void)
+{
+    _test_start_network();
+    _test_connect(247);
+    _test_feed(s_vectors.network, 2);
+    dln_connection_t *conn = _test_phone_connect();
+    uint8_t state[sizeof(s_vectors.state)];
+    memcpy(state, s_vectors.state, sizeof(state));
+    state[21] = 0;
+    assert(!ble_stream_network_control(HANDLE, s_generation, state, sizeof(state)));
+    assert(dln_poll(conn, false, 0) == ESP_ERR_INVALID_STATE);
+    dln_close(conn);
+    const unsigned before = s_pumps;
+    device_stream_network_changed();
+    const TickType_t start = xTaskGetTickCount();
+    while (s_pumps == before)
+    {
+        assert(xTaskGetTickCount() - start < pdMS_TO_TICKS(500));
+        vTaskDelay(1);
+    }
+    assert(!s_disconnecting);
+    _test_disconnect();
+    _test_stop_network();
+}
+
 static void test_dual_contention(void)
 {
     assert(!device_stream_set_file_handler(_test_contention_file, NULL));
@@ -1922,6 +1958,7 @@ int main(void)
     test_dual_arbitration();
     test_dual_recovery();
     test_dual_unsubscribe();
+    test_peer_closes_network_on_revoke();
     test_dual_contention();
     test_dual_windows();
 #endif

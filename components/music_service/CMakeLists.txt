@@ -14,6 +14,8 @@ idf_component_register(
         "src/music_login_protocol.c"
         "src/music_profile.c"
         "src/music_stream.c"
+        "src/music_stream_range.c"
+        "src/music_stream_source.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "src"
     REQUIRES

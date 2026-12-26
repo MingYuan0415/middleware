@@ -35,7 +35,7 @@ typedef struct phone_tls
     bool custom_ca;
     bool configured;
     bool async;
-    bool playback;
+    uint32_t playback_id;
     int64_t request_deadline_us;
     int64_t deadline_us;
     bool polling;
@@ -198,8 +198,13 @@ static esp_err_t _network_http_start(network_http_t *http, const char *host, int
     tls->first_byte = false;
 #endif
     xSemaphoreTake(tls->lock, portMAX_DELAY);
-    esp_err_t err = atomic_load(&http->cancelled) ? ESP_ERR_INVALID_STATE :
-                    dln_connect_begin(host, port, tls->playback, &tls->connection);
+    esp_err_t err = ESP_ERR_INVALID_STATE;
+    if (!atomic_load(&http->cancelled))
+    {
+        err = tls->playback_id ?
+              dln_playback_begin(host, port, tls->playback_id, &tls->connection) :
+              dln_connect_begin(host, port, false, &tls->connection);
+    }
     xSemaphoreGive(tls->lock);
     return err;
 }
@@ -220,7 +225,7 @@ static int _network_http_connect_async(esp_transport_handle_t transport, const c
             goto exit;
         }
     }
-    if (esp_timer_get_time() >= tls->request_deadline_us)
+    if (atomic_load(&http->cancelled) || esp_timer_get_time() >= tls->request_deadline_us)
     {
         err = ESP_ERR_TIMEOUT;
         goto exit;
@@ -245,18 +250,34 @@ static int _network_http_connect_async(esp_transport_handle_t transport, const c
             goto exit;
         }
     }
-    /* Give the async caller a scheduling point between CPU-heavy TLS steps
-     * when a background request shares the BLE core with music playback. */
-    const int result = tls->async ? mbedtls_ssl_handshake_step(&tls->ssl) :
-                       mbedtls_ssl_handshake(&tls->ssl);
-    if (_network_http_would_block(result) ||
-            (result == 0 && !mbedtls_ssl_is_handshake_over(&tls->ssl)))
+    /* Concurrent certificate checks contend for the same accelerator.
+     * Share one CPU step at a time, never a socket wait or a full handshake. */
+    static atomic_flag handshake_busy = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set(&handshake_busy))
     {
-        if (tls->async && esp_timer_get_time() < tls->deadline_us)
+        return 0;
+    }
+    tls->polling = true;
+    const int result = mbedtls_ssl_handshake_step(&tls->ssl);
+    tls->polling = tls->async;
+    atomic_flag_clear(&handshake_busy);
+
+    if (_network_http_would_block(result))
+    {
+        if (tls->async)
         {
             return 0;
         }
-        err = ESP_ERR_TIMEOUT;
+        err = dln_poll(tls->connection, result == MBEDTLS_ERR_SSL_WANT_WRITE,
+                       _network_http_remaining(tls));
+        if (err == ESP_OK)
+        {
+            return 0;
+        }
+    }
+    else if (result == 0 && !mbedtls_ssl_is_handshake_over(&tls->ssl))
+    {
+        return 0;
     }
     else if (result != 0 || mbedtls_ssl_get_verify_result(&tls->ssl) != 0)
     {
@@ -289,7 +310,13 @@ static int _network_http_connect(esp_transport_handle_t transport, const char *h
      * request deadline, before sending any HTTP data. */
     for (uint32_t delay_ms = 50U; ; delay_ms *= 2U)
     {
-        if (_network_http_connect_async(transport, host, port, timeout_ms) == 1)
+        int state;
+        while ((state = _network_http_connect_async(transport, host, port, timeout_ms)) == 0)
+        {
+            /* Async clients already yield between polls. */
+            vTaskDelay(2);
+        }
+        if (state == 1)
         {
             return 0;
         }
@@ -315,6 +342,14 @@ static int _network_http_read(esp_transport_handle_t transport, char *data, int 
     }
     tls->polling = tls->async;
     int result = mbedtls_ssl_read(&tls->ssl, (unsigned char *)data, size);
+    if (atomic_load(&http->cancelled))
+    {
+        /* Return control to the synchronous reader. IDF reports EAGAIN
+         * or the partial byte count and the owner observes cancellation. */
+        tls->error = ESP_ERR_INVALID_STATE;
+        errno = 0;
+        return ERR_TCP_TRANSPORT_CONNECTION_TIMEOUT;
+    }
     if (result > 0)
     {
 #if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
@@ -432,7 +467,11 @@ static esp_err_t _network_http_transport(network_http_t *http, esp_http_client_c
         return ESP_ERR_NO_MEM;
     }
     tls->async = config->is_async;
-    tls->playback = playback;
+    tls->playback_id = playback ? dln_playback_id() : 0;
+    if (playback && !tls->playback_id)
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
     tls->request_deadline_us = INT64_MAX;
     mbedtls_x509_crt_init(&tls->ca);
     if (config->cert_pem)
@@ -517,6 +556,15 @@ exit:
 esp_http_client_handle_t network_http_client(network_http_t *http)
 {
     return http ? http->client : NULL;
+}
+
+uint32_t network_http_playback_id(const network_http_t *http)
+{
+    if (!http)
+    {
+        return dln_playback_id();
+    }
+    return http->tls ? http->tls->playback_id : 0;
 }
 
 void network_http_stream_body(network_http_t *http)

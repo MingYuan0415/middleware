@@ -140,21 +140,41 @@ entry per parsed timestamp with nonempty text, up to 256 entries.
 
 `network_service` selects a fresh route for each API, image, lyric and CDN
 request. Playback retains its selected connection when the preferred route
-changes. A broken stream or premature EOF leaves the current queue item in
-the error state for explicit retry. Transport errors preserve the credential.
-Phone sharing uses device-verified HTTPS to a DNS name on port 443.
+changes. Transport errors preserve the credential. Phone sharing uses
+device-verified HTTPS to a DNS name on port 443.
+
+`music_stream_source.c` reads phone-route HTTP on a separate producer task into
+a 256 KiB PSRAM ring buffer and waits for consumer space as backpressure while
+the audio worker decodes committed compressed bytes. On Wi-Fi the audio worker handles HTTP
+reads directly. The resume
+offset advances only with compressed bytes committed to the ring. Before
+playback starts and after underrun the decoder waits for an initial target of
+about 800 ms of compressed audio, capped at 32 KiB and falling back to 32 KiB
+when the duration or content length is unavailable.
+
+On the phone route a broken read or premature EOF attempts HTTP range resume
+from the committed offset, at most three attempts within 30 seconds. Resume
+requires the same authorized binding, an absolute HTTPS resource URL, a strong
+quoted `ETag`, positive
+`Content-Length`, identity `Content-Encoding`, no `Content-Range` on the
+original response, an offset below the full length, and a 206 response with the
+original `ETag` and exact remaining `Content-Length` and `Content-Range`.
+If verification fails or the retry budget expires, the current track remains
+selected for manual retry.
 
 `music_stream.c` selects MP3 or FLAC from the URL path, ignoring the query
 and fragment. It decodes with `esp_audio_simple_dec`, maps the decoded
 sample rate/channel/bit depth to the BSP format
-table, and writes PCM through `audio_service_write_leased()`. Partial PCM
-writes are completed with bounded retries; a repeated write failure is reported
-as a playback error instead of silently dropping audio. When the BSP has no
-24-bit clock pair for the decoded rate, PCM is converted in place to 16-bit before the
-write. Pause releases the exclusive audio lease and closes the codec so other
-audio consumers can use the device; resume reconfigures the saved PCM format and
-acquires the lease again. Audio decoding and network reads run on the dedicated
-audio worker; no LVGL call is made from either worker.
+table, and writes PCM through `audio_service_write_leased()`. Partial network
+reads and PCM writes are completed without dropping bytes, and a PCM write
+that makes no progress is retried a bounded number of times before reporting
+a playback error. When the BSP has no 24-bit clock pair for the decoded rate,
+PCM is converted in place to 16-bit before the write. Pause releases the
+exclusive audio lease and restores the default audio configuration so other
+audio consumers can use the device while the decoder and any pending
+compressed input or partial PCM remain alive. Resume reconfigures the saved
+PCM format and acquires the lease again. No LVGL call is made from the stream
+worker or the phone fetch producer.
 
 ## Configuration
 
@@ -168,8 +188,9 @@ quality (128 kbps) so first playback starts faster on constrained networks.
 ## Test Boundary
 
 The pure QQ login protocol parsers, credential syntax checks, the
-reference-counted snapshot allocator, the queue removal transition table, and
-the queue window/page/removal mapping helpers have standalone host tests.
+reference-counted snapshot allocator, the stream ring buffer, HTTP range resume
+header validation, the queue removal transition table, and the queue
+window/page/removal mapping helpers have standalone host tests.
 Tests also cover cancellation during a save, NVS task creation failures and
 cleanup, signed FLAC URLs and in-place PCM conversion.
 Queue view tests also cover filtering across pages, short responses, fetch

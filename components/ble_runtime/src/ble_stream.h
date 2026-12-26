@@ -57,6 +57,7 @@ esp_err_t ble_stream_network_control(uint16_t handle, uint32_t generation,
                                      const uint8_t *bytes, size_t length);
 void ble_stream_network_subscribe(uint16_t handle, uint32_t generation, bool notify);
 bool ble_stream_network_subscribed(uint16_t handle, uint32_t generation);
+/* Milliseconds until retry, or UINT32_MAX until the next state change. */
 uint32_t ble_stream_network_notify(uint16_t handle, uint32_t generation);
 void ble_stream_host_online(bool online);
 esp_err_t ble_stream_accept(void *channel, uint16_t handle, uint32_t generation,

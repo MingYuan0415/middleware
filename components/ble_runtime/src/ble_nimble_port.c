@@ -2890,19 +2890,12 @@ static void _ble_nimble_port_tune_link(uint16_t handle)
 {
     /* 2120 us accommodates a full encrypted 251-octet PDU even at 1M. */
     const int dle = ble_gap_set_data_len(handle, BLE_STREAM_LINK_OCTETS, 2120U);
-    uint8_t tx = 0;
-    uint8_t rx = 0;
-    int phy = ble_gap_read_le_phy(handle, &tx, &rx);
-    if (!phy && (tx != BLE_GAP_LE_PHY_2M || rx != BLE_GAP_LE_PHY_2M))
-    {
-        phy = ble_gap_set_prefered_le_phy(handle, BLE_GAP_LE_PHY_2M_MASK,
-                                          BLE_GAP_LE_PHY_2M_MASK, 0);
-    }
+    /* The central requests 2M on the first CoC. Starting a second PHY
+     * procedure here collides with connection parameter negotiation. */
 #if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
-    LOG_I("encrypted link PHY tx/rx=%u/%u DLE rc=%d PHY rc=%d", tx, rx, dle, phy);
+    LOG_I("encrypted link DLE rc=%d", dle);
 #else
     (void)dle;
-    (void)phy;
 #endif
 }
 
@@ -4803,6 +4796,84 @@ esp_err_t ble_nimble_port_numeric_comparison_reply(
                                    BLE_NIMBLE_PORT_SYNC_TIMEOUT_MS);
 }
 
+#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
+typedef struct ble_nimble_port_link_diag
+{
+    bool active;
+    bool has_logged;
+    uint32_t generation;
+    uint16_t conn_handle;
+    uint32_t start_ms;
+    uint32_t last_log_ms;
+    uint32_t dle_count;
+    uint16_t dle_tx_octets;
+    uint16_t dle_rx_octets;
+    uint16_t dle_tx_time;
+    uint16_t dle_rx_time;
+    uint32_t phy_count;
+    uint8_t phy_tx;
+    uint8_t phy_rx;
+    int phy_status;
+    uint32_t interval_count;
+    uint32_t interval_us;
+    uint16_t interval_latency;
+    int interval_status;
+} ble_nimble_port_link_diag_t;
+
+static ble_nimble_port_link_diag_t s_link_diag;
+
+static void _ble_nimble_port_link_diag_reset(
+    uint16_t conn_handle, uint32_t generation)
+{
+    memset(&s_link_diag, 0, sizeof(s_link_diag));
+    s_link_diag.active = true;
+    s_link_diag.generation = generation;
+    s_link_diag.conn_handle = conn_handle;
+    s_link_diag.start_ms = (uint32_t)(esp_timer_get_time() / 1000U);
+}
+
+static void _ble_nimble_port_link_diag_log(uint32_t now_ms)
+{
+    LOG_I("link diag gen=%lu handle=%u elapsed_ms=%lu dle=%lu "
+          "octets=%u/%u time_us=%u/%u phy=%lu tx/rx=%u/%u status=%d "
+          "intv=%lu interval_us=%lu latency=%u status=%d",
+          (unsigned long)s_link_diag.generation, s_link_diag.conn_handle,
+          (unsigned long)(now_ms - s_link_diag.start_ms),
+          (unsigned long)s_link_diag.dle_count,
+          s_link_diag.dle_tx_octets, s_link_diag.dle_rx_octets,
+          s_link_diag.dle_tx_time, s_link_diag.dle_rx_time,
+          (unsigned long)s_link_diag.phy_count,
+          s_link_diag.phy_tx, s_link_diag.phy_rx, s_link_diag.phy_status,
+          (unsigned long)s_link_diag.interval_count,
+          (unsigned long)s_link_diag.interval_us,
+          s_link_diag.interval_latency, s_link_diag.interval_status);
+}
+
+static void _ble_nimble_port_link_diag_maybe_log(uint32_t now_ms)
+{
+    if (!s_link_diag.has_logged ||
+            now_ms - s_link_diag.last_log_ms >= 10000U)
+    {
+        s_link_diag.has_logged = true;
+        s_link_diag.last_log_ms = now_ms;
+        _ble_nimble_port_link_diag_log(now_ms);
+    }
+}
+
+static void _ble_nimble_port_link_diag_finish(
+    uint16_t conn_handle)
+{
+    if (!s_link_diag.active || s_link_diag.conn_handle != conn_handle)
+    {
+        return;
+    }
+    const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000U);
+
+    _ble_nimble_port_link_diag_log(now_ms);
+    s_link_diag.active = false;
+}
+#endif
+
 static int _ble_nimble_port_gap_event(
     struct ble_gap_event *event, void *arg)
 {
@@ -4932,6 +5003,10 @@ static int _ble_nimble_port_gap_event(
 
             if (_ble_nimble_port_gap_snapshot(&snapshot) == ESP_OK)
             {
+#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
+                _ble_nimble_port_link_diag_reset(
+                    event->connect.conn_handle, snapshot.generation);
+#endif
                 /* Install the exact candidate before replay publishes verified
                  * bond actions. ENC_CHANGE can precede a delayed CONNECT, and
                  * the publication must be able to mark this ACL provisional. */
@@ -4965,6 +5040,10 @@ static int _ble_nimble_port_gap_event(
         LOG_I("disconnect handle=%u reason=%d current=%u",
               event->disconnect.conn.conn_handle,
               event->disconnect.reason, disconnect_current);
+#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
+        _ble_nimble_port_link_diag_finish(
+            event->disconnect.conn.conn_handle);
+#endif
 
         if (disconnect_current)
         {
@@ -4991,21 +5070,54 @@ static int _ble_nimble_port_gap_event(
     }
 #if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
     case BLE_GAP_EVENT_DATA_LEN_CHG:
-        LOG_I("DLE tx/rx octets=%u/%u time_us=%u/%u",
-              event->data_len_chg.max_tx_octets, event->data_len_chg.max_rx_octets,
-              event->data_len_chg.max_tx_time, event->data_len_chg.max_rx_time);
+        if (s_link_diag.active &&
+                s_link_diag.conn_handle == event->data_len_chg.conn_handle)
+        {
+            const uint32_t now_ms =
+                (uint32_t)(esp_timer_get_time() / 1000U);
+
+            s_link_diag.dle_count++;
+            s_link_diag.dle_tx_octets =
+                event->data_len_chg.max_tx_octets;
+            s_link_diag.dle_rx_octets =
+                event->data_len_chg.max_rx_octets;
+            s_link_diag.dle_tx_time = event->data_len_chg.max_tx_time;
+            s_link_diag.dle_rx_time = event->data_len_chg.max_rx_time;
+            _ble_nimble_port_link_diag_maybe_log(now_ms);
+        }
         return 0;
     case BLE_GAP_EVENT_PHY_UPDATE_COMPLETE:
-        LOG_I("PHY tx/rx=%u/%u status=%d", event->phy_updated.tx_phy,
-              event->phy_updated.rx_phy, event->phy_updated.status);
+        if (s_link_diag.active &&
+                s_link_diag.conn_handle == event->phy_updated.conn_handle)
+        {
+            const uint32_t now_ms =
+                (uint32_t)(esp_timer_get_time() / 1000U);
+
+            s_link_diag.phy_count++;
+            s_link_diag.phy_tx = event->phy_updated.tx_phy;
+            s_link_diag.phy_rx = event->phy_updated.rx_phy;
+            s_link_diag.phy_status = event->phy_updated.status;
+            _ble_nimble_port_link_diag_maybe_log(now_ms);
+        }
         return 0;
     case BLE_GAP_EVENT_CONN_UPDATE:
     {
-        struct ble_gap_conn_desc desc;
-        if (ble_gap_conn_find(event->conn_update.conn_handle, &desc) == 0)
+        if (s_link_diag.active &&
+                s_link_diag.conn_handle == event->conn_update.conn_handle)
         {
-            LOG_I("interval_us=%u latency=%u status=%d", desc.conn_itvl * 1250U,
-                  desc.conn_latency, event->conn_update.status);
+            const uint32_t now_ms =
+                (uint32_t)(esp_timer_get_time() / 1000U);
+            struct ble_gap_conn_desc desc;
+
+            s_link_diag.interval_count++;
+            s_link_diag.interval_status = event->conn_update.status;
+            if (ble_gap_conn_find(event->conn_update.conn_handle,
+                                  &desc) == 0)
+            {
+                s_link_diag.interval_us = desc.conn_itvl * 1250U;
+                s_link_diag.interval_latency = desc.conn_latency;
+            }
+            _ble_nimble_port_link_diag_maybe_log(now_ms);
         }
         return 0;
     }

@@ -1,5 +1,6 @@
 #include "lifecycle.h"
 #include <assert.h>
+#include "freertos/task.h"
 #include "ble_link_gatt.h"
 #include "ble_link_service.h"
 #include "ble_nimble_port.h"
@@ -40,6 +41,7 @@ atomic_uint fake_deinit_calls;
 atomic_int fake_adv_state;
 atomic_bool fake_work_registered;
 atomic_bool fake_bridge_fail;
+_Atomic(TaskHandle_t) fake_storage_worker;
 SemaphoreHandle_t fake_start_entered;
 SemaphoreHandle_t fake_start_release;
 SemaphoreHandle_t fake_stop_entered;
@@ -82,6 +84,7 @@ void fake_lifecycle_reset(void)
     atomic_store(&fake_deinit_calls, 0U);
     atomic_store(&fake_adv_state, BLE_ADV_MANAGER_STATE_STOPPED);
     atomic_store(&fake_bridge_fail, false);
+    atomic_store(&fake_storage_worker, NULL);
     atomic_store(&s_pauses, 0U);
     atomic_store(&s_leases, 0U);
     ble_event_router_init();
@@ -323,7 +326,12 @@ esp_err_t ble_nimble_port_begin_cleanup_drain(void)
 }
 esp_err_t ble_nimble_port_storage_error(void)
 {
-    return atomic_load(&fake_storage_error);
+    const esp_err_t error = atomic_load(&fake_storage_error);
+    if (error != ESP_OK)
+    {
+        atomic_store(&fake_storage_worker, xTaskGetCurrentTaskHandle());
+    }
+    return error;
 }
 
 bool ble_nimble_port_cleanup_pending(void)

@@ -15,6 +15,22 @@ static const device_link_service_config_t s_config =
 static atomic_bool s_pause_disabled_write;
 static SemaphoreHandle_t s_policy_entered;
 static SemaphoreHandle_t s_policy_release;
+static atomic_bool s_pause_startup_wait;
+static SemaphoreHandle_t s_startup_release;
+
+uint32_t __real_ulTaskNotifyTake(BaseType_t clear_on_exit, TickType_t timeout);
+
+uint32_t __wrap_ulTaskNotifyTake(BaseType_t clear_on_exit, TickType_t timeout)
+{
+    if (atomic_exchange(&s_pause_startup_wait, false))
+    {
+        /* Hold the very first wait until the initial publication and a
+         * subsequent link event have both notified the worker. */
+        xSemaphoreGive(fake_start_release);
+        assert(xSemaphoreTake(s_startup_release, 2000U) == pdTRUE);
+    }
+    return __real_ulTaskNotifyTake(clear_on_exit, timeout);
+}
 
 esp_err_t __real_nv_storage_set_blob(const char *key, const void *data, size_t size);
 
@@ -366,13 +382,41 @@ static void test_barrier_timeout_keeps_stop_phase(void)
     _deinit();
 }
 
+static void _wait_bound(void)
+{
+    for (unsigned attempt = 0U; attempt < 1000U; ++attempt)
+    {
+        const device_link_service_status_t status = _status();
+        if (status.bound && !status.binding_unknown) return;
+        vTaskDelay(1U);
+    }
+    assert(!"binding snapshot did not settle");
+}
+
 static void _bind_phone(void)
 {
     atomic_store(&fake_flags, BLE_LINK_STATE_FLAG_BOUND);
     fake_lifecycle_event(BLE_PORT_EVENT_RESET);
-    for (unsigned attempt = 0U; attempt < 1000U && !_status().bound; ++attempt)
-        vTaskDelay(1U);
-    assert(_status().bound && !_status().binding_unknown);
+    _wait_bound();
+}
+
+static void test_link_event_coalesced_with_startup(void)
+{
+    StaticSemaphore_t release = {0};
+    _barrier_create(&fake_start_entered, &fake_start_release);
+    s_startup_release = xSemaphoreCreateBinaryStatic(&release);
+    assert(s_startup_release != NULL);
+    atomic_store(&s_pause_startup_wait, true);
+    _init();
+    assert(!_status().bound);
+    atomic_store(&fake_flags, BLE_LINK_STATE_FLAG_BOUND);
+    fake_lifecycle_event(BLE_PORT_EVENT_RESET);
+    xSemaphoreGive(s_startup_release);
+    _wait_bound();
+    vSemaphoreDelete(s_startup_release);
+    s_startup_release = NULL;
+    _barrier_delete(&fake_start_entered, &fake_start_release);
+    _deinit();
 }
 
 static void _wait_revoke_complete(void)
@@ -653,10 +697,17 @@ static void test_sticky_store_error_stops_drain(void)
     assert(device_link_service_deinit(0U) == ESP_FAIL);
     assert(atomic_load(&fake_stop_calls) == 0U);
     assert(host_freertos_live_queues() != 0U);
+    /* Sticky failure retains the service and its queue. Join the exited
+     * host thread here because service teardown cannot reach that step. */
+    assert(host_freertos_wait_no_tasks(1000U));
+    const TaskHandle_t worker = atomic_load(&fake_storage_worker);
+    assert(worker != NULL);
+    vTaskDelete(worker);
 }
 
 int main(void)
 {
+    test_link_event_coalesced_with_startup();
     test_second_barrier_retains_late_disconnect_cleanup();
     test_unsynchronized_start_uses_partial_rollback();
     test_shutdown_retains_cleanup_and_latest_target();

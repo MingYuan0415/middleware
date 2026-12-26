@@ -18,6 +18,8 @@
   或取消。手机拒绝时请求终止。通道忙返回 `ESP_ERR_NOT_FINISHED`，目标不允许返回
   `ESP_ERR_NOT_ALLOWED`，域名解析失败返回 `ESP_ERR_NOT_FOUND`，手机侧 TCP
   连接最终超时返回 `ESP_FAIL`。
+- `dln_playback_id()` 返回当前播放标识，该标识在短暂 ACL 丢失期间保持不变。
+  `dln_playback_begin()` 将该标识固定用于播放连接。显式撤销、绑定变化或停止共享会使它失效。
 - `dln_poll()`、`dln_read()` 和 `dln_write()` 的超时单位为毫秒，零表示轮询。
   读取成功且字节数为零表示 EOF。部分写入成功时按返回字节数推进，超时表示接收零字节。
 - `dln_cancel()` 可中断连接建立和双向 I/O。所有调用返回后，持有方调用一次

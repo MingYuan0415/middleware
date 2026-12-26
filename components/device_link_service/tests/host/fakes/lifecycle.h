@@ -42,6 +42,7 @@ extern atomic_uint fake_deinit_calls;
 extern atomic_int fake_adv_state;
 extern atomic_bool fake_work_registered;
 extern atomic_bool fake_bridge_fail;
+extern _Atomic(TaskHandle_t) fake_storage_worker;
 extern SemaphoreHandle_t fake_start_entered;
 extern SemaphoreHandle_t fake_start_release;
 extern SemaphoreHandle_t fake_stop_entered;

@@ -22,6 +22,7 @@
 #define STREAM_RX_LOW_WATER (BLE_STREAM_RX_SLOTS / 2U)
 #define STREAM_RX_BATCH (BLE_STREAM_RX_SLOTS / 4U)
 #define STREAM_HANDSHAKE_MS 20000U
+#define STREAM_PEER_CLOSE_MS 750U
 #define STREAM_CONSUMED_STEP 65536U
 #define STREAM_TX_WINDOW (2U * STREAM_CONSUMED_STEP)
 #define STREAM_WORKER_STACK 10240U
@@ -181,6 +182,7 @@ static void _stream_abort(device_stream_t *stream)
     if (!stream->closed)
     {
         stream->closed = true;
+        stream->progress = xTaskGetTickCount();
         _stream_signal(stream, stream->readable);
         _stream_signal(stream, stream->writable);
         xSemaphoreGive(s_wake);
@@ -712,8 +714,12 @@ static void _stream_io(void *arg)
             _stream_exit_task();
             return;
         }
-        TickType_t delay = pdMS_TO_TICKS(s_retry ? 2U : 1000U);
-        if (s_sub_generation)
+        TickType_t delay = s_channel_count ? pdMS_TO_TICKS(1000U) : portMAX_DELAY;
+        if (s_retry)
+        {
+            delay = pdMS_TO_TICKS(2U);
+        }
+        if (s_sub_generation && s_notify_delay != portMAX_DELAY)
         {
             const TickType_t elapsed = xTaskGetTickCount() - s_notify_at;
             const TickType_t left = elapsed < s_notify_delay ? s_notify_delay - elapsed : 0;
@@ -852,6 +858,12 @@ void ble_stream_connected(void *channel)
         {
             _stream_abort(stream);
             stream->disconnecting = ble_stream_disconnect(channel);
+        }
+        else
+        {
+            /* Restart the opening deadline even when a quiet subscription
+             * was waiting indefinitely for new activity. */
+            xSemaphoreGive(s_wake);
         }
     }
     _stream_unlock();
@@ -1115,6 +1127,15 @@ void ble_stream_pump(void)
         }
         if (stream->closed && !stream->disconnecting && !s_stopping)
         {
+            /* The phone closes the network socket when it withdraws
+             * sharing. Do not race its disconnect request with a local
+             * NimBLE procedure holding the same channel pointer. The
+             * stream is already closed to all readers and writers. */
+            if (stream->purpose == BLE_STREAM_NETWORK &&
+                    xTaskGetTickCount() - stream->progress < pdMS_TO_TICKS(STREAM_PEER_CLOSE_MS))
+            {
+                continue;
+            }
             stream->disconnecting = ble_stream_disconnect(stream->channel);
             s_retry |= !stream->disconnecting;
         }
@@ -1129,7 +1150,7 @@ void ble_stream_pump(void)
         const uint32_t delay = ble_stream_network_notify(handle, generation);
         _stream_lock();
         s_notify_at = xTaskGetTickCount();
-        s_notify_delay = pdMS_TO_TICKS(delay);
+        s_notify_delay = delay == UINT32_MAX ? portMAX_DELAY : pdMS_TO_TICKS(delay);
         _stream_unlock();
     }
     xSemaphoreGive(s_pumped);

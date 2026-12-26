@@ -33,6 +33,13 @@ esp_err_t network_http_init(esp_http_client_config_t *config, bool phone,
 esp_http_client_handle_t network_http_client(network_http_t *http);
 
 /**
+ * @brief Identify the phone authorization pinned to an audio request.
+ * @param http Request owner, or NULL to query the current authorization.
+ * @return Opaque identifier, zero for Wi-Fi or revoked sharing.
+ */
+uint32_t network_http_playback_id(const network_http_t *http);
+
+/**
  * @brief Switch to per-I/O timeouts after validating long response headers.
  * @param http Client owner on the HTTP worker task.
  */
