@@ -17,6 +17,9 @@ content revision are all owned by `sd_storage_service`.
   confirmation basis.
 - At most four browse sessions; `session_list` uses relative paths and an
   optional cursor.
+- LIST and detail report the full unsigned FAT32 file size through
+  4,294,967,295 bytes on ESP, even with signed 32-bit `off_t`. Directories
+  report zero. Hosts with 64-bit `off_t` retain the full file size.
 - `session_detail/delete` use `file_service_target_t`, carrying the relative
   path, generation, and revision from when the user selected the item. Both
   submission and execution check the version, so a stale target never deletes a

@@ -1,0 +1,65 @@
+#ifndef __BLE_STREAM_H__
+#define __BLE_STREAM_H__
+
+#include <stdbool.h>
+#include "device_stream.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define BLE_STREAM_MTU 512U
+#define BLE_STREAM_LINK_OCTETS 251U
+#define BLE_STREAM_RX_MPS (BLE_STREAM_LINK_OCTETS - 4U)
+#define BLE_STREAM_RX_SLOTS 24U
+#define BLE_STREAM_TX_MAX (BLE_STREAM_RX_MPS - 2U)
+#define BLE_STREAM_IDLE_MS 60000U
+#define BLE_STREAM_FILE 1U
+#define BLE_STREAM_DIAGNOSTICS 2U
+
+/* Host lifecycle and binding hooks owned by ble_nimble_port. */
+esp_err_t ble_stream_register(void);
+esp_err_t ble_stream_start(void);
+void ble_stream_abort(uint32_t generation);
+esp_err_t ble_stream_stop(void);
+void ble_stream_release(void);
+uint32_t ble_stream_authorized_generation(uint16_t handle, bool verify_store);
+esp_err_t ble_stream_binding_load(bool fresh, uint8_t id[16], bool *created);
+esp_err_t ble_stream_binding_clear(void);
+void ble_stream_binding_commit(bool fresh);
+
+/* Only host callbacks touch NimBLE channels and mbufs. */
+typedef enum
+{
+    BLE_STREAM_SENT,
+    BLE_STREAM_STALLED,
+    BLE_STREAM_RETRY,
+    BLE_STREAM_FAILED,
+} ble_stream_send_result_t;
+
+uint8_t ble_stream_capabilities(void);
+void ble_stream_host_online(bool online);
+esp_err_t ble_stream_accept(void *channel, uint16_t handle, uint32_t generation,
+                            size_t tx_limit, const uint8_t *binding);
+void ble_stream_connected(void *channel);
+void ble_stream_disconnected(void *channel);
+void ble_stream_received(void *channel, const uint8_t *bytes, size_t size);
+esp_err_t ble_stream_consumed(uint16_t handle, uint32_t generation, uint16_t stream_id,
+                              uint64_t consumed);
+void ble_stream_unstalled(void *channel, int status);
+void ble_stream_pump(void);
+void ble_stream_schedule(void);
+bool ble_stream_arm(void *channel);
+unsigned ble_stream_rx_credits(void *channel);
+esp_err_t ble_stream_grant(void *channel, unsigned credits);
+bool ble_stream_disconnect(void *channel);
+ble_stream_send_result_t ble_stream_send(void *channel, const uint8_t *bytes, size_t size);
+
+esp_err_t ble_stream_read_exact(device_stream_t *stream, uint8_t *bytes, size_t size);
+esp_err_t ble_stream_diagnostics(device_stream_t *stream);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* __BLE_STREAM_H__ */

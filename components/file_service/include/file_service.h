@@ -36,6 +36,7 @@ typedef struct file_service_config
     /** Mount retry parameters; kept so a failed mount stays retryable. */
     int max_files;
     size_t allocation_unit_size;
+    bool defer_mount; /**< Leave first mount to the board startup path. */
 } file_service_config_t;
 
 /** @brief Volume ownership state published by the service. */
@@ -182,12 +183,38 @@ typedef struct file_service_snapshot
     esp_err_t last_error;               /**< Mirrors the SD owner's last error. */
 } file_service_snapshot_t;
 
+/** @brief Reserved SD root directory, also its own FAT short name. */
+#define FILE_SERVICE_STAGING_DIR "MTXFER"
+
+/**
+ * @brief Validate a UTF-8 relative path for the shared FAT namespace.
+ * @param path NUL-terminated path, empty for the root.
+ * @return ESP_OK, ESP_ERR_INVALID_ARG or ESP_ERR_INVALID_SIZE.
+ */
+esp_err_t file_service_check_relative(const char *path);
+
+/**
+ * @brief Translate a filesystem failure into the service error taxonomy.
+ * @param error Saved errno.
+ * @return Corresponding service reason.
+ */
+file_service_error_reason_t file_service_errno_reason(int error);
+
+/**
+ * @brief Count an external transfer in busy, suspend and shutdown accounting.
+ * @return ESP_OK if admitted, ESP_ERR_INVALID_STATE while unavailable.
+ */
+esp_err_t file_service_transfer_begin(void);
+
+/** @brief Settle one admitted transfer after releasing its handles and lease. */
+void file_service_transfer_end(void);
+
 /**
  * @brief Initialize the service and its worker.
  *
  * The service starts even when no card is present, so a caller can always read
- * the snapshot and submit a mount retry. The initial mount is attempted without
- * formatting.
+ * the snapshot and submit a mount retry. Unless deferred, the initial mount is attempted
+ * without formatting.
  *
  * @param config supplies the mount point and browse root.
  */

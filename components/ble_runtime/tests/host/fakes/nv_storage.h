@@ -18,6 +18,8 @@ esp_err_t nv_storage_erase_key(const char *key);
 void nv_storage_fake_reset(void);
 size_t nv_storage_fake_blob_len(void);
 void nv_storage_fake_fail_next_get(esp_err_t result);
+/** @brief Fail the next blob write or erase before modifying storage. */
+void nv_storage_fake_fail_next_write(void);
 
 #ifdef __cplusplus
 }

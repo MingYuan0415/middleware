@@ -9,6 +9,10 @@ endif()
 idf_component_register(
     SRCS
     "src/ble_runtime.c"
+    "src/device_stream.c"
+    "src/ble_nimble_stream.c"
+    "src/ble_stream_binding.c"
+    "src/ble_stream_diagnostics.c"
     "src/ble_gatt_registry.c"
     "src/ble_nimble_port.c"
     "src/ble_nimble_gatt_database.c"
@@ -40,8 +44,13 @@ idf_component_register(
     device_link
     ${_ble_radio_requires}
     PRIV_REQUIRES
+    mbedtls
     freertos
     mt_log
     nvs_flash
     nv_storage
 )
+
+# IDF 6.1 exposes the RX credit refill target only on the internal CoC channel.
+target_include_directories(${COMPONENT_LIB} PRIVATE
+    "${IDF_PATH}/components/bt/host/nimble/nimble/nimble/host/src")

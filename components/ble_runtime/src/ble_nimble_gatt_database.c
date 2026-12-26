@@ -83,7 +83,8 @@ esp_err_t ble_nimble_gatt_database_register(ble_gatt_access_fn *access)
                 if (ble_gatt_registry_admission_requires_encryption(
                             characteristic->read_admission))
                 {
-                    definition->flags |= BLE_GATT_CHR_F_READ_ENC;
+                    definition->flags |= BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_READ_AUTHEN;
+                    definition->min_key_size = 16;
                 }
             }
             if (characteristic->properties & BLE_GATT_REGISTRY_PROP_WRITE)

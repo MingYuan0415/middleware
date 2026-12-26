@@ -71,6 +71,7 @@ elseif(NOT BLE_RUNTIME_SANITIZER STREQUAL "none")
         "Unsupported BLE_RUNTIME_SANITIZER=${BLE_RUNTIME_SANITIZER}")
 endif()
 foreach(test_target IN ITEMS
+             test_device_stream
              test_ble_runtime
              test_ble_gatt_registry
              test_ble_gap_manager
@@ -95,7 +96,23 @@ foreach(test_target IN ITEMS
              test_ble_nimble_link_events
              test_ble_wifi_recovery
              test_ble_link_gatt)
-    if(test_target STREQUAL test_ble_link_timer_deadline)
+    if(test_target STREQUAL test_device_stream)
+        add_executable(${test_target}
+            ${test_target}.c
+            "${COMPONENT}/src/device_stream.c"
+            "${COMPONENT}/src/ble_gatt_registry.c"
+            "${COMPONENT}/src/ble_nimble_stream.c"
+            "${COMPONENT}/src/ble_nimble_port_revoke_journal.c"
+            "${COMPONENT}/src/ble_stream_binding.c"
+            "${COMPONENT}/src/ble_stream_diagnostics.c"
+            "fakes/nv_storage.c"
+            "fakes/esp_random.c"
+            "${HOST_CONNECTIVITY}/freertos_host.c"
+            "${HOST_CONNECTIVITY}/host_dynamic_semaphore.c")
+        target_include_directories(${test_target} PRIVATE "fakes/stream" "fakes/nimble_host")
+        target_compile_definitions(${test_target} PRIVATE CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS=1)
+        target_link_libraries(${test_target} PRIVATE crypto)
+    elseif(test_target STREQUAL test_ble_link_timer_deadline)
         add_executable(${test_target}
             ${test_target}.c
             "${COMPONENT}/src/ble_link_timer_deadline.c")
@@ -230,17 +247,15 @@ set(BLE_RUNTIME_TESTS
 
 if(BLE_RUNTIME_SANITIZER STREQUAL "thread" AND BLE_RUNTIME_SETARCH
         AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
-    foreach(test_name IN LISTS BLE_RUNTIME_TESTS)
-        add_test(NAME ${test_name} COMMAND
-            ${BLE_RUNTIME_SETARCH} x86_64 -R $<TARGET_FILE:test_${test_name}>)
-    endforeach()
-else()
-    foreach(test_name IN LISTS BLE_RUNTIME_TESTS)
-        add_test(NAME ${test_name} COMMAND $<TARGET_FILE:test_${test_name}>)
-    endforeach()
+    set(test_runner ${BLE_RUNTIME_SETARCH} x86_64 -R)
 endif()
 
+add_test(NAME device_stream COMMAND python3 "${CMAKE_CURRENT_LIST_DIR}/stream_vectors.py"
+    "${PROJECT_ROOT}/contracts/device_link/stream/vectors/golden.json"
+    ${test_runner} $<TARGET_FILE:test_device_stream>)
+set_tests_properties(device_stream PROPERTIES TIMEOUT 30)
 foreach(test_name IN LISTS BLE_RUNTIME_TESTS)
+    add_test(NAME ${test_name} COMMAND ${test_runner} $<TARGET_FILE:test_${test_name}>)
     set_tests_properties(${test_name} PROPERTIES TIMEOUT 10)
 endforeach()
 add_test(NAME ble_wifi_cold_enable COMMAND test_ble_wifi_recovery disabled)

@@ -1,5 +1,11 @@
 menu "BLE Runtime"
 
+config BLE_RUNTIME_STREAM_DIAGNOSTICS
+    bool "Device Link Stream diagnostic transfers"
+    default n
+    help
+        Enable echo, throughput and duplex tests for the authorized bonded peer.
+
 config BLE_RUNTIME_ADV_FAST_INTERVAL_MS
     int "Fast advertising interval in milliseconds"
     range 20 10240

@@ -50,6 +50,7 @@
 #include "ble_nimble_store_reset.h"
 #include "ble_gap_manager.h"
 #include "ble_gatt_registry.h"
+#include "ble_stream.h"
 #include "ble_nimble_port.h"
 #include "ble_nimble_port_task_config.h"
 
@@ -149,6 +150,7 @@ static esp_err_t _ble_nimble_port_link_abort(
     {
         return ESP_ERR_INVALID_ARG;
     }
+    ble_stream_abort(identity->generation);
     return ble_link_service_clear_session_state_if_current(identity);
 }
 
@@ -2702,6 +2704,46 @@ static bool _ble_nimble_port_bond_store_verified(
     return peer_sec.key_size == 16 && our_sec.key_size == 16;
 }
 
+uint32_t ble_stream_authorized_generation(uint16_t handle, bool verify_store)
+{
+    ble_gap_manager_snapshot_t snapshot;
+    const uint32_t flags = ble_link_session_get_state_flags();
+    if (s_port.quiescing || atomic_load(&s_cleanup_draining) ||
+            _ble_nimble_port_storage_error_load() != ESP_OK ||
+            !(flags & BLE_LINK_STATE_FLAG_AUTHENTICATED) ||
+            (flags & (BLE_LINK_STATE_FLAG_TRANSITIONING | BLE_LINK_STATE_FLAG_ERROR)) ||
+            atomic_load(&s_revoke_command_pending) || !s_link_state_lock)
+    {
+        return 0;
+    }
+    xSemaphoreTakeRecursive(s_link_state_lock, portMAX_DELAY);
+    const bool current = ble_gap_manager_get_snapshot(&snapshot) == ESP_OK &&
+                         snapshot.connected && snapshot.conn_handle == handle &&
+                         snapshot.generation == s_timer_generation && handle == s_link_conn_handle &&
+                         !s_terminate_obligation.pending &&
+                         !ble_link_cleanup_terminal_fence_matches(
+                             &s_cleanup_obligations, snapshot.generation, handle);
+    xSemaphoreGiveRecursive(s_link_state_lock);
+    ble_link_dispatcher_facts_t facts;
+    if (!current || ble_link_session_get_facts(snapshot.generation, &facts) != ESP_OK ||
+            !facts.encrypted)
+    {
+        return 0;
+    }
+    if (verify_store)
+    {
+        struct ble_gap_conn_desc desc;
+        /* Only admission callbacks on the host may read the GAP reducer and
+         * the live descriptor. Workers use the synchronized generation facts. */
+        if (s_link_sec_conn != handle || !ble_link_sec_state_peer_admitted(&s_link_sec_state) ||
+                ble_gap_conn_find(handle, &desc) || !_ble_nimble_port_bond_store_verified(&desc))
+        {
+            return 0;
+        }
+    }
+    return snapshot.generation;
+}
+
 static bool _ble_nimble_port_pairing_window_open(void)
 {
     return (ble_link_session_get_state_flags() &
@@ -2844,6 +2886,26 @@ static void _ble_nimble_port_clear_provisional_tracking(void)
     }
 }
 
+static void _ble_nimble_port_tune_link(uint16_t handle)
+{
+    /* 2120 us accommodates a full encrypted 251-octet PDU even at 1M. */
+    const int dle = ble_gap_set_data_len(handle, BLE_STREAM_LINK_OCTETS, 2120U);
+    uint8_t tx = 0;
+    uint8_t rx = 0;
+    int phy = ble_gap_read_le_phy(handle, &tx, &rx);
+    if (!phy && (tx != BLE_GAP_LE_PHY_2M || rx != BLE_GAP_LE_PHY_2M))
+    {
+        phy = ble_gap_set_prefered_le_phy(handle, BLE_GAP_LE_PHY_2M_MASK,
+                                          BLE_GAP_LE_PHY_2M_MASK, 0);
+    }
+#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
+    LOG_I("encrypted link PHY tx/rx=%u/%u DLE rc=%d PHY rc=%d", tx, rx, dle, phy);
+#else
+    (void)dle;
+    (void)phy;
+#endif
+}
+
 /**
  * @brief Apply the actions returned by the link security reducer.
  *
@@ -2865,6 +2927,7 @@ static void _ble_nimble_port_apply_sec_actions(
     {
         (void)ble_link_session_handle_event(
             generation, BLE_LINK_SESSION_EVENT_LINK_ENCRYPTED);
+        _ble_nimble_port_tune_link(conn_handle);
     }
     if ((actions & BLE_LINK_SEC_ACTION_REPORT_BOND_VERIFIED) != 0U)
     {
@@ -2890,6 +2953,7 @@ static void _ble_nimble_port_apply_sec_actions(
              * be externally visible. */
             _ble_nimble_port_commit_provisional_bond(
                 generation, conn_handle);
+            ble_stream_binding_commit(true);
             ble_link_service_wake_owner();
         }
         else
@@ -3339,17 +3403,12 @@ exit:
 
 static esp_err_t _ble_nimble_port_invalidate_authorization(void)
 {
-    esp_err_t result = ESP_OK;
-
+    ble_stream_abort(0);
     ble_link_service_clear_session_state();
     const esp_err_t session_result =
         ble_link_session_set_authorization(false, 0U);
 
-    if (result == ESP_OK && session_result != ESP_OK)
-    {
-        result = session_result;
-    }
-    return result;
+    return session_result == ESP_OK ? ble_stream_binding_clear() : session_result;
 }
 
 /**
@@ -3561,6 +3620,14 @@ static esp_err_t _ble_nimble_port_reconcile_storage_locked(void)
         {
             result = bound_result;
             goto exit;
+        }
+        if (matching_bond)
+        {
+            ble_stream_binding_commit(false);
+        }
+        else
+        {
+            result = ble_stream_binding_clear();
         }
     }
 
@@ -4261,6 +4328,11 @@ static esp_err_t _ble_nimble_port_execute_revoke_locked(void)
     {
         return clear_result;
     }
+    const esp_err_t binding_result = ble_stream_binding_clear();
+    if (binding_result != ESP_OK)
+    {
+        return binding_result;
+    }
     const esp_err_t delete_result = _ble_nimble_port_delete_all_bonds();
 
     if (delete_result != ESP_OK)
@@ -4346,6 +4418,7 @@ esp_err_t ble_nimble_port_revoke_binding(void)
     }
     else
     {
+        ble_stream_abort(0);
         result = atomic_exchange_explicit(&s_revoke_command_error, ESP_OK,
                                           memory_order_acq_rel);
         if (result == ESP_OK &&
@@ -4384,6 +4457,7 @@ esp_err_t ble_nimble_port_request_disconnect(void)
         .conn_handle = snapshot.conn_handle,
     };
 
+    ble_stream_abort(identity.generation);
     return _ble_nimble_port_retain_terminate(&identity) ?
            ESP_OK : ESP_ERR_INVALID_STATE;
 }
@@ -4426,6 +4500,7 @@ esp_err_t ble_nimble_port_begin_cleanup_drain(void)
         _ble_nimble_port_smp_wake_owner(NULL);
     }
     atomic_store_explicit(&s_cleanup_draining, true, memory_order_release);
+    ble_stream_abort(0);
     const esp_err_t stop_result = _ble_nimble_port_wait_for_adv_stopped(
                                       BLE_ADV_MANAGER_PAUSE_REASON_SERVICE_SHUTDOWN);
 
@@ -4910,6 +4985,27 @@ static int _ble_nimble_port_gap_event(
         }
         break;
     }
+#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
+    case BLE_GAP_EVENT_DATA_LEN_CHG:
+        LOG_I("DLE tx/rx octets=%u/%u time_us=%u/%u",
+              event->data_len_chg.max_tx_octets, event->data_len_chg.max_rx_octets,
+              event->data_len_chg.max_tx_time, event->data_len_chg.max_rx_time);
+        return 0;
+    case BLE_GAP_EVENT_PHY_UPDATE_COMPLETE:
+        LOG_I("PHY tx/rx=%u/%u status=%d", event->phy_updated.tx_phy,
+              event->phy_updated.rx_phy, event->phy_updated.status);
+        return 0;
+    case BLE_GAP_EVENT_CONN_UPDATE:
+    {
+        struct ble_gap_conn_desc desc;
+        if (ble_gap_conn_find(event->conn_update.conn_handle, &desc) == 0)
+        {
+            LOG_I("interval_us=%u latency=%u status=%d", desc.conn_itvl * 1250U,
+                  desc.conn_latency, event->conn_update.status);
+        }
+        return 0;
+    }
+#endif
     case BLE_GAP_EVENT_MTU:
         if (event->mtu.channel_id != BLE_L2CAP_CID_ATT)
         {
@@ -5316,6 +5412,7 @@ static void _ble_nimble_port_on_reset(int reason)
 {
     ble_port_event_t event;
 
+    ble_stream_abort(0);
     atomic_store_explicit(&s_adv_host_ready, false, memory_order_release);
     if (s_smp_io_initialized)
     {
@@ -5927,6 +6024,7 @@ static esp_err_t _ble_nimble_port_rollback_init(
     {
         return event_cleanup;
     }
+    ble_stream_release();
     _ble_nimble_port_restore_store_write();
     const esp_err_t cleanup = s_port.nimble_init_attempted
                               ? nimble_port_deinit()
@@ -6098,6 +6196,11 @@ static esp_err_t _ble_nimble_port_init(void)
         }
         if (!ble_gatt_registry_is_sealed())
         {
+            result = ble_stream_register();
+            if (result != ESP_OK)
+            {
+                return _ble_nimble_port_rollback_init(result, false, false, false);
+            }
             const esp_err_t seal_result = ble_gatt_registry_seal();
 
             if (seal_result != ESP_OK)
@@ -6233,6 +6336,10 @@ static esp_err_t _ble_nimble_port_init(void)
     }
 
     result = ble_nimble_gatt_database_register(_ble_nimble_port_access_bridge);
+    if (result == ESP_OK)
+    {
+        result = ble_stream_start();
+    }
     if (result != ESP_OK)
     {
         const esp_err_t cleanup = _ble_nimble_port_rollback_init(
@@ -6301,6 +6408,11 @@ static esp_err_t _ble_nimble_port_stop(void)
     if (s_port.deinit_failed)
     {
         return s_port.deinit_error;
+    }
+    const esp_err_t stream_result = ble_stream_stop();
+    if (stream_result != ESP_OK)
+    {
+        return stream_result;
     }
     if (s_smp_io_initialized)
     {
@@ -6398,6 +6510,7 @@ static esp_err_t _ble_nimble_port_deinit(void)
         {
             return event_cleanup;
         }
+        ble_stream_release();
         _ble_nimble_port_restore_store_write();
         const esp_err_t result = s_port.nimble_init_attempted
                                  ? nimble_port_deinit()

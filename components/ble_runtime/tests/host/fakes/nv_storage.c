@@ -20,6 +20,7 @@ typedef struct nv_storage_fake_entry
 static nv_storage_fake_entry_t s_entries[NV_STORAGE_FAKE_KEYS];
 static pthread_mutex_t s_mutex = PTHREAD_MUTEX_INITIALIZER;
 static esp_err_t s_next_get_result = ESP_OK;
+static bool s_fail_write;
 
 static void _lock(void)
 {
@@ -80,6 +81,12 @@ esp_err_t nv_storage_set_blob(const char *key, const void *data, size_t len)
         return ESP_ERR_INVALID_ARG;
     }
     _lock();
+    if (s_fail_write)
+    {
+        s_fail_write = false;
+        _unlock();
+        return ESP_FAIL;
+    }
     nv_storage_fake_entry_t *entry = _find_entry_locked(key);
 
     if (entry == NULL)
@@ -144,6 +151,12 @@ esp_err_t nv_storage_erase_key(const char *key)
         return ESP_ERR_INVALID_ARG;
     }
     _lock();
+    if (s_fail_write)
+    {
+        s_fail_write = false;
+        _unlock();
+        return ESP_FAIL;
+    }
     nv_storage_fake_entry_t *entry = _find_entry_locked(key);
 
     if (entry == NULL)
@@ -163,6 +176,7 @@ void nv_storage_fake_reset(void)
     _lock();
     memset(s_entries, 0, sizeof(s_entries));
     s_next_get_result = ESP_OK;
+    s_fail_write = false;
     _unlock();
 }
 
@@ -186,5 +200,12 @@ void nv_storage_fake_fail_next_get(esp_err_t result)
 {
     _lock();
     s_next_get_result = result;
+    _unlock();
+}
+
+void nv_storage_fake_fail_next_write(void)
+{
+    _lock();
+    s_fail_write = true;
     _unlock();
 }

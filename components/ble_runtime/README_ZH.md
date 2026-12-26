@@ -3,7 +3,7 @@
 # ble_runtime
 
 `ble_runtime` 是 ESP-IDF NimBLE 主机生命周期与 `ble_hs_cfg` 的唯一所有者。
-它提供 GAP 接纳、广播、静态 GATT 数据库、Device Link 1.1 传输、数字比较
+它提供 GAP 接纳、广播、静态 GATT 数据库、Device Link 1.1 和 Stream v1 传输、数字比较
 （Numeric Comparison）以及持久 bond 存储的协调。其他组件必须使用其公共 API，
 而不是直接调用 `nimble_port_*` 或修改 `ble_hs_cfg`。
 
@@ -61,7 +61,7 @@ MTU/CCCD 事实不要求加密；命令接纳仍要求既有的 bond 传输安�
 
 ## Device Link 1.1 GATT
 
-数据库包含一个服务与两个特征：
+Device Link 1.1 服务提供两个特征。
 
 - `command_rx`：已认证的 Write Request。
 - `server_tx`：已认证的 Indicate，CCCD 值为 `02 00`。
@@ -94,6 +94,55 @@ SENT 不是终态结果。匹配的确认、错误、超时或拆除会恰好退
 任何内容；较新的观察会合并进最新的待处理状态，并在旧帧被确认或拒绝后保留。
 失败的终态/ACK indication 保留操作记录以供 GET_OPERATION/ACK 恢复；失败的
 ACCEPTED 绝不启用终态事件。
+
+## Device Link Stream v1
+
+每条 ACL 通过认证后，读取独立的 Info 特征以获取版本、PSM 和能力位。
+读取 Info、写入 Stream Consumed 和接纳 LE L2CAP 面向连接的通道（CoC）
+均要求当前连接已加密、已认证，且具备使用 16 字节密钥的 Secure Connections 绑定。
+宿主同时只接纳一条 CoC。
+20 秒的握手期限包括发送响应的时间。握手后，连续 60 秒没有数据进展就会结束会话。
+
+运行时在 `ble.stream.id` 中为已提交的绑定保存随机生成的 16 字节标识。
+恢复绑定时复用此标识。升级缺少标识的旧绑定时，运行时创建标识并请求发送
+Service Changed。本地撤销先擦除标识，再删除绑定。加载或保存失败时拒绝 OPEN。
+只有成功响应携带绑定标识。
+
+OPEN 请求用两个字节指定版本和用途。20 字节的响应依次包含状态、版本、
+16 字节的绑定标识和小端序的 16 位流标识。每次 OPEN 成功时分配新的非零流标识，
+回绕时跳过零。拒绝时两个标识均清零。对端 MPS 为 23 时，一个 SDU 即可容纳响应。
+
+CoC 双向均传输连续字节。OPEN 后，若提交下一个 SDU 会使下行未确认数据超过
+128 KiB，发送任务就暂停提交。NimBLE 接收 SDU 时计入全部字节，包括协议头和尾部。
+即使接收后暂缓发送，也只计一次。手机通过 Stream Consumed（GATT Write Request）
+报告累计读取字节数，按 64 KiB 的正整数倍上报，可合并多次进度。写入值按小端序
+依次编码 16 位流标识和 64 位累计字节数。回调校验 ACL 句柄和连接代次后直接唤醒
+发送任务。格式错误或超出已发送字节数的报告会被拒绝。过期或重复报告会被忽略，
+不延长空闲期限。诊断构建在通道分离时记录因窗口不足而等待的次数。
+
+[device_stream.h](include/device_stream.h) 提供文件传输接口。
+
+| 接口 | 行为 |
+| --- | --- |
+| `device_stream_set_file_handler()` | 在宿主启动前注册回调和调用方持有的上下文。传入 `NULL` 可禁用文件会话。宿主在线或仍有会话或工作任务时返回 `ESP_ERR_INVALID_STATE`。 |
+| `device_stream_read()` | 在缓冲区容量内返回可用字节。一次读取可以只取出一个 SDU 的一部分。出错时接收计数为零。 |
+| `device_stream_write()` | 成功表示全部数据已按序入队。超时或关闭时，前缀可能已经入队。 |
+| `device_stream_close()` | 中止会话，唤醒阻塞的读写，停止提交待发数据。 |
+
+会话工作任务在回调期间借出流和绑定标识。需要断点续传时应复制标识。
+一个读者和一个写者可并发运行。读写超时以毫秒计，零表示轮询。
+回调返回前应等待辅助任务结束。正常返回后，对端可读完输出再关闭通道。
+ACL 断开或宿主停止会中断读写并返回 `ESP_ERR_INVALID_STATE`。停止流程等待
+I/O 调度任务退出。此时回调可能仍在收尾，上下文须保持有效直至回调返回。
+收尾期间的新文件会话收到 BUSY。
+
+NimBLE 回调管理通道缓冲区和信用额度。会话工作任务使用 PSRAM 中的有界接收队列。
+本地 CoC MPS 为 247 字节。发送 SDU 的有效载荷上限取 245 字节、对端 MTU 和
+对端 MPS 减去 2 字节三者中的最小值。按请求的链路数据长度，245 字节的有效载荷
+加上 2 字节的 SDU 长度字段和 4 字节的 L2CAP 头，正好占满一个 251 字节的数据包。
+
+`CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS` 默认关闭。在调试构建中启用后可进行
+回显、上传、下载和双向传输，尾部携带 SHA-256 和内部堆信息。该选项独立于显示诊断。
 
 ## 数字比较
 
@@ -176,6 +225,16 @@ engine 与调度器一起运行。它覆盖同 handle 重连下的断开/重置�
 之间保留 GATT 注册；SDK 回调与射频硬件仍在此 harness 之外。
 这些辅助函数不模拟 `ble_nimble_port.c` 或 SDK 的全部内容。在 x86_64 上，当
 `setarch` 可用时 CTest 会为 TSan 禁用 ASLR。
+
+流测试运行时通过 Python 3 读取 `contracts/device_link/stream/vectors/golden.json`，
+使用 OpenSSL libcrypto 计算 SHA-256。测试在 NimBLE、存储和 RTOS 的模拟边界上
+运行 GATT 注册表、流适配器、会话工作任务及诊断逻辑，验证对端 MPS 分别为
+247 和 39 字节时，发送的 SDU 分别达到 245 和 37 字节。测试还检查 Info、
+MPS 为 23 时的 OPEN、Stream Consumed 授权及校验、窗口耗尽和恢复、重试计数、
+缺少消费报告时的超时、10 MiB 双向传输样例、摘要和尾部字节、绑定恢复、
+原生信用耗尽、陈旧连接代次、超时、关闭和重启后的内存池复用。
+宿主模拟 ACL 授权决策和缓冲区所有权。SDK 的实际信用
+传递需要硬件验证。
 
 宿主测试不证明 ESP32-S3 的 NimBLE 回调时序、NVS 持久化、射频行为、重置/
 冷启动行为，或与 Android 的互操作性。

@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -129,7 +130,7 @@ static browse_session_t *_session(uint32_t id)
     return NULL;
 }
 
-static file_service_error_reason_t _errno_reason(int error)
+file_service_error_reason_t file_service_errno_reason(int error)
 {
     switch (error)
     {
@@ -218,26 +219,59 @@ static esp_err_t _reject(file_service_result_t *result, esp_err_t error,
     return error;
 }
 
-static esp_err_t _check_relative(const char *path)
+/* FatFs treats control bytes as path terminators and trims dots/spaces.
+ * Reject aliases before passing a path to the VFS. */
+static bool _file_valid_name(const char *name, size_t size)
+{
+    if (size == 0 || name[size - 1] == '.' || name[size - 1] == ' ') return false;
+    const unsigned char *bytes = (const unsigned char *)name;
+    for (size_t i = 0; i < size;)
+    {
+        unsigned char first = bytes[i++];
+        if (first < 0x80)
+        {
+            if (first < 32 || first == 127 || strchr("\\:*?\"<>|", first)) return false;
+            continue;
+        }
+        if (first < 0xc2 || first > 0xf4) return false;
+        size_t extra = first < 0xe0 ? 1 : first < 0xf0 ? 2 : 3;
+        if (extra > size - i) return false;
+        /* Reject overlong forms, UTF-16 surrogates and values above U+10FFFF. */
+        if ((first == 0xe0 && bytes[i] < 0xa0) || (first == 0xed && bytes[i] >= 0xa0) ||
+                (first == 0xf0 && bytes[i] < 0x90) || (first == 0xf4 && bytes[i] >= 0x90))
+            return false;
+        for (size_t j = 0; j < extra; ++j)
+        {
+            if ((bytes[i++] & 0xc0) != 0x80) return false;
+        }
+    }
+    return true;
+}
+
+static bool _file_reserved(const char *name, size_t size)
+{
+    return size == sizeof(FILE_SERVICE_STAGING_DIR) - 1 &&
+           strncasecmp(name, FILE_SERVICE_STAGING_DIR, size) == 0;
+}
+
+esp_err_t file_service_check_relative(const char *path)
 {
     if (path == NULL) return ESP_ERR_INVALID_ARG;
     const size_t length = strnlen(path, FILE_SERVICE_PATH_BYTES);
     if (length == FILE_SERVICE_PATH_BYTES) return ESP_ERR_INVALID_SIZE;
     if (length == 0U) return ESP_OK;
-    if (path[0] == '/' || path[length - 1U] == '/') return ESP_ERR_INVALID_ARG;
     const char *part = path;
-    while (*part != '\0')
+    for (;;)
     {
         const char *end = strchr(part, '/');
         const size_t size = end != NULL ? (size_t)(end - part) : strlen(part);
-        if (size == 0U || (size == 1U && part[0] == '.') ||
-                (size == 2U && part[0] == '.' && part[1] == '.') ||
-                memchr(part, '\\', size) != NULL) return ESP_ERR_INVALID_ARG;
-        if (size >= FILE_SERVICE_NAME_BYTES) return ESP_ERR_INVALID_SIZE;
-        if (end == NULL) break;
+        /* FF_LFN_BUF is the byte budget for returning names in UTF-8. */
+        if (size > 255U) return ESP_ERR_INVALID_SIZE;
+        if (!_file_valid_name(part, size) || (part == path && _file_reserved(part, size)))
+            return ESP_ERR_INVALID_ARG;
+        if (end == NULL) return ESP_OK;
         part = end + 1;
     }
-    return ESP_OK;
 }
 
 /* Validate every component, including the configured root. Even symlinks
@@ -257,7 +291,7 @@ static esp_err_t _check_backend(char *path, int *system_error)
         if (status != 0)
         {
             *system_error = error;
-            return _reason_error(_errno_reason(error));
+            return _reason_error(file_service_errno_reason(error));
         }
         if (S_ISLNK(info.st_mode)) return ESP_ERR_INVALID_ARG;
         if (saved == '\0') break;
@@ -266,7 +300,7 @@ static esp_err_t _check_backend(char *path, int *system_error)
     if (realpath(path, canonical) == NULL)
     {
         *system_error = errno;
-        return _reason_error(_errno_reason(*system_error));
+        return _reason_error(file_service_errno_reason(*system_error));
     }
     if (strlen(canonical) >= FILE_SERVICE_PATH_BYTES) return ESP_ERR_INVALID_SIZE;
 #else
@@ -304,7 +338,7 @@ static esp_err_t _child_stat(const char *directory, const char *name,
     if (status != 0)
     {
         *system_error = errno;
-        return _reason_error(_errno_reason(*system_error));
+        return _reason_error(file_service_errno_reason(*system_error));
     }
 #ifndef ESP_PLATFORM
     if (S_ISLNK(info->st_mode)) return ESP_ERR_INVALID_ARG;
@@ -321,6 +355,16 @@ static bool _cancelled(request_slot_t *slot)
     return cancelled;
 }
 
+static uint64_t _file_size(const struct stat *info)
+{
+    if (!S_ISREG(info->st_mode)) return 0;
+#ifdef ESP_PLATFORM
+    /* FatFs stores unsigned FAT32 sizes in the VFS's signed 32-bit off_t. */
+    if (sizeof(off_t) == 4) return (uint32_t)info->st_size;
+#endif
+    return info->st_size > 0 ? (uint64_t)info->st_size : 0;
+}
+
 static esp_err_t _list(request_slot_t *slot, int *system_error)
 {
     worker_workspace_t *work = &s_files.pool->work;
@@ -332,7 +376,7 @@ static esp_err_t _list(request_slot_t *slot, int *system_error)
     if (directory == NULL)
     {
         *system_error = errno;
-        return _reason_error(_errno_reason(*system_error));
+        return _reason_error(file_service_errno_reason(*system_error));
     }
     bool files_pass = slot->cursor.valid && slot->cursor.files_pass;
     long offset = slot->cursor.valid ? (long)slot->cursor.offset : 0L;
@@ -346,7 +390,7 @@ static esp_err_t _list(request_slot_t *slot, int *system_error)
         if (offset < 0L)
         {
             *system_error = errno;
-            error = _reason_error(_errno_reason(*system_error));
+            error = _reason_error(file_service_errno_reason(*system_error));
             break;
         }
         errno = 0;
@@ -357,7 +401,7 @@ static esp_err_t _list(request_slot_t *slot, int *system_error)
             if (saved != 0)
             {
                 *system_error = saved;
-                error = _reason_error(_errno_reason(saved));
+                error = _reason_error(file_service_errno_reason(saved));
                 break;
             }
             if (!files_pass)
@@ -369,6 +413,8 @@ static esp_err_t _list(request_slot_t *slot, int *system_error)
             break;
         }
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
+            continue;
+        if (!slot->relative_path[0] && _file_reserved(entry->d_name, strlen(entry->d_name)))
             continue;
         struct stat info;
         error = _child_stat(work->path, entry->d_name, &info, system_error);
@@ -389,7 +435,7 @@ static esp_err_t _list(request_slot_t *slot, int *system_error)
         file_service_entry_t *record = &batch->entries[batch->count++];
         strcpy(record->name, entry->d_name);
         record->kind = is_directory ? FILE_SERVICE_ENTRY_DIRECTORY : FILE_SERVICE_ENTRY_FILE;
-        record->size_bytes = !is_directory && info.st_size > 0 ? (uint64_t)info.st_size : 0U;
+        record->size_bytes = _file_size(&info);
         record->has_mtime = info.st_mtime > 0;
         record->modified_epoch_s = info.st_mtime > 0 ? (uint32_t)info.st_mtime : 0U;
     }
@@ -397,7 +443,7 @@ static esp_err_t _list(request_slot_t *slot, int *system_error)
     if (close_status != 0 && error == ESP_OK)
     {
         *system_error = errno;
-        error = _reason_error(_errno_reason(*system_error));
+        error = _reason_error(file_service_errno_reason(*system_error));
     }
     batch->has_more = has_more;
     batch->generation = slot->generation;
@@ -419,7 +465,7 @@ static esp_err_t _detail(request_slot_t *slot, int *system_error)
     if (stat(s_files.pool->work.path, &info) != 0)
     {
         *system_error = errno;
-        return _reason_error(_errno_reason(*system_error));
+        return _reason_error(file_service_errno_reason(*system_error));
     }
     if (!S_ISDIR(info.st_mode) && !S_ISREG(info.st_mode)) return ESP_ERR_INVALID_ARG;
     file_service_detail_t *detail = &s_files.pool->work.detail;
@@ -428,7 +474,7 @@ static esp_err_t _detail(request_slot_t *slot, int *system_error)
     strcpy(detail->name, name != NULL ? name + 1 : slot->relative_path);
     strcpy(detail->relative_path, slot->relative_path);
     detail->kind = S_ISDIR(info.st_mode) ? FILE_SERVICE_ENTRY_DIRECTORY : FILE_SERVICE_ENTRY_FILE;
-    detail->size_bytes = S_ISREG(info.st_mode) && info.st_size > 0 ? (uint64_t)info.st_size : 0U;
+    detail->size_bytes = _file_size(&info);
     detail->has_mtime = info.st_mtime > 0;
     detail->modified_epoch_s = info.st_mtime > 0 ? (uint32_t)info.st_mtime : 0U;
     detail->generation = slot->generation;
@@ -469,7 +515,7 @@ static esp_err_t _delete(request_slot_t *slot, int *system_error,
     if (stat(path, &info) != 0)
     {
         *system_error = errno;
-        return _reason_error(_errno_reason(*system_error));
+        return _reason_error(file_service_errno_reason(*system_error));
     }
     const bool is_directory = S_ISDIR(info.st_mode);
     if (!is_directory && !S_ISREG(info.st_mode)) return ESP_ERR_INVALID_ARG;
@@ -485,7 +531,7 @@ static esp_err_t _delete(request_slot_t *slot, int *system_error,
     if ((is_directory ? rmdir(path) : unlink(path)) != 0)
     {
         *system_error = errno;
-        *reason = _errno_reason(*system_error);
+        *reason = file_service_errno_reason(*system_error);
         if (is_directory && *system_error == EACCES && _directory_nonempty(path))
             *reason = FILE_SERVICE_ERROR_NOT_EMPTY;
         return _reason_error(*reason);
@@ -723,7 +769,7 @@ static void _execute(request_slot_t *slot)
         }
     }
     if (error != ESP_OK && reason == FILE_SERVICE_ERROR_NONE)
-        reason = system_error != 0 ? _errno_reason(system_error) : _esp_reason(error);
+        reason = system_error != 0 ? file_service_errno_reason(system_error) : _esp_reason(error);
     _finish(slot, error, reason, system_error, true);
 }
 
@@ -785,7 +831,7 @@ esp_err_t file_service_init(const file_service_config_t *config)
     if (config == NULL || config->mount_path == NULL || config->mount_path[0] != '/' ||
             strlen(config->mount_path) >= FILE_SERVICE_PATH_BYTES ||
             (config->root_relative_path != NULL &&
-             _check_relative(config->root_relative_path) != ESP_OK))
+             file_service_check_relative(config->root_relative_path) != ESP_OK))
         return ESP_ERR_INVALID_ARG;
     const size_t allocation_unit = config->allocation_unit_size;
     if (allocation_unit != 0U &&
@@ -822,23 +868,26 @@ esp_err_t file_service_init(const file_service_config_t *config)
         _free_resources();
         return ESP_ERR_NO_MEM;
     }
-    sd_storage_service_snapshot_t storage = {0};
-    (void)sd_storage_service_get_snapshot(&storage);
-    request_slot_t *initial = &s_files.pool->storage;
-    initial->type = REQUEST_STORAGE;
-    initial->action = FILE_SERVICE_STORAGE_MOUNT;
-    initial->generation = storage.generation;
-    initial->revision = storage.revision;
     s_files.space.last_error = ESP_ERR_INVALID_STATE;
-    /* Reserve/count initial mount before a worker or observer can see it. */
-    _lock();
-    const bool queued = _accept(initial, NULL);
-    _unlock();
-    if (!queued)
+    request_slot_t *initial = &s_files.pool->storage;
+    if (!config->defer_mount)
     {
-        _finish(initial, ESP_ERR_INVALID_STATE, FILE_SERVICE_ERROR_BUSY, 0, false);
-        _free_resources();
-        return ESP_ERR_NO_MEM;
+        sd_storage_service_snapshot_t storage = {0};
+        (void)sd_storage_service_get_snapshot(&storage);
+        initial->type = REQUEST_STORAGE;
+        initial->action = FILE_SERVICE_STORAGE_MOUNT;
+        initial->generation = storage.generation;
+        initial->revision = storage.revision;
+        /* Reserve/count initial mount before a worker or observer can see it. */
+        _lock();
+        const bool queued = _accept(initial, NULL);
+        _unlock();
+        if (!queued)
+        {
+            _finish(initial, ESP_ERR_INVALID_STATE, FILE_SERVICE_ERROR_BUSY, 0, false);
+            _free_resources();
+            return ESP_ERR_NO_MEM;
+        }
     }
     s_files.initialized = true;
     if (xTaskCreatePinnedToCoreWithCaps(_worker, "file_service", FILE_SERVICE_TASK_STACK,
@@ -875,6 +924,28 @@ esp_err_t file_service_deinit(void)
     s_files.initialized = false;
     _free_resources();
     return ESP_OK;
+}
+
+esp_err_t file_service_transfer_begin(void)
+{
+    if (!s_files.initialized) return ESP_ERR_INVALID_STATE;
+    _lock();
+    const bool admitted = !s_files.suspended;
+    if (admitted) ++s_files.pending;
+    _unlock();
+    return admitted ? ESP_OK : ESP_ERR_INVALID_STATE;
+}
+
+void file_service_transfer_end(void)
+{
+    _lock();
+    --s_files.pending;
+    if (s_files.stopping && !s_files.pending)
+    {
+        request_slot_t *wake = NULL;
+        (void)xQueueSend(s_files.queue, &wake, 0U);
+    }
+    _unlock();
 }
 
 esp_err_t file_service_suspend(uint32_t timeout_ms)
@@ -1031,7 +1102,7 @@ static esp_err_t _submit(uint32_t id, request_type_t type, const char *path,
                          const file_service_cursor_t *cursor,
                          const file_service_target_t *target, file_service_result_t *result)
 {
-    esp_err_t error = _check_relative(path);
+    esp_err_t error = file_service_check_relative(path);
     if (error != ESP_OK) return _reject(result, error, _esp_reason(error));
     if (!s_files.initialized)
         return _reject(result, ESP_ERR_INVALID_STATE, FILE_SERVICE_ERROR_BUSY);

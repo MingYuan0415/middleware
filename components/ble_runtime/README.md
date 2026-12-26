@@ -4,7 +4,7 @@
 
 `ble_runtime` is the sole owner of the ESP-IDF NimBLE host lifecycle and
 `ble_hs_cfg`. It provides GAP admission, advertising, the static GATT database,
-Device Link 1.1 transport, Numeric Comparison, and persistent bond-store
+Device Link 1.1 and Stream v1 transport, Numeric Comparison, and persistent bond-store
 coordination. Other components must use its public APIs rather than calling
 `nimble_port_*` or changing `ble_hs_cfg` directly.
 
@@ -73,7 +73,7 @@ window-ineligible bonds are deleted and their ACL is terminated.
 
 ## Device Link 1.1 GATT
 
-The database contains one service and two characteristics:
+The Device Link 1.1 service exposes two characteristics.
 
 - `command_rx`: authenticated Write Request.
 - `server_tx`: authenticated Indicate with CCCD value `02 00`.
@@ -114,6 +114,63 @@ Repeated pumps while a frame is in flight submit nothing; newer observations
 coalesce into the latest pending state and survive confirmation or rejection of
 the older frame. Failed terminal/ACK indications retain the operation record
 for GET_OPERATION/ACK recovery; failed ACCEPTED never enables a terminal event.
+
+## Device Link Stream v1
+
+Read the separate Info characteristic on each authenticated ACL for the version,
+PSM and capabilities. Info, Stream Consumed and LE L2CAP connection-oriented
+channel (CoC) admission require an encrypted, authenticated Secure Connections
+bond with a 16-byte key.
+The host accepts one CoC at a time. The 20-second handshake deadline includes
+response transmission. After opening, 60 seconds without data progress ends the session.
+
+The runtime stores a random 16-byte ID per committed bond in `ble.stream.id`.
+Restore reuses the ID. Upgrading a bond without an ID creates one and requests
+Service Changed. Local revoke erases the ID before deleting the bond. A failed
+load or save denies OPEN. Only a successful response carries the binding ID.
+
+The two-byte OPEN request selects version and purpose. The 20-byte response
+contains status, version, the 16-byte binding ID and a little-endian 16-bit
+stream ID. A successful OPEN assigns a new nonzero stream ID, skipping zero
+on wrap. A refusal clears both IDs. The response fits one SDU at peer MPS 23.
+
+Both CoC directions carry continuous bytes. After OPEN, the pump pauses before
+submitting an SDU that would put more than 128 KiB of downstream data in flight.
+This counts all headers and trailers once NimBLE accepts the SDU, including
+stalled submissions. The phone reports cumulative bytes read in positive
+64 KiB multiples via Stream Consumed (GATT Write Request, little-endian 16-bit
+stream ID followed by a 64-bit count). Reports can skip intermediate boundaries.
+The callback checks the ACL handle and generation and wakes the pump directly.
+It rejects malformed or beyond-sent counts and ignores stale or duplicate reports
+without extending the idle deadline. Diagnostic builds log the number of window
+waits at detach.
+
+[device_stream.h](include/device_stream.h) exposes the file transport.
+
+| API | Behavior |
+| --- | --- |
+| `device_stream_set_file_handler()` | Register a callback and caller-owned context before host startup. Passing `NULL` disables file sessions. Registration returns `ESP_ERR_INVALID_STATE` while online or while a session or worker still exists. |
+| `device_stream_read()` | Returns available bytes up to capacity. A read can split an SDU. Errors leave the received count at zero. |
+| `device_stream_write()` | Success queues the complete buffer in order. A timeout or closure can leave a prefix queued. |
+| `device_stream_close()` | Aborts the session, wakes blocked I/O and stops submission of pending data. |
+
+The session worker lends the stream and ID to the callback. Copy the ID for
+resume records. One reader and one writer may run concurrently. I/O timeouts
+are in milliseconds, with zero for polling. Join helpers before returning.
+A normal return lets the peer drain output and close. ACL loss or host stop
+interrupts I/O with `ESP_ERR_INVALID_STATE`. Stop waits for the I/O pump.
+A retiring callback can outlive stop and needs its context until it returns.
+A new file session during retirement receives BUSY.
+
+NimBLE callbacks own channel buffers and credits. The session worker uses a
+bounded receive queue in PSRAM. The local CoC MPS is 247 bytes. The outbound
+SDU payload limit is the minimum of 245 bytes, the peer MTU and the peer MPS
+minus 2 bytes. With the 2-byte SDU length and 4-byte L2CAP header, a 245-byte
+payload fills one 251-byte link packet at the requested data length.
+
+`CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS` defaults to off. Enabling it for a
+debug build adds echo, upload, download and duplex transfers with a SHA-256
+and internal-heap trailer. This option is independent of display diagnostics.
 
 ## Numeric Comparison
 
@@ -213,6 +270,18 @@ and retains GATT registration across Bluetooth restarts; SDK callbacks and radio
 hardware remain outside this harness.
 These helpers do not simulate all of `ble_nimble_port.c` or the SDK. On x86_64,
 CTest disables ASLR for TSan when `setarch` is available.
+
+The stream test uses Python 3 to read `contracts/device_link/stream/vectors/golden.json`
+at test time and OpenSSL libcrypto for SHA-256. It runs the GATT registry, stream
+adapter, session workers and diagnostics with fake NimBLE, storage and RTOS
+boundaries. It checks that outbound SDUs reach 245 and 37 bytes for peer MPS
+values of 247 and 39 bytes, respectively. It also checks Info, OPEN at MPS 23,
+Stream Consumed authorization and validation, window exhaustion and resumption,
+retry accounting, timeout without grants, the 10 MiB duplex example, digest
+and trailer bytes, binding recovery, native credit exhaustion, stale generations,
+deadlines, close and pool reuse on restart.
+The host substitutes the ACL authorization decision and models buffer ownership.
+SDK credit delivery requires hardware verification.
 
 Host tests do not prove ESP32-S3 NimBLE callback timing, NVS persistence, radio
 behavior, reset/cold-start behavior, or interoperability with Android.
