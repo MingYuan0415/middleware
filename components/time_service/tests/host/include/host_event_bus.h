@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+#include "time_service.h"
 
 /** @brief Reset fake event publication state. */
 void host_event_bus_reset(void);
@@ -23,6 +24,9 @@ uint32_t host_event_bus_count(void);
 
 /** @brief Return flags supplied to the most recent successful publication. */
 uint32_t host_event_bus_last_flags(void);
+
+/** @brief Last quality published independently of alarm edge counts. */
+time_service_quality_t host_event_bus_quality(void);
 
 /** @brief Return the last alarm sequence copied by the fake. */
 uint32_t host_event_bus_last_sequence(void);

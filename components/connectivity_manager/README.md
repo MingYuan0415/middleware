@@ -77,8 +77,14 @@ on wake and after link loss. Within `recovery_window_ms` each round tries each
 visible candidate once. Authentication failures exclude that entry until a
 credential update, manual retry or a new window. The delay doubles from
 `recovery_initial_delay_ms` to `recovery_max_delay_ms`. Standby pauses the
-window. Expiry stops the radio and stores the off policy. A zero recovery
-window selects a single bounded cycle.
+window. A zero recovery window selects a single bounded cycle.
+
+Expiry stops the radio. If sharing is available and Wi-Fi was enabled with
+saved profiles, the worker retains the enabled policy. Every ten awake minutes
+it checks `sharing_available` and `recovery_idle` before one saved-network
+sweep. Playback, file work and foreground configuration defer the attempt.
+A failed sweep parks the radio again. Manual disable clears this intent.
+Without sharing at expiry, the worker stores the off policy.
 
 `request_connect_network()` directly attempts only the named saved entry,
 including entries absent from scan results. `request_connect()` uses supplied

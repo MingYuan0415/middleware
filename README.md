@@ -34,6 +34,9 @@ builds with ESP-IDF 6.1.x.
 | `device_link_service` | Serially owns the binding window, Numeric Comparison confirmation, app state, and the factory-reset startup gate | `ble_runtime`, `device_link`, `connectivity_manager`, `wifi_service`, `event_bus`, `nv_storage`; `nvs_flash`, `freertos`, `mt_log` (private) |
 | `factory_reset_service` | Holds the versioned factory-reset journal; reboots only after the marker is persisted, and clears the marker after all reset domains and the advertising precondition converge | `nv_storage`; `mt_log` (private) |
 | `onboarding_service` | Persists the first-boot onboarding state (PENDING / DEFERRED / COMPLETED) through `nv_storage` | `nv_storage`, `nvs_flash` |
+| [`device_link_network`](components/device_link_network/README.md) | Multiplexes phone TCP connections over authenticated Stream and owns receive windows and channel requests | `ble_runtime`, FreeRTOS |
+| [`network_http`](components/network_http/README.md) | Owns the ESP HTTP client and device-side TLS transport for phone requests | `device_link_network`, ESP HTTP client, mbedTLS |
+| [`network_service`](components/network_service/README.md) | Selects Wi-Fi or authorized phone sharing per HTTP request and tracks route generations | `network_http`, `time_service`, ESP HTTP client |
 | `weather_service` | Restores a phone location from NVS or uses IP inference. Publishes immutable weather snapshots and caches IP results in A/B files. | `event_bus`, NVS, HTTP, cJSON, FreeRTOS, heap |
 | `music_service` | Owns QQ Music QR login, personal/recommended/collected playlist catalog, song URL/lyrics/cover acquisition, a bounded editable playback queue, and MP3/AAC/FLAC streaming playback through the exclusive `audio_service` lease; publishes immutable snapshots and a small player status | `event_bus`; HTTP, cJSON, esp_audio_codec, esp_new_jpeg, NVS, audio_service, time_service and FreeRTOS (private) |
 | `chore_service` | Single background chore worker: any task may submit one-shot or periodic jobs (fixed slot pool, cooperative cancellation, no catch-up after suspend), used for short bounded work that is inconvenient to run on the GUI worker or in the calling context; LVGL calls and long blocking are forbidden | `mt_log`, `esp_timer`, `freertos`, `heap` (private) |
@@ -150,12 +153,12 @@ and the UI dispatcher have stopped.
   replacement clears the bond locally before pairing again. `SET_CREDENTIALS`
   only persists and does not connect.
 - `time_service_set_network_ready()` is a non-blocking level notification.
-  System SNTP starts once per IPv4 online period and stops immediately after
+  System SNTP starts once per preferred Wi-Fi period and stops immediately after
   the first successful update; going offline and standby also stop it, and after
   wake it waits for Wi-Fi to reconnect and obtain a new IPv4 before syncing. The
   app's "sync now" may issue one additional request while online; closing the
   page does not cancel the system request.
-- `weather_service` starts a location session on IPv4 or position changes.
+- `weather_service` starts a location session on route generation or position changes.
   The server's `location_key` identifies the lookup scope. A new scope refreshes
   current weather before other datasets. Only IP snapshots reach the disk cache.
   See [weather_service](components/weather_service/README.md) for retention.

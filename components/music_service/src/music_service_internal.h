@@ -71,6 +71,9 @@ typedef enum
     MUSIC_API_CMD_QUEUE_PLAY,
     MUSIC_API_CMD_QUEUE_REMOVE,
     MUSIC_API_CMD_QUEUE_VIEW,
+#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
+    MUSIC_API_CMD_DIAGNOSTIC,
+#endif
     MUSIC_API_CMD_WAKE,
 } music_api_cmd_type_t;
 
@@ -252,6 +255,9 @@ esp_err_t music_service_credential_lock(void);
 void music_service_credential_unlock(void);
 bool music_service_login_session_current(uint32_t login_session);
 esp_err_t music_stream_init(uint32_t priority);
+#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
+    esp_err_t music_stream_diagnostic(uint32_t kbps);
+#endif
 esp_err_t music_stream_deinit(void);
 esp_err_t music_stream_play(const char *url, uint32_t duration_ms,
                             uint32_t generation);

@@ -8,6 +8,7 @@
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "network_request.h"
 
 #include <stdio.h>
 #include <strings.h>
@@ -413,7 +414,7 @@ static esp_err_t _http_once(esp_http_client_method_t method, const char *url,
     _url_host_path(url, request_host, sizeof(request_host),
                    request_path, sizeof(request_path));
     (void)snprintf(context.host, sizeof(context.host), "%s", request_host);
-    const esp_http_client_config_t config =
+    esp_http_client_config_t config =
     {
         .url = url,
         .method = method,
@@ -425,13 +426,15 @@ static esp_err_t _http_once(esp_http_client_method_t method, const char *url,
         .buffer_size = 4096,
         .buffer_size_tx = 2048,
     };
-    esp_http_client_handle_t client = esp_http_client_init(&config);
-    if (client == NULL)
+    network_request_t request;
+    const esp_err_t init = network_request_init(&request, &config, false);
+    if (init != ESP_OK)
     {
         _psram_free(result->body);
         result->body = NULL;
-        return ESP_ERR_NO_MEM;
+        return init == ESP_ERR_NO_MEM ? init : ESP_ERR_TIMEOUT;
     }
+    esp_http_client_handle_t client = request.client;
     esp_err_t setup_error = esp_http_client_set_header(
                                 client, "User-Agent",
                                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -490,7 +493,7 @@ static esp_err_t _http_once(esp_http_client_method_t method, const char *url,
     }
     if (setup_error != ESP_OK)
     {
-        (void)esp_http_client_cleanup(client);
+        network_request_finish(&request, ESP_ERR_INVALID_STATE);
         _psram_free(result->body);
         result->body = NULL;
         return setup_error;
@@ -501,7 +504,7 @@ static esp_err_t _http_once(esp_http_client_method_t method, const char *url,
     {
         result->status = esp_http_client_get_status_code(client);
     }
-    (void)esp_http_client_cleanup(client);
+    network_request_finish(&request, context.overflow ? ESP_ERR_INVALID_SIZE : error);
     if (error != ESP_OK || context.overflow)
     {
         _psram_free(result->body);

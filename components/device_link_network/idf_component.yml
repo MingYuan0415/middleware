@@ -1,0 +1,4 @@
+version: "0.1.0"
+description: "Device Link phone TCP multiplexer"
+dependencies:
+  idf: ">=6.0"

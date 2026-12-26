@@ -1,0 +1,11 @@
+menu "Device Link Network"
+
+config DEVICE_LINK_NETWORK_MAX_CONNECTIONS
+    int "Maximum concurrent logical TCP sockets"
+    range 2 4
+    default 2
+    help
+        Limit TCP connections on one Device Link Network stream. Each live
+        connection uses two 16 KiB windows in PSRAM.
+
+endmenu

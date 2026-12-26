@@ -106,6 +106,28 @@ struct ble_gap_conn_desc
     unsigned conn_itvl;
 };
 #define ble_gap_conn_find(handle, desc) ((desc)->conn_itvl = 6, 0)
-#define ble_att_mtu(handle) 23
+#define ble_att_mtu(handle) 64
+#define BLE_HS_ENOENT 7
+#define BLE_ADDR_ANY (&(int){0})
+#define BLE_UUID16_DECLARE(uuid) (uuid)
+#define BLE_GATT_SVC_UUID16 0x1801
+#define BLE_SVC_GATT_CHR_SERVICE_CHANGED_UUID16 0x2a05
+struct ble_store_key_cccd
+{
+    int peer_addr;
+    uint16_t chr_val_handle;
+};
+struct ble_store_value_cccd
+{
+    int peer_addr;
+    uint16_t chr_val_handle;
+    unsigned value_changed;
+};
+int ble_store_read_cccd(const struct ble_store_key_cccd *key, struct ble_store_value_cccd *value);
+int ble_store_write_cccd(const struct ble_store_value_cccd *value);
+int ble_store_delete_cccd(const struct ble_store_key_cccd *key);
+int ble_gatts_find_chr(int service, int chr, void *def, uint16_t *value);
+struct os_mbuf *ble_hs_mbuf_from_flat(const void *data, uint16_t len);
+int ble_gatts_notify_custom(uint16_t handle, uint16_t attr, struct os_mbuf *om);
 
 #endif /* __STREAM_HOST_L2CAP_PRIV_H__ */

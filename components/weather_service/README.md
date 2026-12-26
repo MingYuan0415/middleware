@@ -11,8 +11,11 @@ Public header `include/weather_service.h`:
 
 - `weather_service_init()` / `deinit()` / `suspend()` / `resume()`: lifecycle
   and standby.
-- `weather_service_set_network_ready()`: reports IPv4 availability; the ready
-  edge triggers one location session.
+- `weather_service_set_network_ready()` supplies route readiness and generation.
+  A ready edge or new generation starts a location session and invalidates
+  stale work. Each location or dataset request has a 12-second budget.
+  `network_service` selects the transport. Phone sharing requires HTTPS and
+  a trusted clock. Private HTTP endpoints are Wi-Fi only.
 - `weather_service_request_refresh()`: requests one user-initiated refresh,
   limited by the local and upstream Retry-After.
 - `weather_service_notify_time_changed()`: asks the worker to re-evaluate

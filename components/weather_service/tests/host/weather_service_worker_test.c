@@ -258,9 +258,9 @@ static void _advance_and_wake(int64_t milliseconds)
     assert(weather_service_notify_time_changed() == ESP_OK);
 }
 
-static void _connect_with_manual_refresh(uint32_t ipv4_address)
+static void _connect_with_manual_refresh(uint32_t route_generation)
 {
-    assert(weather_service_set_network_ready(true, ipv4_address) == ESP_OK);
+    assert(weather_service_set_network_ready(true, route_generation) == ESP_OK);
     _wait_for_worker_cycle();
     assert(weather_service_request_refresh() == ESP_OK);
 }
@@ -1494,7 +1494,11 @@ static void _test_suspend_retry_waits_for_parse(void)
 static void _test_deinit_uses_one_timeout_budget(void)
 {
     _start();
-    assert(weather_service_suspend(1000U) == ESP_OK);
+    /* Hold the worker until the zero-budget poll. An already suspended
+     * worker can complete STOP before the owner reaches the event group. */
+    weather_host_block_next_parse();
+    _connect_with_manual_refresh(1U);
+    assert(weather_host_wait_parse_entered(4000U));
     host_task_set_tick_count_sequence(true, 1000U, 1050U);
     const size_t waits_before = host_event_group_wait_count();
     assert(weather_service_deinit(50U) == ESP_ERR_TIMEOUT);
@@ -1502,6 +1506,7 @@ static void _test_deinit_uses_one_timeout_budget(void)
     assert(host_event_group_last_timeout() == 0U);
     assert(!weather_service_is_available());
     host_task_set_tick_count_sequence(false, 0U, 0U);
+    weather_host_release_parse();
     _stop();
 }
 

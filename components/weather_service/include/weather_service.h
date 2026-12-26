@@ -295,15 +295,13 @@ esp_err_t weather_service_resume(uint32_t timeout_ms);
 esp_err_t weather_service_notify_time_changed(void);
 
 /**
- * @brief Notify the service of the current IPv4 connectivity level.
- *
- * A false-to-true transition starts one new location session, as does a
- * ready-state notification whose ipv4_address differs from the previous
- * one. Repeated notifications for the same ready state and address do not
- * repeat location lookup.
+ * @brief Start a new location session on a new usable Internet route.
+ * @param ready Whether requests can run.
+ * @param route_generation Current route identity, stable across duplicate notifications.
+ * @return ESP_OK or ESP_ERR_INVALID_STATE while unavailable.
  */
 esp_err_t weather_service_set_network_ready(bool ready,
-        uint32_t ipv4_address);
+        uint32_t route_generation);
 
 /**
  * @brief Request one user-initiated refresh cycle.

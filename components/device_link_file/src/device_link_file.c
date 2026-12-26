@@ -13,6 +13,8 @@
 #define FILE_IDLE_MS 60000U
 #define FILE_HEAP (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
 
+static void (*s_activity)(bool active);
+
 typedef enum file_opcode
 {
     FILE_LIST = 1,
@@ -452,6 +454,7 @@ static void _file_handler(device_stream_t *stream, const uint8_t binding_id[16],
     file_transfer_t *transfer = NULL;
     transfer_error_t err = TRANSFER_BUSY;
     if (!admitted) goto exit;
+    if (s_activity) s_activity(true);
     transfer = heap_caps_malloc(sizeof(*transfer), FILE_HEAP);
     if (!transfer)
     {
@@ -492,12 +495,23 @@ exit:
         if (device_stream_write(stream, response, sizeof(response), FILE_IDLE_MS) != ESP_OK)
             device_stream_close(stream);
     }
-    if (admitted) file_service_transfer_end();
+    if (admitted)
+    {
+        file_service_transfer_end();
+        if (s_activity) s_activity(false);
+    }
+}
+
+esp_err_t device_link_file_register_with_activity(void (*activity)(bool active))
+{
+    const esp_err_t err = device_stream_set_file_handler(_file_handler, NULL);
+    if (err == ESP_OK) s_activity = activity;
+    return err;
 }
 
 esp_err_t device_link_file_register(bool enabled)
 {
-    if (enabled) return device_stream_set_file_handler(_file_handler, NULL);
+    if (enabled) return device_link_file_register_with_activity(NULL);
 
     /* Host shutdown wakes stream I/O before the worker releases its SD
      * handles. Keep file_service alive through that last callback. */
@@ -508,5 +522,6 @@ esp_err_t device_link_file_register(bool enabled)
         if (xTaskGetTickCount() - start >= pdMS_TO_TICKS(5000U)) return ESP_ERR_TIMEOUT;
         vTaskDelay(1);
     }
+    if (err == ESP_OK) s_activity = NULL;
     return err;
 }

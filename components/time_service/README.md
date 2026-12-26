@@ -25,6 +25,12 @@ Public header `include/time_service.h`:
   `set_time` are compatibility wrappers.
 - Publishes the RTC_ALARM subtype of `TIME_SERVICE_MSG`.
 
+`time_service_set_phone_utc()` accepts authorized UTC milliseconds for
+2024–2099 while the Wi-Fi SNTP level is offline and RTC access is admitted.
+It sets the clock at second resolution, attempts an RTC write and publishes
+`TIME_SERVICE_QUALITY_PHONE` on a quality transition. A failed clock update
+preserves quality. The runtime selects SNTP while Wi-Fi is preferred.
+
 ## Configuration and Dependencies
 
 - Kconfig: `TIME_SERVICE_SYNC_WORKER_STACK` (default 3072).

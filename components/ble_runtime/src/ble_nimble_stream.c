@@ -6,6 +6,8 @@
 
 #include <string.h>
 
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "host/ble_hs.h"
 #include "nimble/nimble_port.h"
 #include "services/gatt/ble_svc_gatt.h"
@@ -14,7 +16,8 @@
 
 #define STREAM_PSM 0xefU
 #define STREAM_BLOCK_SIZE (BLE_STREAM_MTU + sizeof(struct os_mbuf) + sizeof(struct os_mbuf_pkthdr))
-#define STREAM_BLOCKS 2U
+/* One armed RX and at most one NimBLE-owned stalled TX per channel. */
+#define STREAM_BLOCKS (2U * BLE_STREAM_CHANNELS)
 
 static const uint8_t s_service_uuid[16] =
 {
@@ -39,6 +42,141 @@ static os_membuf_t s_memory[OS_MEMPOOL_SIZE(STREAM_BLOCKS, STREAM_BLOCK_SIZE)];
 static bool s_initialized;
 static bool s_binding_valid;
 static uint8_t s_binding[16];
+
+static const uint8_t s_network_uuid[16] =
+{
+    0x31, 0x6a, 0x7b, 0x2f, 0x4c, 0x9c, 0x04, 0x9c,
+    0x44, 0x4f, 0xf6, 0x65, 0x23, 0x8c, 0x2a, 0x8f,
+};
+
+#define NETWORK_VALUE_SIZE 27U
+#define NETWORK_RETRY_MS 750U
+
+/* Subscription events, access and notify all run on the host. */
+static bool s_notified;
+static uint8_t s_last_value[NETWORK_VALUE_SIZE];
+static TickType_t s_last_notify;
+
+static void _stream_network_value(uint32_t generation, uint8_t *out)
+{
+    device_stream_network_status_t status = {0};
+    ble_stream_network_provider()->snapshot(generation, &status);
+    out[0] = 1;
+    memcpy(out + 1, s_binding, 16);
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        out[17 + i] = (uint8_t)(generation >> (8 * i));
+        out[21 + i] = (uint8_t)(status.request >> (8 * i));
+    }
+    out[25] = status.route;
+    out[26] = status.flags;
+}
+
+static int _stream_network_control(uint16_t handle, uint16_t attr,
+                                   ble_gatt_registry_access_context_t *access, void *arg)
+{
+    (void)attr;
+    (void)arg;
+    const device_stream_network_t *provider = ble_stream_network_provider();
+    const uint32_t generation = ble_stream_authorized_generation(handle, true);
+    if (!provider || !generation || !s_binding_valid)
+    {
+        return BLE_ATT_ERR_INSUFFICIENT_AUTHOR;
+    }
+    if (access->op == BLE_GATT_REGISTRY_OP_READ_CHR)
+    {
+        if (access->read_capacity < NETWORK_VALUE_SIZE)
+        {
+            return BLE_ATT_ERR_INSUFFICIENT_RES;
+        }
+        _stream_network_value(generation, access->read_out);
+        *access->read_len = NETWORK_VALUE_SIZE;
+        return 0;
+    }
+    if (access->op != BLE_GATT_REGISTRY_OP_WRITE_CHR)
+    {
+        return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
+    }
+    const uint8_t *bytes = access->write_data;
+    if (!bytes || access->write_len < 5 || (bytes[0] == 1 && access->write_len != 22))
+    {
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+    uint32_t claimed = 0;
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        claimed |= (uint32_t)bytes[1 + i] << (8 * i);
+    }
+    if (claimed != generation ||
+            (bytes[0] == 1 && memcmp(bytes + 5, s_binding, 16)))
+    {
+        return BLE_ATT_ERR_INSUFFICIENT_AUTHOR;
+    }
+    switch (ble_stream_network_control(handle, generation, bytes, access->write_len))
+    {
+    case ESP_OK:
+        return 0;
+    case ESP_ERR_INVALID_STATE:
+        return BLE_ATT_ERR_INSUFFICIENT_AUTHOR;
+    case ESP_ERR_NO_MEM:
+        return BLE_ATT_ERR_INSUFFICIENT_RES;
+    case ESP_ERR_INVALID_SIZE:
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    default:
+        return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+    }
+}
+
+void ble_stream_subscription(uint16_t handle, uint16_t attr, uint32_t generation, bool notify)
+{
+    uint16_t value;
+    if (ble_gatt_registry_get_assigned_handle(s_network_uuid, &value) == ESP_OK && value == attr)
+    {
+        s_notified = false;
+        ble_stream_network_subscribe(handle, generation, notify);
+    }
+}
+
+uint32_t ble_stream_network_notify(uint16_t handle, uint32_t generation)
+{
+    uint16_t attr;
+    if (!s_binding_valid || ble_stream_authorized_generation(handle, true) != generation ||
+            !ble_stream_network_subscribed(handle, generation) ||
+            ble_gatt_registry_get_assigned_handle(s_network_uuid, &attr) != ESP_OK)
+    {
+        /* A restored CCCD can precede encryption and session admission. */
+        ble_stream_network_provider()->lost(generation);
+        return NETWORK_RETRY_MS;
+    }
+    uint8_t value[NETWORK_VALUE_SIZE];
+    _stream_network_value(generation, value);
+    if (s_notified && !memcmp(value, s_last_value, sizeof(value)))
+    {
+        const TickType_t elapsed = xTaskGetTickCount() - s_last_notify;
+        const bool pending = value[21] || value[22] || value[23] || value[24];
+        if (!pending)
+        {
+            return NETWORK_RETRY_MS;
+        }
+        if (elapsed < pdMS_TO_TICKS(NETWORK_RETRY_MS))
+        {
+            return NETWORK_RETRY_MS - elapsed * portTICK_PERIOD_MS;
+        }
+    }
+    if (ble_att_mtu(handle) < sizeof(value) + 3U)
+    {
+        return NETWORK_RETRY_MS;
+    }
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(value, sizeof(value));
+    if (!om || ble_gatts_notify_custom(handle, attr, om))
+    {
+        return 100U;
+    }
+    memcpy(s_last_value, value, sizeof(value));
+    s_notified = true;
+    s_last_notify = xTaskGetTickCount();
+    return NETWORK_RETRY_MS;
+}
 
 static int _stream_info(uint16_t handle, uint16_t attr,
                         ble_gatt_registry_access_context_t *access, void *arg)
@@ -113,6 +251,15 @@ esp_err_t ble_stream_register(void)
             .write_admission = BLE_GATT_REGISTRY_ADMISSION_ENCRYPTED_SC_BOND,
             .access_cb = _stream_consumed,
         },
+        {
+            .uuid = s_network_uuid,
+            .properties = BLE_GATT_REGISTRY_PROP_READ | BLE_GATT_REGISTRY_PROP_WRITE |
+            BLE_GATT_REGISTRY_PROP_NOTIFY,
+            .read_admission = BLE_GATT_REGISTRY_ADMISSION_ENCRYPTED_SC_BOND,
+            .write_admission = BLE_GATT_REGISTRY_ADMISSION_ENCRYPTED_SC_BOND,
+            .tx_admission = BLE_GATT_REGISTRY_ADMISSION_ENCRYPTED_SC_BOND,
+            .access_cb = _stream_network_control,
+        },
     };
     static const ble_gatt_registry_service_t service =
     {
@@ -124,6 +271,28 @@ esp_err_t ble_stream_register(void)
     return ble_gatt_registry_register(&service);
 }
 
+/* The last service is Generic Attribute. Appending declaration, value and
+ * CCCD to Stream moved its Service Changed value by three handles. Copy the
+ * one bonded subscription before deleting the old key, including on retry. */
+static bool _stream_migrate_changed(uint16_t handle)
+{
+    struct ble_store_key_cccd key = {.peer_addr = *BLE_ADDR_ANY, .chr_val_handle = handle - 3};
+    struct ble_store_value_cccd value;
+    const int result = ble_store_read_cccd(&key, &value);
+    if (result == BLE_HS_ENOENT)
+    {
+        return true;
+    }
+    if (result)
+    {
+        return false;
+    }
+    key.peer_addr = value.peer_addr;
+    value.chr_val_handle = handle;
+    value.value_changed = 1;
+    return !ble_store_write_cccd(&value) && !ble_store_delete_cccd(&key);
+}
+
 void ble_stream_binding_commit(bool fresh)
 {
     bool created;
@@ -133,12 +302,40 @@ void ble_stream_binding_commit(bool fresh)
     if (!s_binding_valid)
     {
         LOG_W("stream binding unavailable result=%d", result);
+        return;
     }
-    else if (!fresh && created)
+    if (!fresh)
     {
-        /* Upgrade of a pre-stream bond. NimBLE persists the pending indication
-         * for peers with an existing Service Changed subscription. */
+        uint16_t handle;
+        if (ble_gatts_find_chr(BLE_UUID16_DECLARE(BLE_GATT_SVC_UUID16),
+                               BLE_UUID16_DECLARE(BLE_SVC_GATT_CHR_SERVICE_CHANGED_UUID16),
+                               NULL, &handle) || handle <= 3)
+        {
+            LOG_W("Service Changed handle unavailable");
+            return;
+        }
+        if (!created && ble_stream_database_current())
+        {
+            /* NimBLE persists the pending bit but keeps the range in RAM.
+             * Restore it after reboot until the peer confirms the indication. */
+            const struct ble_store_key_cccd key = {.peer_addr = *BLE_ADDR_ANY, .chr_val_handle = handle};
+            struct ble_store_value_cccd value;
+            if (!ble_store_read_cccd(&key, &value) && value.value_changed)
+            {
+                ble_svc_gatt_changed(1, UINT16_MAX);
+            }
+            return;
+        }
+        if (!created && !_stream_migrate_changed(handle))
+        {
+            LOG_W("stream subscription migration pending");
+            return;
+        }
         ble_svc_gatt_changed(1, UINT16_MAX);
+    }
+    if (ble_stream_database_mark() != ESP_OK)
+    {
+        LOG_W("stream database revision pending");
     }
 }
 

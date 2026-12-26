@@ -21,6 +21,7 @@ idf_component_register(
     PRIV_REQUIRES
         audio_service
         esp_http_client
+        network_service
         esp_timer
         espressif__cjson
         espressif__esp_audio_codec

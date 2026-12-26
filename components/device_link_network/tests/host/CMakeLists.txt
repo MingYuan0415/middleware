@@ -1,0 +1,41 @@
+cmake_minimum_required(VERSION 3.22)
+project(device_link_network_host_tests C)
+enable_testing()
+find_package(Threads REQUIRED)
+
+set(DEVICE_LINK_NETWORK_SANITIZER "none" CACHE STRING "none, address, or thread")
+get_filename_component(ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../../../.." ABSOLUTE)
+set(BLE "${ROOT}/layers/middleware/components/ble_runtime")
+set(HOST "${ROOT}/tests/connectivity/host")
+set(VECTORS "${ROOT}/contracts/device_link/network/vectors/golden.json")
+if(DEVICE_LINK_NETWORK_SANITIZER STREQUAL "address")
+    add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address,undefined)
+elseif(DEVICE_LINK_NETWORK_SANITIZER STREQUAL "thread")
+    add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=thread)
+    find_program(SETARCH setarch)
+    if(SETARCH AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+        set(runner "${SETARCH}" x86_64 -R)
+    endif()
+endif()
+
+foreach(limit IN ITEMS 2 4)
+    set(name "dln_${limit}")
+    add_executable(${name} test_dln.c ../../src/device_link_network.c ../../src/dln_host.c
+        "${HOST}/freertos_host.c")
+    target_compile_features(${name} PRIVATE c_std_11)
+    target_include_directories(${name} PRIVATE ../../include ../../src "${BLE}/include"
+        "${BLE}/tests/host/fakes/stream" "${BLE}/tests/host/fakes/nimble_host" "${HOST}/include")
+    target_compile_options(${name} PRIVATE -include "${ROOT}/tests/host/sdkconfig.h"
+        -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+    target_compile_definitions(${name} PRIVATE _POSIX_C_SOURCE=200809L
+        CONFIG_DEVICE_LINK_NETWORK_MAX_CONNECTIONS=${limit})
+    if(limit EQUAL 4)
+        target_compile_definitions(${name} PRIVATE CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS=1)
+    endif()
+    target_link_libraries(${name} PRIVATE Threads::Threads)
+    add_test(NAME ${name} COMMAND python3 "${CMAKE_CURRENT_LIST_DIR}/vectors.py"
+        "${VECTORS}" ${runner} $<TARGET_FILE:${name}>)
+    set_tests_properties(${name} PROPERTIES TIMEOUT 15)
+endforeach()

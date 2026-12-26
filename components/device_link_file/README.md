@@ -14,6 +14,11 @@ startup. The file worker can use `defer_mount` until the board registers the SD
 adapter. Requests require a mounted volume. Registration returns `ESP_OK` or
 `ESP_ERR_INVALID_STATE` if the host is already running.
 
+When a file stream occupies the only CoC, the runtime registers through
+`device_link_file_register_with_activity` to receive a nonblocking signal on
+admission and after the worker releases its handles and storage lease.
+This lets phone-backed background work resume after the transfer.
+
 After BLE shutdown, call `device_link_file_register(false)` before releasing the
 file service. It waits up to five seconds for the runtime to allow removal.
 On `ESP_ERR_TIMEOUT`, retain the services and retry removal.

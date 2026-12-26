@@ -7,6 +7,11 @@
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "network_request.h"
+#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
+    #include "music_http.h"
+    #include "esp_timer.h"
+#endif
 #include "esp_audio_dec_default.h"
 #include "esp_audio_simple_dec.h"
 #include "freertos/FreeRTOS.h"
@@ -23,6 +28,7 @@
 #include <strings.h>
 
 #define MUSIC_STREAM_QUEUE_DEPTH 4U
+#define MUSIC_STREAM_MAX_REDIRECTS 8U
 #define MUSIC_STREAM_READ_BYTES 4096U
 #define MUSIC_STREAM_PCM_BYTES 16384U
 #define MUSIC_STREAM_PCM_MAX_BYTES (256U * 1024U)
@@ -48,7 +54,7 @@ typedef struct music_stream_runtime
     audio_service_config_t default_audio;
     audio_service_lease_t lease;
     bool lease_held;
-    esp_http_client_handle_t http_client;
+    network_http_t *http_client;
     atomic_bool stop;
     atomic_bool pause;
     atomic_bool audio_released;
@@ -94,7 +100,7 @@ static void _stream_set_status(music_playback_state_t state,
     }
 }
 
-static void _stream_set_http_client(esp_http_client_handle_t client)
+static void _stream_set_http_client(network_http_t *client)
 {
     if (s_stream.lock == NULL ||
             xSemaphoreTake(s_stream.lock, portMAX_DELAY) != pdTRUE)
@@ -105,7 +111,7 @@ static void _stream_set_http_client(esp_http_client_handle_t client)
     (void)xSemaphoreGive(s_stream.lock);
 }
 
-static void _stream_clear_http_client(esp_http_client_handle_t client)
+static void _stream_clear_http_client(network_http_t *client)
 {
     if (s_stream.lock == NULL ||
             xSemaphoreTake(s_stream.lock, portMAX_DELAY) != pdTRUE)
@@ -126,12 +132,12 @@ static void _stream_abort_http(void)
     {
         return;
     }
-    esp_http_client_handle_t client = s_stream.http_client;
-    (void)xSemaphoreGive(s_stream.lock);
-    if (client != NULL)
+    /* The owner clears the handle under this lock before releasing it. */
+    if (s_stream.http_client)
     {
-        (void)esp_http_client_cancel_request(client);
+        network_http_cancel(s_stream.http_client);
     }
+    (void)xSemaphoreGive(s_stream.lock);
 }
 
 static void _stream_update_position(uint32_t position_ms)
@@ -272,11 +278,53 @@ static size_t _pcm24_to_pcm16(const uint8_t *source, size_t source_bytes,
     return needed;
 }
 
+/* esp_http_client_open/fetch_headers leave redirect handling to the caller. */
+static esp_err_t _stream_open(esp_http_client_handle_t client)
+{
+    for (unsigned redirects = 0U; redirects <= MUSIC_STREAM_MAX_REDIRECTS; ++redirects)
+    {
+        if (atomic_load_explicit(&s_stream.stop, memory_order_acquire))
+        {
+            return ESP_ERR_INVALID_STATE;
+        }
+        esp_err_t result = esp_http_client_open(client, 0);
+        if (result != ESP_OK)
+        {
+            return result;
+        }
+        if (esp_http_client_fetch_headers(client) < 0)
+        {
+            return ESP_ERR_HTTP_FETCH_HEADER;
+        }
+        int status = esp_http_client_get_status_code(client);
+        if (status != 301 && status != 302 && status != 303 && status != 307 && status != 308)
+        {
+            return ESP_OK;
+        }
+        result = esp_http_client_set_redirection(client);
+        if (result != ESP_OK)
+        {
+            return result;
+        }
+        esp_http_client_clear_response_buffer(client);
+        esp_http_client_close(client);
+    }
+    return ESP_ERR_HTTP_MAX_REDIRECT;
+}
+
 static void _stream_play_url(const char *url, uint32_t duration_ms,
                              uint32_t generation)
 {
+#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
+    int64_t started = esp_timer_get_time();
+    uint32_t longest_read_ms = 0;
+    size_t min_heap = SIZE_MAX;
+    size_t min_dma_block = SIZE_MAX;
+#endif
     bool failed = false;
     music_service_failure_t failure_reason = MUSIC_SERVICE_FAILURE_NONE;
+    network_request_t request;
+    esp_err_t transfer = ESP_OK;
     esp_http_client_handle_t client = NULL;
     esp_audio_simple_dec_handle_t decoder = NULL;
     uint8_t *input = NULL;
@@ -307,27 +355,32 @@ static void _stream_play_url(const char *url, uint32_t duration_ms,
         .method = HTTP_METHOD_GET,
         .timeout_ms = 5000,
         .crt_bundle_attach = esp_crt_bundle_attach,
-        .disable_auto_redirect = false,
+        .disable_auto_redirect = true,
         .buffer_size = 4096,
         .buffer_size_tx = 1024,
     };
-    client = esp_http_client_init(&config);
-    if (client == NULL)
+    transfer = network_request_init(&request, &config, true);
+    if (transfer != ESP_OK)
     {
-        _stream_set_status(MUSIC_PLAYBACK_ERROR,
-                           MUSIC_SERVICE_FAILURE_INTERNAL);
-        failure_reason = MUSIC_SERVICE_FAILURE_INTERNAL;
+        failure_reason = transfer == ESP_ERR_NO_MEM ? MUSIC_SERVICE_FAILURE_INTERNAL :
+                         MUSIC_SERVICE_FAILURE_NETWORK;
+        _stream_set_status(MUSIC_PLAYBACK_ERROR, failure_reason);
         failed = true;
         goto cleanup;
     }
+    client = request.client;
     (void)esp_http_client_set_header(client, "User-Agent",
                                      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                                      "AppleWebKit/537.36 (KHTML, like Gecko) "
                                      "Chrome/120.0.0.0 Safari/537.36");
     (void)esp_http_client_set_header(client, "Referer", "https://y.qq.com/");
-    _stream_set_http_client(client);
-    if (esp_http_client_open(client, 0) != ESP_OK ||
-            esp_http_client_fetch_headers(client) < 0)
+    _stream_set_http_client(request.http);
+    if (atomic_load_explicit(&s_stream.stop, memory_order_acquire))
+    {
+        goto cleanup;
+    }
+    transfer = _stream_open(client);
+    if (transfer != ESP_OK)
     {
         _stream_set_status(MUSIC_PLAYBACK_ERROR,
                            MUSIC_SERVICE_FAILURE_NETWORK);
@@ -347,6 +400,7 @@ static void _stream_play_url(const char *url, uint32_t duration_ms,
         goto cleanup;
     }
 
+    network_request_connected(&request);
     esp_audio_simple_dec_cfg_t decoder_config =
     {
         .dec_type = _decoder_type(url),
@@ -404,10 +458,30 @@ static void _stream_play_url(const char *url, uint32_t duration_ms,
         {
             audio_ready = false;
         }
+#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
+        int64_t read_started = esp_timer_get_time();
+#endif
         const int read_length = esp_http_client_read(client, (char *)input,
             MUSIC_STREAM_READ_BYTES);
-        if (read_length < 0)
+#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
+        const uint32_t elapsed_ms = (esp_timer_get_time() - read_started) / 1000;
+        if (elapsed_ms > longest_read_ms)
         {
+            longest_read_ms = elapsed_ms;
+        }
+        if (generation == 0U)
+        {
+            const size_t heap = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+            const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+            min_heap = heap < min_heap ? heap : min_heap;
+            min_dma_block = largest < min_dma_block ? largest : min_dma_block;
+        }
+#endif
+        if (read_length < 0 || (read_length == 0 &&
+                                !esp_http_client_is_complete_data_received(client)))
+        {
+            transfer = read_length < 0 ? ESP_ERR_HTTP_CONNECTION_CLOSED :
+                       ESP_ERR_HTTP_INCOMPLETE_DATA;
             LOG_E("HTTP read failed: %d", read_length);
             _stream_set_status(MUSIC_PLAYBACK_ERROR,
                                MUSIC_SERVICE_FAILURE_NETWORK);
@@ -712,9 +786,10 @@ cleanup:
     }
     if (client != NULL)
     {
-        _stream_clear_http_client(client);
-        esp_http_client_close(client);
-        (void)esp_http_client_cleanup(client);
+        _stream_clear_http_client(request.http);
+        const bool canceled = atomic_load_explicit(&s_stream.stop, memory_order_acquire) ||
+                              atomic_load_explicit(&s_stream.shutdown, memory_order_acquire);
+        network_request_finish(&request, canceled ? ESP_ERR_INVALID_STATE : transfer);
     }
     const bool natural_end = !failed &&
                              !atomic_load_explicit(&s_stream.stop,
@@ -725,6 +800,18 @@ cleanup:
     {
         _stream_set_status(MUSIC_PLAYBACK_IDLE, MUSIC_SERVICE_FAILURE_NONE);
     }
+#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
+    if (generation == 0U)
+    {
+        LOG_I("DLN_PROBE id=23 done=1 ok=%u pcm=%lu ms=%lu max_read_ms=%lu failure=%u stack=%u "
+              "min_heap=%u dma_block=%u",
+              (unsigned)(natural_end && played_bytes != 0), (unsigned long)played_bytes,
+              (unsigned long)((esp_timer_get_time() - started) / 1000),
+              (unsigned long)longest_read_ms, (unsigned)failure_reason,
+              (unsigned)uxTaskGetStackHighWaterMark(NULL), (unsigned)min_heap, (unsigned)min_dma_block);
+        return;
+    }
+#endif
     if (natural_end)
     {
         music_service_stream_finished(generation);
@@ -737,6 +824,38 @@ cleanup:
                                     generation);
     }
 }
+
+#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
+esp_err_t music_stream_diagnostic(uint32_t kbps)
+{
+    if (!s_stream.initialized || music_stream_is_playing() || atomic_load(&s_stream.shutdown))
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+    music_stream_command_t command = {.duration_ms = 30000U};
+    snprintf(command.url, sizeof(command.url), "https://bench.microtech.test/audio/%lu.mp3",
+             (unsigned long)kbps);
+    return xQueueSend(s_stream.queue, &command, 0) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
+static void _stream_test_requests(void)
+{
+    static const char *const paths[] = {"account", "catalog", "cover"};
+    for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i)
+    {
+        char url[96];
+        snprintf(url, sizeof(url), "https://bench.microtech.test/%s", paths[i]);
+        music_http_result_t response = {0};
+        esp_err_t err = music_http_get(url, false, &response, 4096);
+        bool ok = err == ESP_OK && response.status == 200 && response.length > 8 &&
+                  (i == 2 ? !memcmp(response.body, "\211PNG\r\n\032\n", 8) :
+                   strstr(response.body, paths[i]) != NULL);
+        LOG_I("DLN_PROBE id=23 request=%s ok=%u http=%d size=%u",
+              paths[i], (unsigned)ok, response.status, (unsigned)response.length);
+        music_http_result_free(&response);
+    }
+}
+#endif
 
 static void _stream_task(void *argument)
 {
@@ -752,6 +871,19 @@ static void _stream_task(void *argument)
         {
             break;
         }
+#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
+        if (command.generation == 0U && command.duration_ms)
+        {
+            atomic_store(&s_stream.stop, false);
+            atomic_store(&s_stream.pause, false);
+            _stream_test_requests();
+            if (!atomic_load(&s_stream.shutdown) && !atomic_load(&s_stream.stop))
+            {
+                _stream_play_url(command.url, command.duration_ms, 0U);
+            }
+            continue;
+        }
+#endif
         if (command.generation <=
                 atomic_load_explicit(&s_stream.cancel_generation,
                                      memory_order_acquire))

@@ -8,7 +8,8 @@ static TickType_t _policy_ticks(uint32_t ms)
 
 bool manager_sweeping(const manager_worker_t *worker)
 {
-    return worker->mode == MANAGER_MODE_FOREGROUND || worker->mode == MANAGER_MODE_AUTO;
+    return worker->mode == MANAGER_MODE_FOREGROUND || worker->mode == MANAGER_MODE_AUTO ||
+           worker->mode == MANAGER_MODE_PROBE;
 }
 
 bool manager_recovering(const manager_worker_t *worker)
@@ -116,7 +117,8 @@ bool manager_retry_attempt(manager_worker_t *worker, connectivity_manager_failur
         worker->rejected_profiles |= (uint8_t)(1U << worker->candidate_order[worker->attempt_position - 1U]);
     }
     ++worker->cycle_attempt_count;
-    if (!manager_sweeping(worker) || manager_recovering(worker) || !_policy_transient(failure) ||
+    if (!manager_sweeping(worker) || manager_recovering(worker) || worker->mode == MANAGER_MODE_PROBE ||
+            !_policy_transient(failure) ||
             worker->cycle_attempt_count >= CONNECTIVITY_MANAGER_MAX_CONNECT_FAILURES)
     {
         return false;

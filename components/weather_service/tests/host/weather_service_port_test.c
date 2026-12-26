@@ -2,6 +2,9 @@
 
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "network_http_fake.h"
+#include "network_service.h"
+#include "time_service.h"
 #include "freertos/task.h"
 
 #include <assert.h>
@@ -456,7 +459,11 @@ static void _test_timeout_while_eagain(void)
     _host_response_reset();
     s_response.eagain_count = UINT32_MAX;
     weather_service_http_result_t result;
+    const int64_t start_us = esp_timer_get_time();
     assert(_host_get_with_timeout(128U, 25U, &result) == ESP_ERR_TIMEOUT);
+    assert(esp_timer_get_time() - start_us == 25000);
+    assert(s_perform_count == 3U);
+    assert(s_last_client_config.timeout_ms == 5);
     assert(result.body == NULL);
     assert(s_cleanup_count == 1U);
 }
@@ -534,11 +541,19 @@ esp_err_t esp_http_client_set_header(esp_http_client_handle_t client,
     return s_header_failure == s_header_count ? ESP_FAIL : ESP_OK;
 }
 
+esp_err_t esp_http_client_set_timeout_ms(esp_http_client_handle_t client, int timeout_ms)
+{
+    assert(timeout_ms > 0 && timeout_ms <= client->config.timeout_ms);
+    client->config.timeout_ms = timeout_ms;
+    return ESP_OK;
+}
+
 esp_err_t esp_http_client_perform(esp_http_client_handle_t client)
 {
     ++s_perform_count;
     ++client->perform_calls;
     pthread_mutex_lock(&s_http_lock);
+    s_last_client_config.timeout_ms = client->config.timeout_ms;
     s_perform_entered = true;
     pthread_cond_broadcast(&s_http_ready);
     while (s_perform_block && !client->cancel_requested)
@@ -659,8 +674,60 @@ uint32_t esp_random(void)
     return 0U;
 }
 
+static time_service_quality_t s_quality = TIME_SERVICE_QUALITY_PHONE;
+
+time_service_quality_t time_service_get_quality(void)
+{
+    return s_quality;
+}
+
+static void _test_route_evidence(void)
+{
+    weather_service_http_result_t result = {0};
+    network_service_set_phone(true, true);
+    _host_response_reset();
+    s_quality = TIME_SERVICE_QUALITY_INVALID;
+    assert(_host_get(128U, &result) == ESP_FAIL);
+    assert(s_perform_count == 0U);
+    s_quality = TIME_SERVICE_QUALITY_PHONE;
+    const int responses[] = {401, 403, 429, 500, 503};
+    for (size_t index = 0; index < sizeof(responses) / sizeof(responses[0]); ++index)
+    {
+        _host_response_reset();
+        s_response.status_code = responses[index];
+        assert(_host_get(128U, &result) == ESP_OK);
+        weather_service_port_http_result_release(&result);
+        assert(network_service_get_status().route == NETWORK_ROUTE_WIFI);
+    }
+    _host_response_reset();
+    s_response.status_code = 0;
+    s_response.perform_error = ESP_ERR_HTTP_CONNECT;
+    network_http_fake_expect(false, ESP_ERR_INVALID_RESPONSE);
+    assert(_host_get(128U, &result) == ESP_ERR_HTTP_CONNECT);
+    assert(_host_get(128U, &result) == ESP_ERR_HTTP_CONNECT);
+    assert(network_service_get_status().route == NETWORK_ROUTE_WIFI);
+    network_http_fake_expect(false, ESP_FAIL);
+    assert(_host_get(128U, &result) == ESP_ERR_HTTP_CONNECT);
+    assert(network_service_get_status().route == NETWORK_ROUTE_WIFI);
+    assert(_host_get(128U, &result) == ESP_ERR_HTTP_CONNECT);
+    assert(network_service_get_status().route == NETWORK_ROUTE_PHONE);
+    _host_response_reset();
+    network_http_fake_expect(true, ESP_OK);
+    assert(_host_get_http(128U, &result) == ESP_FAIL);
+    assert(s_perform_count == 0U);
+    assert(_host_get(128U, &result) == ESP_OK);
+    assert(s_perform_count == 1U && s_last_client_config.is_async);
+    weather_service_port_http_result_release(&result);
+    s_timer_us += INT64_C(60000000);
+    network_http_fake_expect(false, ESP_OK);
+    assert(_host_get(128U, &result) == ESP_OK);
+    assert(network_service_get_status().route == NETWORK_ROUTE_WIFI);
+    weather_service_port_http_result_release(&result);
+}
+
 int main(void)
 {
+    network_service_set_wifi(1U);
     _host_response_reset();
     weather_service_http_result_t result = {0};
     const weather_phone_location_t point = {1, -1, 18000};
@@ -683,6 +750,7 @@ int main(void)
     _test_cancel_invalid_state();
     _test_timeout_while_eagain();
     _test_transport_mode_by_scheme();
+    _test_route_evidence();
     puts("weather port host tests passed");
     return 0;
 }

@@ -72,6 +72,7 @@ elseif(NOT BLE_RUNTIME_SANITIZER STREQUAL "none")
 endif()
 foreach(test_target IN ITEMS
              test_device_stream
+             test_device_stream_dual
              test_ble_runtime
              test_ble_gatt_registry
              test_ble_gap_manager
@@ -96,10 +97,12 @@ foreach(test_target IN ITEMS
              test_ble_nimble_link_events
              test_ble_wifi_recovery
              test_ble_link_gatt)
-    if(test_target STREQUAL test_device_stream)
+    if(test_target STREQUAL test_device_stream OR test_target STREQUAL test_device_stream_dual)
         add_executable(${test_target}
-            ${test_target}.c
+            test_device_stream.c
             "${COMPONENT}/src/device_stream.c"
+            "${COMPONENT}/../device_link_network/src/device_link_network.c"
+            "${COMPONENT}/../device_link_network/src/dln_host.c"
             "${COMPONENT}/src/ble_gatt_registry.c"
             "${COMPONENT}/src/ble_nimble_stream.c"
             "${COMPONENT}/src/ble_nimble_port_revoke_journal.c"
@@ -109,8 +112,16 @@ foreach(test_target IN ITEMS
             "fakes/esp_random.c"
             "${HOST_CONNECTIVITY}/freertos_host.c"
             "${HOST_CONNECTIVITY}/host_dynamic_semaphore.c")
-        target_include_directories(${test_target} PRIVATE "fakes/stream" "fakes/nimble_host")
-        target_compile_definitions(${test_target} PRIVATE CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS=1)
+        target_include_directories(${test_target} PRIVATE "fakes/stream" "fakes/nimble_host"
+            "${COMPONENT}/../device_link_network/include")
+        target_compile_definitions(${test_target} PRIVATE CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS=1
+            CONFIG_DEVICE_LINK_NETWORK_MAX_CONNECTIONS=2)
+        if(test_target STREQUAL test_device_stream_dual)
+            target_compile_definitions(${test_target} PRIVATE CONFIG_BT_NIMBLE_L2CAP_COC_MAX_NUM=2
+                CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=1 CONFIG_SPIRAM_XIP_FROM_PSRAM=1)
+        else()
+            target_compile_definitions(${test_target} PRIVATE CONFIG_BT_NIMBLE_L2CAP_COC_MAX_NUM=1)
+        endif()
         target_link_libraries(${test_target} PRIVATE crypto)
     elseif(test_target STREQUAL test_ble_link_timer_deadline)
         add_executable(${test_target}
@@ -250,10 +261,12 @@ if(BLE_RUNTIME_SANITIZER STREQUAL "thread" AND BLE_RUNTIME_SETARCH
     set(test_runner ${BLE_RUNTIME_SETARCH} x86_64 -R)
 endif()
 
-add_test(NAME device_stream COMMAND python3 "${CMAKE_CURRENT_LIST_DIR}/stream_vectors.py"
-    "${PROJECT_ROOT}/contracts/device_link/stream/vectors/golden.json"
-    ${test_runner} $<TARGET_FILE:test_device_stream>)
-set_tests_properties(device_stream PROPERTIES TIMEOUT 30)
+foreach(stream_test IN ITEMS device_stream device_stream_dual)
+    add_test(NAME ${stream_test} COMMAND python3 "${CMAKE_CURRENT_LIST_DIR}/stream_vectors.py"
+        "${PROJECT_ROOT}/contracts/device_link/stream/vectors/golden.json"
+        ${test_runner} $<TARGET_FILE:test_${stream_test}>)
+    set_tests_properties(${stream_test} PROPERTIES TIMEOUT 30)
+endforeach()
 foreach(test_name IN LISTS BLE_RUNTIME_TESTS)
     add_test(NAME ${test_name} COMMAND ${test_runner} $<TARGET_FILE:test_${test_name}>)
     set_tests_properties(${test_name} PROPERTIES TIMEOUT 10)

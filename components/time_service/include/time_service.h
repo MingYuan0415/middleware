@@ -85,7 +85,15 @@ typedef enum
     TIME_SERVICE_QUALITY_RTC,         /**< Clock was restored from RTC. */
     TIME_SERVICE_QUALITY_MANUAL,      /**< Clock was set by the user. */
     TIME_SERVICE_QUALITY_NTP,         /**< Clock was synchronized by NTP. */
+    TIME_SERVICE_QUALITY_PHONE,       /**< UTC received through authorized sharing. */
 } time_service_quality_t;
+
+/**
+ * @brief Set UTC from authorized phone sharing while Wi-Fi SNTP is offline.
+ * @param epoch_ms UTC milliseconds in years 2024 through 2099.
+ * @return ESP_OK on clock update, with best-effort RTC persistence.
+ */
+esp_err_t time_service_set_phone_utc(uint64_t epoch_ms);
 
 /**
  * @brief Register board RTC operations before service initialization.
@@ -244,7 +252,7 @@ esp_err_t time_service_alarm_get_status(time_service_alarm_status_t *status);
 esp_err_t time_service_alarm_clear(void);
 
 /**
- * @brief Notify the time worker whether IPv4 connectivity is ready.
+ * @brief Notify the time worker whether Wi-Fi is preferred for SNTP.
  *
  * The call only updates the desired state and notifies the existing worker.
  * A new online edge starts one SNTP request. The client stops after the first
@@ -252,7 +260,7 @@ esp_err_t time_service_alarm_clear(void);
  * suspend stop any request, and suspend requires a fresh online notification
  * after resume.
  *
- * @param ready is true while the network has a usable IPv4 address.
+ * @param ready is true while Wi-Fi is the preferred route.
  * @return ESP_OK when admitted; ESP_ERR_INVALID_STATE before initialization,
  *         during suspend, or during shutdown.
  */

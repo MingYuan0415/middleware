@@ -139,5 +139,13 @@ int main(void)
     assert(!music_service_is_playing());
     assert(music_service_queue_play(0U) == ESP_OK);
     assert(_music_service_playback_current(s_request.token));
+    const uint32_t interrupted = s_request.token;
+    music_service_stream_failed(MUSIC_SERVICE_FAILURE_NETWORK, interrupted);
+    assert(music_service_get_player_status(&status) == ESP_OK);
+    assert(status.state == MUSIC_PLAYBACK_ERROR && status.failure == MUSIC_SERVICE_FAILURE_NETWORK);
+    assert(s_music.credential_state == MUSIC_CREDENTIAL_VALIDATED);
+    assert(!music_service_is_playing() && s_request.token == interrupted);
+    assert(music_service_queue_play(0U) == ESP_OK);
+    assert(s_request.token != interrupted && _music_service_playback_current(s_request.token));
     return 0;
 }

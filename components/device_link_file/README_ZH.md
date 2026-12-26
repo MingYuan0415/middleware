@@ -13,6 +13,10 @@ File Transfer v1 通过经过身份验证的 Device Link 文件流访问 SD 卡�
 文件服务可通过 `defer_mount` 将首次挂载推迟到板级 SD 适配器注册完成后。请求需要
 已挂载的卷。注册成功返回 `ESP_OK`，主机已运行时返回 `ESP_ERR_INVALID_STATE`。
 
+文件流独占唯一的 CoC 时，运行时通过 `device_link_file_register_with_activity`
+注册非阻塞回调。文件请求获准和工作任务释放文件句柄与存储租约后分别通知一次，
+便于依赖手机网络的后台任务在传输结束后继续。
+
 BLE 停止后，在释放文件服务前调用 `device_link_file_register(false)`。该调用最多
 等待五秒，直到运行时允许移除处理器。遇到 `ESP_ERR_TIMEOUT` 时保留服务并重试。
 

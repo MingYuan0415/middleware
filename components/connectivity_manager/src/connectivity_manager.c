@@ -592,6 +592,13 @@ static connectivity_manager_failure_t _manager_storage_failure(esp_err_t result)
            CONNECTIVITY_MANAGER_FAILURE_INTERNAL : CONNECTIVITY_MANAGER_FAILURE_STORAGE;
 }
 
+#define MANAGER_SAVED_RECHECK_MS (10U * 60U * 1000U)
+
+static bool _manager_sharing(const manager_worker_t *worker)
+{
+    return worker->config->sharing_available && worker->config->sharing_available();
+}
+
 static esp_err_t _manager_power_off(manager_worker_t *worker, bool expired,
                                     connectivity_manager_failure_t *failure)
 {
@@ -622,12 +629,28 @@ static void _manager_finish(manager_worker_t *worker, manager_end_t reason,
     const bool expired = reason == MANAGER_END_EXPIRED ||
                          (manager_recovering(worker) && reason == MANAGER_END_FAILURE &&
                           _manager_tick_reached(now, worker->cycle_retry_deadline));
+    /* Preserve the user's switch while parking the physical radio. A later
+     * probe runs a single sweep and never opens another five-minute window. */
+    const bool park = worker->desired_enabled && worker->profile_count &&
+                      ((expired && manager_recovering(worker) && _manager_sharing(worker)) ||
+                       (worker->mode == MANAGER_MODE_PROBE && reason == MANAGER_END_FAILURE));
     const manager_disposition_t disposition = manager_finish_cycle(worker, reason, failure, now);
     manager_clear_target(worker);
     if (worker->ipv4 && disposition == MANAGER_IDLE_RADIO)
     {
         manager_transition(worker, MANAGER_PHASE_CONNECTED);
         manager_radio_use(worker, MANAGER_RADIO_ACTIVE);
+    }
+    else if (park)
+    {
+        manager_radio_use(worker, MANAGER_RADIO_PARKED);
+        worker->recovery_next_scan = now + pdMS_TO_TICKS(MANAGER_SAVED_RECHECK_MS);
+        const esp_err_t stopped = manager_radio_stop(worker, CONNECTIVITY_MANAGER_RADIO_STOP_WAIT_MS);
+        if (stopped != ESP_OK)
+        {
+            result = stopped;
+            failure = CONNECTIVITY_MANAGER_FAILURE_RADIO_UNAVAILABLE;
+        }
     }
     else if (worker->radio_fault && reason == MANAGER_END_FAILURE)
     {
@@ -705,8 +728,7 @@ static void _manager_next_candidate(manager_worker_t *worker)
         return;
     }
     manager_set_saved_target_index(worker, index);
-    worker->active_command = worker->mode == MANAGER_MODE_AUTO ? MANAGER_COMMAND_AUTO :
-                             MANAGER_COMMAND_RECONNECT;
+    worker->active_command = worker->cycle_operation_id ? MANAGER_COMMAND_RECONNECT : MANAGER_COMMAND_AUTO;
     _manager_start_attempt(worker);
 }
 
@@ -726,8 +748,7 @@ static void _manager_scan_candidates(manager_worker_t *worker)
 {
     manager_transition(worker, MANAGER_PHASE_SCANNING);
     worker->operation_kind = MANAGER_OPERATION_SCAN;
-    worker->active_command = worker->mode == MANAGER_MODE_AUTO ? MANAGER_COMMAND_AUTO :
-                             MANAGER_COMMAND_RECONNECT;
+    worker->active_command = worker->cycle_operation_id ? MANAGER_COMMAND_RECONNECT : MANAGER_COMMAND_AUTO;
     worker->operation_id = worker->cycle_operation_id;
     worker->status.failure = CONNECTIVITY_MANAGER_FAILURE_NONE;
     worker->status.last_error = ESP_OK;
@@ -746,8 +767,12 @@ static void _manager_start_sweep(manager_worker_t *worker,
                                  connectivity_manager_operation_id_t owner, uint8_t start)
 {
     manager_clear_target(worker);
-    manager_begin_cycle(worker, owner ? MANAGER_MODE_FOREGROUND : MANAGER_MODE_AUTO,
-                        start, owner, xTaskGetTickCount());
+    manager_mode_t mode = owner ? MANAGER_MODE_FOREGROUND : MANAGER_MODE_AUTO;
+    if (!owner && worker->radio_use == MANAGER_RADIO_PARKED)
+    {
+        mode = MANAGER_MODE_PROBE;
+    }
+    manager_begin_cycle(worker, mode, start, owner, xTaskGetTickCount());
     manager_radio_use(worker, MANAGER_RADIO_ACTIVE);
     worker->status.operation_complete = false;
     esp_err_t result = manager_commit_policy(worker);
@@ -1000,9 +1025,12 @@ static void _manager_poll_scan(manager_worker_t *worker)
     manager_operation_retire(worker);
     if (!cycle)
     {
-        if (worker->radio_use == MANAGER_RADIO_TRANSIENT_SCAN)
+        if (worker->radio_use == MANAGER_RADIO_TRANSIENT_SCAN || worker->radio_use == MANAGER_RADIO_PARKED)
         {
-            manager_radio_use(worker, MANAGER_RADIO_OFF);
+            if (worker->radio_use == MANAGER_RADIO_TRANSIENT_SCAN)
+            {
+                manager_radio_use(worker, MANAGER_RADIO_OFF);
+            }
             if (worker->lifecycle == MANAGER_RUNNING)
             {
                 const esp_err_t stop = manager_radio_stop(worker, CONNECTIVITY_MANAGER_RADIO_STOP_WAIT_MS);
@@ -1169,9 +1197,12 @@ static void _manager_command_scan(manager_worker_t *worker, const manager_comman
     }
     if (result != ESP_OK)
     {
-        if (worker->radio_use == MANAGER_RADIO_TRANSIENT_SCAN)
+        if (worker->radio_use == MANAGER_RADIO_TRANSIENT_SCAN || worker->radio_use == MANAGER_RADIO_PARKED)
         {
-            manager_radio_use(worker, MANAGER_RADIO_OFF);
+            if (worker->radio_use == MANAGER_RADIO_TRANSIENT_SCAN)
+            {
+                manager_radio_use(worker, MANAGER_RADIO_OFF);
+            }
             manager_radio_stop(worker, CONNECTIVITY_MANAGER_RADIO_STOP_WAIT_MS);
         }
         _manager_cache_status(worker);
@@ -1466,7 +1497,21 @@ static void _manager_continue_policy(manager_worker_t *worker)
     {
         return;
     }
-    if (worker->phase == MANAGER_PHASE_PAUSED)
+    if (worker->radio_use == MANAGER_RADIO_PARKED &&
+            _manager_tick_reached(now, worker->recovery_next_scan))
+    {
+        if (worker->profile_count && _manager_sharing(worker) && worker->config->recovery_idle &&
+                worker->config->recovery_idle())
+        {
+            _manager_start_sweep(worker, 0U, worker->active_index);
+        }
+        else
+        {
+            worker->recovery_next_scan = now + pdMS_TO_TICKS(MANAGER_SAVED_RECHECK_MS);
+            _manager_cache_status(worker);
+        }
+    }
+    else if (worker->phase == MANAGER_PHASE_PAUSED)
     {
         _manager_resume_cycle(worker);
     }
@@ -1611,7 +1656,7 @@ static esp_err_t _manager_worker_resume(manager_worker_t *worker,
     const manager_deadline_t deadline = _manager_deadline(timeout_ms);
     manager_radio_observe(worker);
     if (worker->lifecycle == MANAGER_RUNNING && !worker->radio.pending &&
-            !worker->radio_retry_ms && (!worker->desired_enabled ||
+            !worker->radio_retry_ms && (!worker->desired_enabled || worker->radio_use == MANAGER_RADIO_PARKED ||
                                         worker->radio.state == WIFI_RUNTIME_READY))
     {
         return ESP_OK;
@@ -1629,7 +1674,7 @@ static esp_err_t _manager_worker_resume(manager_worker_t *worker,
     {
         worker->suspended_at = xTaskGetTickCount();
     }
-    if (!worker->desired_enabled)
+    if (!worker->desired_enabled || worker->radio_use == MANAGER_RADIO_PARKED)
     {
         const esp_err_t result = manager_radio_stop(worker, _manager_deadline_remaining_ms(&deadline));
         if (result != ESP_OK)
@@ -1637,6 +1682,7 @@ static esp_err_t _manager_worker_resume(manager_worker_t *worker,
             return result;
         }
         worker->lifecycle = MANAGER_RUNNING;
+        manager_resume_timers(worker, xTaskGetTickCount() - worker->suspended_at);
         _manager_cache_status(worker);
         return ESP_OK;
     }
@@ -1941,7 +1987,8 @@ static void _manager_reconcile_radio(manager_worker_t *worker)
         if (result == ESP_OK)
         {
             manager_clear_link(worker);
-            if (worker->desired_enabled && worker->mode == MANAGER_MODE_NONE)
+            if (worker->desired_enabled && worker->mode == MANAGER_MODE_NONE &&
+                    worker->radio_use != MANAGER_RADIO_PARKED)
             {
                 manager_radio_use(worker, MANAGER_RADIO_OFF);
             }

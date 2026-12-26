@@ -16,6 +16,8 @@
 - `time_service_set_network_ready()` / `request_sync()` / `cancel_sync()` / `wait_sync()` / `sync_ntp()`：SNTP 同步控制；`get_time` / `set_time` 为兼容包装。
 - 发布 `TIME_SERVICE_MSG` 的 RTC_ALARM 子类型。
 
+Wi-Fi SNTP 离线且允许访问 RTC 时，`time_service_set_phone_utc()` 接受已授权的 2024–2099 年 UTC 毫秒时间。服务按秒设置系统时钟，尝试写入 RTC，并在质量切换时发布 `TIME_SERVICE_QUALITY_PHONE`。设置系统时钟失败时保留原质量。首选 Wi-Fi 时运行时使用 SNTP。
+
 ## 配置与依赖
 
 - Kconfig：`TIME_SERVICE_SYNC_WORKER_STACK`（默认 3072）。

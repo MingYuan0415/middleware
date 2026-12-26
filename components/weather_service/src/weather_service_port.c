@@ -6,6 +6,7 @@
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "network_request.h"
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -231,7 +232,7 @@ esp_err_t weather_service_port_http_get(
         return ESP_ERR_NO_MEM;
     }
     const bool async_https = strncmp(url, "https://", 8U) == 0;
-    const esp_http_client_config_t config =
+    esp_http_client_config_t config =
     {
         .url = url,
         .event_handler = _weather_port_http_event,
@@ -244,27 +245,30 @@ esp_err_t weather_service_port_http_get(
         .keep_alive_enable = false,
         .is_async = async_https,
     };
-    esp_http_client_handle_t client = esp_http_client_init(&config);
-    if (client == NULL)
+    network_request_t request;
+    esp_err_t error = network_request_init(&request, &config, false);
+    if (error != ESP_OK)
     {
         heap_caps_free(context.body);
-        return ESP_ERR_NO_MEM;
+        /* INVALID_STATE is reserved for a superseded worker session. A route
+         * or clock race must instead use the normal transport retry budget. */
+        return error == ESP_ERR_INVALID_STATE ? ESP_FAIL : error;
     }
+    esp_http_client_handle_t client = request.client;
     bool active = false;
     taskENTER_CRITICAL(&s_active_client_lock);
     if (s_active_client == (uintptr_t)NULL)
     {
-        s_active_client = (uintptr_t)client;
+        s_active_client = (uintptr_t)request.http;
         active = true;
     }
     taskEXIT_CRITICAL(&s_active_client_lock);
     if (!active)
     {
-        (void)esp_http_client_cleanup(client);
+        network_request_finish(&request, ESP_ERR_INVALID_STATE);
         heap_caps_free(context.body);
         return ESP_ERR_INVALID_STATE;
     }
-    esp_err_t error = ESP_OK;
     char authorization[320] = {0};
     if (token != NULL && token[0] != '\0')
     {
@@ -313,8 +317,7 @@ esp_err_t weather_service_port_http_get(
     }
     LOG_D("HTTP request started: limit=%u timeout_ms=%u",
           (unsigned)response_limit, (unsigned)timeout_ms);
-    const int64_t started_us = esp_timer_get_time();
-    const int64_t timeout_us = (int64_t)timeout_ms * INT64_C(1000);
+    const int64_t deadline_us = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
     for (;;)
     {
         if (cancel_generation != weather_service_port_cancel_generation())
@@ -322,17 +325,32 @@ esp_err_t weather_service_port_http_get(
             error = ESP_ERR_INVALID_STATE;
             break;
         }
+        /* A resumed async perform may block on a write. Give it only
+         * the remaining budget for the whole request. */
+        const int64_t remaining_us = deadline_us - esp_timer_get_time();
+        if (remaining_us <= 0)
+        {
+            error = ESP_ERR_TIMEOUT;
+            break;
+        }
+        const int remaining_ms = (int)((remaining_us + 999) / 1000);
+        error = esp_http_client_set_timeout_ms(client, remaining_ms);
+        if (error != ESP_OK)
+        {
+            break;
+        }
         error = esp_http_client_perform(client);
         if (error != ESP_ERR_HTTP_EAGAIN)
         {
             break;
         }
-        if (esp_timer_get_time() - started_us >= timeout_us)
+        const int64_t wait_us = deadline_us - esp_timer_get_time();
+        if (wait_us > 0)
         {
-            error = ESP_ERR_TIMEOUT;
-            break;
+            const uint32_t delay_ms = wait_us >= 10000 ? 10U : (uint32_t)((wait_us + 999) / 1000);
+            const TickType_t ticks = pdMS_TO_TICKS(delay_ms);
+            vTaskDelay(ticks ? ticks : 1U);
         }
-        vTaskDelay(pdMS_TO_TICKS(10U));
     }
     if (cancel_generation != weather_service_port_cancel_generation())
     {
@@ -372,31 +390,20 @@ exit:
     if (active)
     {
         taskENTER_CRITICAL(&s_active_client_lock);
-        if (s_active_client == (uintptr_t)client)
+        if (s_active_client == (uintptr_t)request.http)
         {
             s_active_client = (uintptr_t)NULL;
         }
         while (s_active_client_readers != 0U)
         {
             taskEXIT_CRITICAL(&s_active_client_lock);
-            taskYIELD();
+            vTaskDelay(1U);
             taskENTER_CRITICAL(&s_active_client_lock);
         }
         taskEXIT_CRITICAL(&s_active_client_lock);
     }
     _weather_port_secure_clear(authorization, sizeof(authorization));
-    esp_err_t cleanup_result = esp_http_client_cleanup(client);
-    if (cleanup_result != ESP_OK)
-    {
-        LOG_W("HTTP client cleanup failed: %s",
-              esp_err_to_name(cleanup_result));
-        if (error == ESP_OK)
-        {
-            error = cleanup_result;
-            heap_caps_free(result->body);
-            memset(result, 0, sizeof(*result));
-        }
-    }
+    network_request_finish(&request, error);
     heap_caps_free(context.body);
     return error;
 }
@@ -429,13 +436,7 @@ void weather_service_port_cancel(void)
     taskEXIT_CRITICAL(&s_active_client_lock);
     if (value != (uintptr_t)NULL)
     {
-        const esp_err_t result = esp_http_client_cancel_request(
-                                     (esp_http_client_handle_t)value);
-        if (result != ESP_OK && result != ESP_ERR_INVALID_STATE)
-        {
-            LOG_W("HTTP request cancellation failed: %s",
-                  esp_err_to_name(result));
-        }
+        network_http_cancel((network_http_t *)value);
         taskENTER_CRITICAL(&s_active_client_lock);
         --s_active_client_readers;
         taskEXIT_CRITICAL(&s_active_client_lock);

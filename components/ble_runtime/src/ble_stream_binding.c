@@ -5,10 +5,31 @@
 #include "nvs.h"
 
 #define BINDING_KEY "ble.stream.id"
+#define DATABASE_KEY "ble.stream.db"
+#define DATABASE_REVISION 2U
+
+bool ble_stream_database_current(void)
+{
+    uint8_t revision;
+    size_t size = sizeof(revision);
+    return nv_storage_get_blob(DATABASE_KEY, &revision, &size) == ESP_OK &&
+           size == sizeof(revision) && revision == DATABASE_REVISION;
+}
+
+esp_err_t ble_stream_database_mark(void)
+{
+    const uint8_t revision = DATABASE_REVISION;
+    return nv_storage_set_blob(DATABASE_KEY, &revision, sizeof(revision));
+}
 
 esp_err_t ble_stream_binding_clear(void)
 {
-    const esp_err_t result = nv_storage_erase_key(BINDING_KEY);
+    esp_err_t result = nv_storage_erase_key(BINDING_KEY);
+    if (result != ESP_OK && result != ESP_ERR_NVS_NOT_FOUND)
+    {
+        return result;
+    }
+    result = nv_storage_erase_key(DATABASE_KEY);
 
     return result == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : result;
 }

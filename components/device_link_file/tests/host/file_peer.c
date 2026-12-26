@@ -235,13 +235,22 @@ static void _peer_prepare_storage(char *root)
     }
 }
 
+static unsigned s_activity_changes;
+
+static void _peer_activity(bool active)
+{
+    assert(active == (s_activity_changes == 0U));
+    assert(file_service_is_busy() == active);
+    ++s_activity_changes;
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 3);
     s_mode = argv[2];
     const file_service_config_t files = {.mount_path = argv[1], .defer_mount = true};
     assert(file_service_init(&files) == ESP_OK);
-    assert(device_link_file_register(true) == ESP_OK && s_handler);
+    assert(device_link_file_register_with_activity(_peer_activity) == ESP_OK && s_handler);
     _peer_prepare_storage(argv[1]);
     if (_peer_mode("suspended")) assert(file_service_suspend(0) == ESP_OK);
     uint8_t binding[16] = {0};
@@ -253,6 +262,7 @@ int main(int argc, char **argv)
         host_task_set_tick_count_sequence(true, start, start);
     }
     s_handler(&stream, binding, NULL);
+    assert(s_activity_changes == (_peer_mode("suspended") ? 0U : 2U));
     host_task_set_tick_count_sequence(false, 0, 0);
     if (_peer_mode("lost_heartbeat")) assert(stream.closed && !s_syncs);
     if (_peer_mode("pause")) assert(stream.closed && s_syncs == 2);

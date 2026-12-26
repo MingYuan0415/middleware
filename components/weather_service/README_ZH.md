@@ -9,7 +9,7 @@
 公共头 `include/weather_service.h`：
 
 - `weather_service_init()` / `deinit()` / `suspend()` / `resume()`：生命周期与待机。
-- `weather_service_set_network_ready()`：通知 IPv4 可用性；就绪边沿触发一次位置会话。
+- `weather_service_set_network_ready()` 通知路由就绪状态与代次。首次就绪或代次变化时启动定位会话并使过期工作失效。定位和各数据集请求的单次预算为 12 秒。`network_service` 选择传输路径。手机共享要求 HTTPS 与可信时钟，私有 HTTP 端点仅限 Wi-Fi。
 - `weather_service_request_refresh()`：请求一次用户发起的刷新，受本地与上游 Retry-After 限制。
 - `weather_service_notify_time_changed()`：时间同步后通知 worker 重新评估快照新鲜度。
 - `weather_service_get_status()`：小型状态快照。

@@ -15,6 +15,13 @@ extern "C" {
  */
 esp_err_t device_link_file_register(bool enabled);
 
+/**
+ * @brief Register the handler with an optional callback for exclusive channel use.
+ * @param activity Nonblocking callback on the Stream worker, true at admission and false after cleanup.
+ * @return ESP_OK or ESP_ERR_INVALID_STATE when registration is too late.
+ */
+esp_err_t device_link_file_register_with_activity(void (*activity)(bool active));
+
 #ifdef __cplusplus
 }
 #endif

@@ -13,6 +13,7 @@ idf_component_register(
         nvs_flash
         mt_log
         esp_http_client
+        network_service
         esp_timer
         mbedtls
         espressif__cjson

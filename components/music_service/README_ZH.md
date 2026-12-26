@@ -102,6 +102,8 @@ worker 在首次播放时懒创建，使用 PSRAM 栈，并通过 `audio_service
 
 ## 音频
 
+`network_service` 为每次 API、图片、歌词与 CDN 请求选择当前路由。首选路由改变时，播放沿用原连接。流中断或提前结束时，当前队列项进入错误状态，等待用户重试。传输错误保留登录凭据。手机共享使用设备端验证的 HTTPS，目标为 DNS 域名的 443 端口。
+
 `music_stream.c` 读取 CDN 流，使用 `esp_audio_simple_dec` 解码 MP3/FLAC，
 把解码采样率/声道/位深映射到 BSP 支持格式，再通过
 `audio_service_write_leased()` 写入 PCM。PCM 短写会在有界重试内补齐；连续

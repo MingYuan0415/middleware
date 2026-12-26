@@ -33,6 +33,8 @@ typedef struct connectivity_manager_config
     uint32_t recovery_window_ms; /**< Total automatic recovery budget; zero selects one cycle. */
     uint32_t recovery_initial_delay_ms; /**< First delay between automatic scans. */
     uint32_t recovery_max_delay_ms; /**< Backoff ceiling for automatic scans. */
+    bool (*sharing_available)(void); /**< Authorized phone route, including during playback. */
+    bool (*recovery_idle)(void); /**< Awake with no competing foreground or transfer work. */
 } connectivity_manager_config_t;
 
 /** @brief Nonzero generation identifying one admitted foreground operation. */

@@ -45,7 +45,6 @@ EVENT_BUS_DEFINE_ID(WEATHER_SERVICE_MSG);
 #define WEATHER_LOCATION_MAX_AGE_SECONDS (30 * 24 * 60 * 60)
 #define WEATHER_CACHE_WRITE_MIN_MS        (INT64_C(5) * 60 * 1000)
 #define WEATHER_HTTP_TIMEOUT_MS           12000U
-#define WEATHER_LOCATION_TIMEOUT_MS       15000U
 #define WEATHER_LOCATION_RESPONSE_LIMIT   (8U * 1024U)
 #define WEATHER_LOCATION_STABILIZE_MIN_MS 2400U
 #define WEATHER_LOCATION_STABILIZE_RANGE_MS 1200U
@@ -106,7 +105,7 @@ typedef struct weather_service_context
     uint8_t internal_retry_attempt;
     int64_t last_manual_refresh_ms;
     int64_t last_cache_write_ms;
-    uint32_t ipv4_address;
+    uint32_t route_generation;
     uint32_t minimum_stack_remaining;
     atomic_bool initialized;
     uint64_t lifecycle_epoch;
@@ -895,7 +894,7 @@ static esp_err_t _weather_locate(uint64_t session, uint64_t epoch,
         result = weather_service_port_http_get(
                      url, s_weather.config.device_token,
                      WEATHER_LOCATION_RESPONSE_LIMIT,
-                     WEATHER_LOCATION_TIMEOUT_MS, cancel_generation,
+                     WEATHER_HTTP_TIMEOUT_MS, cancel_generation,
                      phone.version ? &phone : NULL, NULL,
                      &response);
         bool retryable = _weather_transport_retryable(result) ||
@@ -2497,7 +2496,7 @@ esp_err_t weather_service_notify_time_changed(void)
 }
 
 esp_err_t weather_service_set_network_ready(bool ready,
-        uint32_t ipv4_address)
+        uint32_t route_generation)
 {
     if (!_weather_lifecycle_enter())
     {
@@ -2507,7 +2506,7 @@ esp_err_t weather_service_set_network_ready(bool ready,
     bool cancel = false;
     xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
     if (ready && (!s_weather.network_ready ||
-                  s_weather.ipv4_address != ipv4_address))
+                  s_weather.route_generation != route_generation))
     {
         ++s_weather.network_session;
         s_weather.location_auth_error = false;
@@ -2520,7 +2519,7 @@ esp_err_t weather_service_set_network_ready(bool ready,
         cancel = true;
     }
     s_weather.network_ready = ready;
-    s_weather.ipv4_address = ready ? ipv4_address : 0U;
+    s_weather.route_generation = ready ? route_generation : 0U;
     s_weather.status.network_ready = ready;
     xSemaphoreGive(s_weather.mutex);
     if (cancel)
@@ -2530,7 +2529,7 @@ esp_err_t weather_service_set_network_ready(bool ready,
     if (notify)
     {
         LOG_I("network state changed: %s",
-              ready ? "new IPv4 session" : "unavailable");
+              ready ? "new route session" : "unavailable");
         xTaskNotify(s_weather.worker, WEATHER_CMD_NETWORK, eSetBits);
     }
     _weather_lifecycle_leave();

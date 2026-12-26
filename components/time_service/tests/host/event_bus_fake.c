@@ -15,6 +15,7 @@ typedef struct host_event_bus_state
     uint32_t attempts;
     uint32_t count;
     uint32_t last_flags;
+    time_service_quality_t quality;
     time_service_alarm_event_t last_event;
 } host_event_bus_state_t;
 
@@ -61,6 +62,7 @@ void host_event_bus_reset(void)
     s_event_bus.attempts = 0U;
     s_event_bus.count = 0U;
     s_event_bus.last_flags = 0U;
+    s_event_bus.quality = TIME_SERVICE_QUALITY_INVALID;
     memset(&s_event_bus.last_event, 0, sizeof(s_event_bus.last_event));
     (void)pthread_mutex_unlock(&s_event_bus.lock);
 }
@@ -107,10 +109,26 @@ uint32_t host_event_bus_last_sequence(void)
     return sequence;
 }
 
+time_service_quality_t host_event_bus_quality(void)
+{
+    pthread_mutex_lock(&s_event_bus.lock);
+    time_service_quality_t quality = s_event_bus.quality;
+    pthread_mutex_unlock(&s_event_bus.lock);
+    return quality;
+}
+
 esp_err_t event_bus_publish(event_bus_msg_id_t msg_id, uint32_t sub_type,
                             const void *payload, size_t payload_size,
                             uint32_t flags)
 {
+    if (msg_id == TIME_SERVICE_MSG && sub_type == TIME_SERVICE_MSG_SUB_TYPE_QUALITY &&
+            payload && payload_size == sizeof(time_service_quality_t))
+    {
+        pthread_mutex_lock(&s_event_bus.lock);
+        memcpy(&s_event_bus.quality, payload, payload_size);
+        pthread_mutex_unlock(&s_event_bus.lock);
+        return ESP_OK;
+    }
     if (msg_id != TIME_SERVICE_MSG ||
             sub_type != TIME_SERVICE_MSG_SUB_TYPE_RTC_ALARM ||
             payload == NULL ||

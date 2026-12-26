@@ -3,6 +3,7 @@
 
 #include "ble_stream.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -10,6 +11,13 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM && CONFIG_SPIRAM_XIP_FROM_PSRAM
+    #include "freertos/idf_additions.h"
+    #define STREAM_EXTERNAL_STACK 1
+#else
+    #define STREAM_EXTERNAL_STACK 0
+#endif
 
 #define STREAM_RX_LOW_WATER (BLE_STREAM_RX_SLOTS / 2U)
 #define STREAM_RX_BATCH (BLE_STREAM_RX_SLOTS / 4U)
@@ -19,6 +27,14 @@
 #define STREAM_WORKER_STACK 10240U
 #define STREAM_IO_STACK 3072U
 #define STREAM_PRIORITY 4U
+
+enum
+{
+    STREAM_OPEN_OK = 0,
+    STREAM_OPEN_UNSUPPORTED = 1,
+    STREAM_OPEN_BUSY = 2,
+    STREAM_OPEN_DENIED = 3,
+};
 
 typedef struct stream_packet
 {
@@ -47,8 +63,12 @@ struct device_stream
     bool closed;
     bool disconnecting;
     bool worker;
-    bool busy;
+    uint8_t request[2];
+    uint8_t request_size;
+    uint8_t purpose;
     bool binding_valid;
+    uint32_t network_ticket;
+    uint8_t capabilities;
 #if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
     bool file_handled;
     bool monitoring;
@@ -82,20 +102,60 @@ struct device_stream
 
 /* A channel and its session worker each own one reference. Disconnect detaches
  * the channel immediately. A retiring worker can only see its closed stream. */
-static device_stream_t *s_current;
+static device_stream_t *s_channels[BLE_STREAM_CHANNELS];
+static unsigned s_channel_count;
+static unsigned s_first_channel;
 static uint16_t s_last_stream_id;
-static unsigned s_workers;
+static uint8_t s_claimed_purposes;
+static bool s_network_worker;
 static bool s_online;
 static bool s_stopping;
 static bool s_io_running;
 static bool s_retry;
 static device_stream_file_handler_t s_handler;
 static void *s_context;
+static const device_stream_network_t *s_network;
+static uint32_t s_sub_generation;
+static uint16_t s_sub_handle;
+static TickType_t s_notify_delay;
+static TickType_t s_notify_at;
+static atomic_bool s_dirty;
 static SemaphoreHandle_t s_lock;
 static SemaphoreHandle_t s_wake;
 static SemaphoreHandle_t s_pumped;
 
-static void _stream_detach(void);
+static void _stream_detach(unsigned index);
+static void _stream_worker(void *arg);
+
+static device_stream_t *_stream_find(void *channel)
+{
+    for (unsigned i = 0; i < s_channel_count; ++i)
+    {
+        if (s_channels[i]->channel == channel)
+        {
+            return s_channels[i];
+        }
+    }
+    return NULL;
+}
+
+/* Admission keeps all attached channels on a single authenticated ACL. */
+static bool _stream_matches_acl(uint16_t handle, uint32_t generation)
+{
+    return handle == s_channels[0]->handle && generation == s_channels[0]->generation;
+}
+
+static device_stream_t *_stream_by_id(uint16_t id)
+{
+    for (unsigned i = 0; i < s_channel_count; ++i)
+    {
+        if (s_channels[i]->stream_id == id)
+        {
+            return s_channels[i];
+        }
+    }
+    return NULL;
+}
 
 static void _stream_lock(void)
 {
@@ -107,13 +167,22 @@ static void _stream_unlock(void)
     xSemaphoreGive(s_lock);
 }
 
+static void _stream_signal(device_stream_t *stream, SemaphoreHandle_t event)
+{
+    xSemaphoreGive(event);
+    if (stream->purpose == BLE_STREAM_NETWORK)
+    {
+        s_network->wake();
+    }
+}
+
 static void _stream_abort(device_stream_t *stream)
 {
     if (!stream->closed)
     {
         stream->closed = true;
-        xSemaphoreGive(stream->readable);
-        xSemaphoreGive(stream->writable);
+        _stream_signal(stream, stream->readable);
+        _stream_signal(stream, stream->writable);
         xSemaphoreGive(s_wake);
     }
 }
@@ -122,6 +191,8 @@ static bool _stream_live(device_stream_t *stream)
 {
     const uint32_t timeout = stream->opening ? STREAM_HANDSHAKE_MS : BLE_STREAM_IDLE_MS;
     if (stream->closed || s_stopping ||
+            (stream->purpose == BLE_STREAM_NETWORK &&
+             stream->network_ticket != s_network->ticket(stream->generation)) ||
             ble_stream_authorized_generation(stream->handle, false) != stream->generation ||
             xTaskGetTickCount() - stream->progress >= pdMS_TO_TICKS(timeout))
     {
@@ -138,9 +209,21 @@ void ble_stream_abort(uint32_t generation)
         return;
     }
     _stream_lock();
-    if (s_current && (generation == 0U || generation == s_current->generation))
+    if (!generation || s_sub_generation == generation)
     {
-        _stream_abort(s_current);
+        s_sub_generation = 0;
+        xSemaphoreGive(s_wake);
+    }
+    if (s_network)
+    {
+        s_network->lost(generation);
+    }
+    for (unsigned i = 0; i < s_channel_count; ++i)
+    {
+        if (!generation || generation == s_channels[i]->generation)
+        {
+            _stream_abort(s_channels[i]);
+        }
     }
     _stream_unlock();
 }
@@ -168,9 +251,17 @@ void ble_stream_host_online(bool online)
         s_pumped = xSemaphoreCreateBinaryStatic(&pumped_storage);
     }
     _stream_lock();
-    if (!online && s_current)
+    if (!online)
     {
-        _stream_detach();
+        s_sub_generation = 0;
+        if (s_network)
+        {
+            s_network->lost(0);
+        }
+        while (s_channel_count)
+        {
+            _stream_detach(s_channel_count - 1U);
+        }
     }
     s_online = online;
     s_stopping = false;
@@ -185,7 +276,7 @@ esp_err_t device_stream_set_file_handler(device_stream_file_handler_t handler, v
         ble_stream_host_online(false);
     }
     _stream_lock();
-    if (s_online || s_workers || s_current)
+    if (s_online || s_claimed_purposes || s_channel_count)
     {
         _stream_unlock();
         return ESP_ERR_INVALID_STATE;
@@ -196,12 +287,80 @@ esp_err_t device_stream_set_file_handler(device_stream_file_handler_t handler, v
     return ESP_OK;
 }
 
+esp_err_t device_stream_set_network(const device_stream_network_t *provider)
+{
+    if (provider && (!provider->snapshot || !provider->control || !provider->ticket ||
+                     !provider->session || !provider->lost || !provider->wake))
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_lock)
+    {
+        ble_stream_host_online(false);
+    }
+    _stream_lock();
+    if (s_online || s_network_worker || s_channel_count || (provider && s_network))
+    {
+        _stream_unlock();
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_network = provider;
+    _stream_unlock();
+    return ESP_OK;
+}
+
+const device_stream_network_t *ble_stream_network_provider(void)
+{
+    return s_network;
+}
+
+void device_stream_network_changed(void)
+{
+    /* Binary wake is permanent after registration. Never acquire the Stream
+     * mutex from the provider lock (abort takes them in the other order). */
+    atomic_store(&s_dirty, true);
+    xSemaphoreGive(s_wake);
+}
+
+static bool _stream_subscribed(uint16_t handle, uint32_t generation)
+{
+    return !s_stopping && generation && generation == s_sub_generation && handle == s_sub_handle;
+}
+
+bool ble_stream_network_subscribed(uint16_t handle, uint32_t generation)
+{
+    _stream_lock();
+    const bool subscribed = _stream_subscribed(handle, generation);
+    _stream_unlock();
+    return subscribed;
+}
+
+esp_err_t ble_stream_network_control(uint16_t handle, uint32_t generation,
+                                     const uint8_t *bytes, size_t length)
+{
+    /* Serialize policy updates with ACL loss, including revocation from a
+     * non-host task after the GATT callback checked the live descriptor. */
+    _stream_lock();
+    const esp_err_t result = _stream_subscribed(handle, generation) ?
+                             s_network->control(generation, bytes, length) : ESP_ERR_INVALID_STATE;
+    _stream_unlock();
+    return result;
+}
+
 uint8_t ble_stream_capabilities(void)
 {
     uint8_t caps = s_handler ? BLE_STREAM_FILE : 0U;
 #if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
     caps |= BLE_STREAM_DIAGNOSTICS;
 #endif
+    if (s_network)
+    {
+        caps |= BLE_STREAM_NETWORK;
+        if (BLE_STREAM_CHANNELS > 1 && s_handler)
+        {
+            caps |= BLE_STREAM_CONCURRENT_FILES_NETWORK;
+        }
+    }
     return caps;
 }
 
@@ -262,6 +421,34 @@ esp_err_t device_stream_read(device_stream_t *stream, void *buffer, size_t capac
     }
 }
 
+static size_t _stream_queue(device_stream_t *stream, const uint8_t *bytes, size_t size)
+{
+    const size_t n = size < stream->tx_limit ? size : stream->tx_limit;
+    memcpy(stream->tx, bytes, n);
+    stream->tx_size = n;
+    xSemaphoreGive(s_wake);
+    return n;
+}
+
+esp_err_t device_stream_network_send(device_stream_t *stream, const uint8_t *bytes,
+                                     size_t size, size_t *sent)
+{
+    if (!stream || !bytes || !size || !sent)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *sent = 0;
+    _stream_lock();
+    esp_err_t result = ESP_ERR_INVALID_STATE;
+    if (stream->purpose == BLE_STREAM_NETWORK && _stream_live(stream))
+    {
+        *sent = stream->tx_size ? 0 : _stream_queue(stream, bytes, size);
+        result = *sent ? ESP_OK : ESP_ERR_TIMEOUT;
+    }
+    _stream_unlock();
+    return result;
+}
+
 esp_err_t device_stream_write(device_stream_t *stream, const void *buffer, size_t size,
                               uint32_t timeout_ms)
 {
@@ -282,12 +469,9 @@ esp_err_t device_stream_write(device_stream_t *stream, const void *buffer, size_
         }
         if (stream->tx_size == 0)
         {
-            const size_t n = size < stream->tx_limit ? size : stream->tx_limit;
-            memcpy(stream->tx, bytes, n);
-            stream->tx_size = n;
+            const size_t n = _stream_queue(stream, bytes, size);
             bytes += n;
             size -= n;
-            xSemaphoreGive(s_wake);
             _stream_unlock();
             continue;
         }
@@ -317,49 +501,88 @@ esp_err_t ble_stream_read_exact(device_stream_t *stream, uint8_t *bytes, size_t 
     return ESP_OK;
 }
 
-static esp_err_t _stream_open(device_stream_t *stream)
+static bool _stream_start_worker(device_stream_t *stream)
 {
-    uint8_t request[2];
-    uint8_t response[20] = {0, 1};
-    esp_err_t result = ble_stream_read_exact(stream, request, sizeof(request));
+#if STREAM_EXTERNAL_STACK
+    return xTaskCreatePinnedToCoreWithCaps(_stream_worker, "stream_session", STREAM_WORKER_STACK,
+                                           stream, STREAM_PRIORITY, NULL, CONFIG_MAIN_PROJECT_TASK_CORE_ID,
+                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS;
+#else
+    return xTaskCreatePinnedToCore(_stream_worker, "stream_session", STREAM_WORKER_STACK,
+                                   stream, STREAM_PRIORITY, NULL,
+                                   CONFIG_MAIN_PROJECT_TASK_CORE_ID) == pdPASS;
+#endif
+}
 
-    if (result != ESP_OK)
-    {
-        return result;
-    }
-    const uint8_t purpose = request[1];
+/* The host serializes completed OPEN requests in receive order. A partial
+ * request holds no purpose. A claim lasts until both references retire. */
+static uint8_t _stream_admit(device_stream_t *stream)
+{
+    const uint8_t purpose = stream->request[1];
     if (!stream->binding_valid)
     {
-        response[0] = 3;
+        return STREAM_OPEN_DENIED;
     }
-    else if (stream->busy)
+    if (stream->request[0] != 1 || (purpose != BLE_STREAM_FILE &&
+                                    purpose != BLE_STREAM_NETWORK && purpose != BLE_STREAM_DIAGNOSTICS) ||
+            !(purpose & stream->capabilities))
     {
-        response[0] = 2;
+        return STREAM_OPEN_UNSUPPORTED;
     }
-    else if (request[0] != 1 || (purpose != BLE_STREAM_FILE &&
-                                 purpose != BLE_STREAM_DIAGNOSTICS) ||
-             !(purpose & ble_stream_capabilities()))
+    const bool concurrent = stream->capabilities & BLE_STREAM_CONCURRENT_FILES_NETWORK;
+    if (s_claimed_purposes && (!concurrent || purpose == BLE_STREAM_DIAGNOSTICS ||
+                               (s_claimed_purposes & (purpose | BLE_STREAM_DIAGNOSTICS))))
     {
-        response[0] = 1;
+        return STREAM_OPEN_BUSY;
     }
-    else
+    if (purpose == BLE_STREAM_NETWORK &&
+            (!stream->network_ticket || !_stream_subscribed(stream->handle, stream->generation) ||
+             stream->network_ticket != s_network->ticket(stream->generation)))
     {
-        _stream_lock();
-        if (++s_last_stream_id == 0)
+        return STREAM_OPEN_DENIED;
+    }
+    if (!_stream_start_worker(stream))
+    {
+        return STREAM_OPEN_BUSY;
+    }
+    stream->worker = true;
+    stream->purpose = purpose;
+    s_claimed_purposes |= purpose;
+    if (purpose == BLE_STREAM_NETWORK)
+    {
+        s_network_worker = true;
+    }
+    do
+    {
+        ++s_last_stream_id;
+    }
+    while (!s_last_stream_id || _stream_by_id(s_last_stream_id));
+    stream->stream_id = s_last_stream_id;
+    return STREAM_OPEN_OK;
+}
+
+static size_t _stream_open(device_stream_t *stream, const uint8_t *bytes, size_t size)
+{
+    const size_t remaining = sizeof(stream->request) - stream->request_size;
+    const size_t n = size < remaining ? size : remaining;
+    memcpy(stream->request + stream->request_size, bytes, n);
+    stream->request_size += n;
+    if (stream->request_size == sizeof(stream->request))
+    {
+        uint8_t response[20] = {_stream_admit(stream), 1};
+        if (!response[0])
         {
-            ++s_last_stream_id;
+            memcpy(response + 2, stream->binding, sizeof(stream->binding));
+            response[18] = (uint8_t)stream->stream_id;
+            response[19] = (uint8_t)(stream->stream_id >> 8);
         }
-        stream->stream_id = s_last_stream_id;
-        _stream_unlock();
-        memcpy(response + 2, stream->binding, sizeof(stream->binding));
-        response[18] = (uint8_t)stream->stream_id;
-        response[19] = (uint8_t)(stream->stream_id >> 8);
+        _stream_queue(stream, response, sizeof(response));
     }
-    result = device_stream_write(stream, response, sizeof(response), BLE_STREAM_IDLE_MS);
-    if (result != ESP_OK || response[0])
-    {
-        return result;
-    }
+    return n;
+}
+
+static esp_err_t _stream_run(device_stream_t *stream)
+{
     /* Keep application work behind the opening response, including a peer
      * that sent its request before granting any transmit credits. */
     const TickType_t start = xTaskGetTickCount();
@@ -382,11 +605,16 @@ static esp_err_t _stream_open(device_stream_t *stream)
             return ESP_ERR_TIMEOUT;
         }
     }
-    if (purpose == BLE_STREAM_FILE)
+    if (stream->purpose == BLE_STREAM_NETWORK)
+    {
+        s_network->session(stream, stream->generation, stream->network_ticket);
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (stream->purpose == BLE_STREAM_FILE)
     {
 #if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
-        /* IDF 6.1 resets a global window on every start. The worker stays
-         * counted through stop, so even after detach another OPEN gets BUSY. */
+        /* IDF 6.1 resets a global window on every start. The file claim
+         * covers stop, even if the channel detaches during cleanup. */
         stream->file_handled = true;
         stream->monitoring = heap_caps_monitor_local_minimum_free_size_start() == ESP_OK;
 #endif
@@ -402,6 +630,7 @@ static esp_err_t _stream_open(device_stream_t *stream)
 
 static void _stream_free(device_stream_t *stream)
 {
+    s_claimed_purposes &= ~stream->purpose;
     if (stream->readable)
     {
         vSemaphoreDelete(stream->readable);
@@ -417,7 +646,7 @@ static void _stream_free(device_stream_t *stream)
 static void _stream_worker(void *arg)
 {
     device_stream_t *stream = arg;
-    const esp_err_t result = _stream_open(stream);
+    const esp_err_t result = _stream_run(stream);
 #if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
     stream_file_stats_t stats = {.handled = stream->file_handled, .internal_min = -1};
     if (stats.handled)
@@ -438,8 +667,11 @@ static void _stream_worker(void *arg)
         _stream_abort(stream);
     }
     stream->worker = false;
-    --s_workers;
-    if (stream != s_current)
+    if (stream->purpose == BLE_STREAM_NETWORK)
+    {
+        s_network_worker = false;
+    }
+    if (!stream->channel)
     {
         _stream_free(stream);
     }
@@ -453,7 +685,11 @@ static void _stream_worker(void *arg)
               stats.internal_free, stats.psram_free);
     }
 #endif
+#if STREAM_EXTERNAL_STACK
+    vTaskDeleteWithCaps(NULL);
+#else
     vTaskDelete(NULL);
+#endif
 }
 
 /* Keep blocking NPL queue submission off the host and outside the stream
@@ -464,19 +700,60 @@ static void _stream_io(void *arg)
     for (;;)
     {
         _stream_lock();
-        if (!s_current || s_stopping)
+        if ((!s_channel_count && !s_sub_generation) || s_stopping)
         {
             s_io_running = false;
             _stream_unlock();
             vTaskDelete(NULL);
             return;
         }
-        const TickType_t delay = pdMS_TO_TICKS(s_retry ? 2U : 1000U);
+        TickType_t delay = pdMS_TO_TICKS(s_retry ? 2U : 1000U);
+        if (s_sub_generation)
+        {
+            const TickType_t elapsed = xTaskGetTickCount() - s_notify_at;
+            const TickType_t left = elapsed < s_notify_delay ? s_notify_delay - elapsed : 0;
+            if (left < delay)
+            {
+                delay = left;
+            }
+        }
         _stream_unlock();
         xSemaphoreTake(s_wake, delay);
         ble_stream_schedule();
         xSemaphoreTake(s_pumped, portMAX_DELAY);
     }
+}
+
+static bool _stream_start_io(void)
+{
+    if (!s_io_running)
+    {
+        s_io_running = xTaskCreatePinnedToCore(_stream_io, "stream_io", STREAM_IO_STACK,
+                                               NULL, STREAM_PRIORITY, NULL,
+                                               CONFIG_MAIN_PROJECT_TASK_CORE_ID) == pdPASS;
+    }
+    return s_io_running;
+}
+
+void ble_stream_network_subscribe(uint16_t handle, uint32_t generation, bool notify)
+{
+    _stream_lock();
+    if (s_network && s_online && !s_stopping && generation)
+    {
+        if (notify && _stream_start_io())
+        {
+            s_sub_handle = handle;
+            s_sub_generation = generation;
+            s_notify_delay = 0;
+        }
+        else if (!notify && s_sub_generation == generation && s_sub_handle == handle)
+        {
+            s_sub_generation = 0;
+            s_network->lost(generation);
+        }
+        xSemaphoreGive(s_wake);
+    }
+    _stream_unlock();
 }
 
 esp_err_t ble_stream_stop(void)
@@ -487,13 +764,18 @@ esp_err_t ble_stream_stop(void)
     }
     _stream_lock();
     s_stopping = true;
-    if (s_current)
+    s_sub_generation = 0;
+    if (s_network)
     {
-        _stream_abort(s_current);
+        s_network->lost(0);
+    }
+    for (unsigned i = 0; i < s_channel_count; ++i)
+    {
+        _stream_abort(s_channels[i]);
     }
     xSemaphoreGive(s_wake);
     const TickType_t start = xTaskGetTickCount();
-    while (s_io_running)
+    while (s_io_running || s_network_worker)
     {
         _stream_unlock();
         if (xTaskGetTickCount() - start >= pdMS_TO_TICKS(2000U))
@@ -511,7 +793,10 @@ esp_err_t ble_stream_accept(void *channel, uint16_t handle, uint32_t generation,
                             size_t tx_limit, const uint8_t *binding)
 {
     _stream_lock();
-    if (!s_online || s_stopping || s_current || s_workers >= 2U)
+    const uint8_t caps = ble_stream_capabilities();
+    if (!s_online || s_stopping || s_channel_count == BLE_STREAM_CHANNELS ||
+            (s_channel_count && (!(caps & BLE_STREAM_CONCURRENT_FILES_NETWORK) ||
+                                 !_stream_matches_acl(handle, generation) || _stream_find(channel))))
     {
         _stream_unlock();
         return ESP_ERR_INVALID_STATE;
@@ -529,7 +814,11 @@ esp_err_t ble_stream_accept(void *channel, uint16_t handle, uint32_t generation,
     stream->generation = generation;
     stream->handle = handle;
     stream->channel = channel;
-    stream->busy = s_workers != 0;
+    stream->capabilities = caps;
+    if (s_network && generation == s_sub_generation && handle == s_sub_handle)
+    {
+        stream->network_ticket = s_network->ticket(generation);
+    }
     stream->tx_limit = tx_limit;
     if (binding)
     {
@@ -542,7 +831,7 @@ esp_err_t ble_stream_accept(void *channel, uint16_t handle, uint32_t generation,
         _stream_unlock();
         return ESP_ERR_NO_MEM;
     }
-    s_current = stream;
+    s_channels[s_channel_count++] = stream;
     _stream_unlock();
     return ESP_OK;
 }
@@ -550,25 +839,13 @@ esp_err_t ble_stream_accept(void *channel, uint16_t handle, uint32_t generation,
 void ble_stream_connected(void *channel)
 {
     _stream_lock();
-    device_stream_t *stream = s_current;
-    if (stream && stream->channel == channel && !stream->connected)
+    device_stream_t *stream = _stream_find(channel);
+    if (stream && !stream->connected)
     {
         stream->connected = true;
         stream->opening = true;
         stream->progress = xTaskGetTickCount();
-        if (!s_io_running)
-        {
-            s_io_running = xTaskCreatePinnedToCore(_stream_io, "stream_io", STREAM_IO_STACK,
-                                                   NULL, STREAM_PRIORITY, NULL, CONFIG_MAIN_PROJECT_TASK_CORE_ID) == pdPASS;
-        }
-        if (!stream->closed && s_io_running &&
-                xTaskCreatePinnedToCore(_stream_worker, "stream_session", STREAM_WORKER_STACK,
-                                        stream, STREAM_PRIORITY, NULL, CONFIG_MAIN_PROJECT_TASK_CORE_ID) == pdPASS)
-        {
-            stream->worker = true;
-            ++s_workers;
-        }
-        else
+        if (stream->closed || !_stream_start_io())
         {
             _stream_abort(stream);
             stream->disconnecting = ble_stream_disconnect(channel);
@@ -577,14 +854,18 @@ void ble_stream_connected(void *channel)
     _stream_unlock();
 }
 
-static void _stream_detach(void)
+static void _stream_detach(unsigned index)
 {
-    device_stream_t *stream = s_current;
+    device_stream_t *stream = s_channels[index];
 #if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
     LOG_I("CoC RX peak=%u zero=%u grants=%u retries=%u tx_window_waits=%u", stream->rx_peak,
           stream->rx_empty_credits, stream->rx_grants, stream->rx_retries, stream->tx_window_waits);
 #endif
-    s_current = NULL;
+    --s_channel_count;
+    s_channels[index] = s_channels[s_channel_count];
+    s_channels[s_channel_count] = NULL;
+    s_first_channel = 0;
+    stream->channel = NULL;
     _stream_abort(stream);
     xSemaphoreGive(s_wake);
     if (!stream->worker)
@@ -596,10 +877,13 @@ static void _stream_detach(void)
 void ble_stream_disconnected(void *channel)
 {
     _stream_lock();
-    device_stream_t *stream = s_current;
-    if (stream && stream->channel == channel)
+    for (unsigned i = 0; i < s_channel_count; ++i)
     {
-        _stream_detach();
+        if (s_channels[i]->channel == channel)
+        {
+            _stream_detach(i);
+            break;
+        }
     }
     _stream_unlock();
 }
@@ -649,8 +933,8 @@ static void _stream_refill(device_stream_t *stream)
 void ble_stream_received(void *channel, const uint8_t *bytes, size_t size)
 {
     _stream_lock();
-    device_stream_t *stream = s_current;
-    if (stream && stream->channel == channel)
+    device_stream_t *stream = _stream_find(channel);
+    if (stream)
     {
         if (_stream_live(stream) && size)
         {
@@ -658,7 +942,13 @@ void ble_stream_received(void *channel, const uint8_t *bytes, size_t size)
             {
                 _stream_abort(stream);
             }
-            else
+            else if (stream->request_size < sizeof(stream->request))
+            {
+                const size_t n = _stream_open(stream, bytes, size);
+                bytes += n;
+                size -= n;
+            }
+            if (size && !stream->closed && stream->purpose)
             {
                 unsigned tail = (stream->head + stream->count) % BLE_STREAM_RX_SLOTS;
                 memcpy(stream->rx[tail].bytes, bytes, size);
@@ -669,7 +959,7 @@ void ble_stream_received(void *channel, const uint8_t *bytes, size_t size)
                 {
                     stream->progress = xTaskGetTickCount();
                 }
-                xSemaphoreGive(stream->readable);
+                _stream_signal(stream, stream->readable);
             }
         }
         /* Even during shutdown the peer can spend its remaining credits. */
@@ -705,17 +995,13 @@ esp_err_t ble_stream_consumed(uint16_t handle, uint32_t generation, uint16_t str
     }
     esp_err_t result = ESP_OK;
     _stream_lock();
-    device_stream_t *stream = s_current;
-    if (!stream)
-    {
-        goto exit;
-    }
-    if (handle != stream->handle || generation != stream->generation)
+    if (s_channel_count && !_stream_matches_acl(handle, generation))
     {
         result = ESP_ERR_INVALID_STATE;
         goto exit;
     }
-    if (stream->closed || stream_id != stream->stream_id || consumed <= stream->tx_consumed)
+    device_stream_t *stream = _stream_by_id(stream_id);
+    if (!stream || stream->closed || consumed <= stream->tx_consumed)
     {
         goto exit;
     }
@@ -739,8 +1025,8 @@ exit:
 void ble_stream_unstalled(void *channel, int status)
 {
     _stream_lock();
-    device_stream_t *stream = s_current;
-    if (stream && stream->channel == channel && stream->stalled)
+    device_stream_t *stream = _stream_find(channel);
+    if (stream && stream->stalled)
     {
         stream->stalled = false;
         if (status)
@@ -751,7 +1037,7 @@ void ble_stream_unstalled(void *channel, int status)
         {
             stream->opening = false;
             stream->progress = xTaskGetTickCount();
-            xSemaphoreGive(stream->writable);
+            _stream_signal(stream, stream->writable);
             xSemaphoreGive(s_wake);
         }
     }
@@ -795,30 +1081,53 @@ static void _stream_transmit(device_stream_t *stream)
         stream->tx_sent += stream->tx_size;
     }
     stream->tx_size = 0;
-    xSemaphoreGive(stream->writable);
+    _stream_signal(stream, stream->writable);
 }
 
 void ble_stream_pump(void)
 {
     _stream_lock();
-    device_stream_t *stream = s_current;
     s_retry = false;
-    if (stream && stream->connected)
+    /* One SDU per channel per pass. If MSYS has room for only one, the
+     * other channel gets first use of the next available submission. */
+    const unsigned first = s_first_channel;
+    for (unsigned i = 0; i < s_channel_count; ++i)
     {
+        device_stream_t *stream = s_channels[(first + i) % BLE_STREAM_CHANNELS];
+        if (!stream->connected)
+        {
+            continue;
+        }
         if (_stream_live(stream))
         {
             _stream_refill(stream);
-            if (!stream->closed)
+            if (!stream->closed && stream->tx_size)
             {
                 _stream_transmit(stream);
+                if (!stream->tx_size && s_channel_count > 1)
+                {
+                    s_first_channel = (first + i + 1U) % BLE_STREAM_CHANNELS;
+                }
             }
         }
         if (stream->closed && !stream->disconnecting && !s_stopping)
         {
             stream->disconnecting = ble_stream_disconnect(stream->channel);
-            s_retry = !stream->disconnecting;
+            s_retry |= !stream->disconnecting;
         }
     }
+    const uint32_t generation = s_sub_generation;
+    const uint16_t handle = s_sub_handle;
+    const bool notify = generation && (atomic_exchange(&s_dirty, false) ||
+                                       xTaskGetTickCount() - s_notify_at >= s_notify_delay);
     _stream_unlock();
+    if (notify)
+    {
+        const uint32_t delay = ble_stream_network_notify(handle, generation);
+        _stream_lock();
+        s_notify_at = xTaskGetTickCount();
+        s_notify_delay = pdMS_TO_TICKS(delay);
+        _stream_unlock();
+    }
     xSemaphoreGive(s_pumped);
 }

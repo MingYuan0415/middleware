@@ -122,6 +122,10 @@ static connectivity_manager_state_t _snapshot_state(const manager_worker_t *work
     {
         return CONNECTIVITY_MANAGER_STATE_IP_READY;
     }
+    if (worker->radio_use == MANAGER_RADIO_PARKED && worker->operation_kind == MANAGER_OPERATION_NONE)
+    {
+        return CONNECTIVITY_MANAGER_STATE_RETRY_WAIT;
+    }
     switch (worker->phase)
     {
     case MANAGER_PHASE_SCANNING:
@@ -188,8 +192,10 @@ void manager_project_status(manager_worker_t *worker)
         }
     }
     status->retry_count = worker->cycle_attempt_count;
-    status->recovery_waiting = worker->phase == MANAGER_PHASE_RECOVERY_WAIT;
-    status->recovery_closing = status->recovery_waiting &&
+    status->recovery_waiting = worker->phase == MANAGER_PHASE_RECOVERY_WAIT ||
+                               (worker->radio_use == MANAGER_RADIO_PARKED &&
+                                worker->operation_kind == MANAGER_OPERATION_NONE);
+    status->recovery_closing = worker->phase == MANAGER_PHASE_RECOVERY_WAIT &&
                                worker->recovery_next_scan == worker->cycle_retry_deadline;
     status->retry_delay_ms = 0U;
     if (status->recovery_waiting || worker->phase == MANAGER_PHASE_ATTEMPT_RETRY)

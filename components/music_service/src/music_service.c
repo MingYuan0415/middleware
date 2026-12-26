@@ -925,6 +925,22 @@ static esp_err_t _music_service_ensure_stream(void)
     return result == ESP_ERR_INVALID_STATE ? ESP_OK : result;
 }
 
+#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
+esp_err_t music_service_diagnostic(uint32_t kbps)
+{
+    if (kbps != 128U && kbps != 320U)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_music.api_queue || atomic_load(&s_api_stop))
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const music_api_command_t command = {.type = MUSIC_API_CMD_DIAGNOSTIC, .token = kbps};
+    return xQueueSend(s_music.api_queue, &command, 0U) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+#endif
+
 static music_queue_snapshot_t *_music_service_queue_alloc(
     const music_playlist_ref_t *ref, uint16_t total, uint16_t offset,
     uint16_t count)
@@ -1812,6 +1828,22 @@ static void _api_task(void *argument)
             _music_service_recheck_time();
             continue;
         }
+#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
+        if (command->type == MUSIC_API_CMD_DIAGNOSTIC)
+        {
+            /* The API task owns lazy creation of the audio worker. */
+            esp_err_t error = _music_service_ensure_stream();
+            if (error == ESP_OK)
+            {
+                error = music_stream_diagnostic(command->token);
+            }
+            if (error != ESP_OK)
+            {
+                LOG_I("DLN_PROBE id=23 done=1 ok=0 error=%d", error);
+            }
+            continue;
+        }
+#endif
         if (command->type != MUSIC_API_CMD_LOGOUT &&
                 command->type != MUSIC_API_CMD_WAKE)
         {

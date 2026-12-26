@@ -1,0 +1,4 @@
+version: "0.1.0"
+description: "Route-bound HTTP clients with device-verified TLS over Device Link"
+dependencies:
+  idf: ">=6.1"

@@ -2,7 +2,10 @@
 #define __BLE_STREAM_H__
 
 #include <stdbool.h>
-#include "device_stream.h"
+#ifdef ESP_PLATFORM
+    #include "sdkconfig.h"
+#endif
+#include "device_stream_network.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -16,6 +19,14 @@ extern "C" {
 #define BLE_STREAM_IDLE_MS 60000U
 #define BLE_STREAM_FILE 1U
 #define BLE_STREAM_DIAGNOSTICS 2U
+#define BLE_STREAM_NETWORK 4U
+#define BLE_STREAM_CONCURRENT_FILES_NETWORK 8U
+
+#if CONFIG_BT_NIMBLE_L2CAP_COC_MAX_NUM >= 2
+#define BLE_STREAM_CHANNELS 2U
+#else
+#define BLE_STREAM_CHANNELS 1U
+#endif
 
 /* Host lifecycle and binding hooks owned by ble_nimble_port. */
 esp_err_t ble_stream_register(void);
@@ -26,6 +37,8 @@ void ble_stream_release(void);
 uint32_t ble_stream_authorized_generation(uint16_t handle, bool verify_store);
 esp_err_t ble_stream_binding_load(bool fresh, uint8_t id[16], bool *created);
 esp_err_t ble_stream_binding_clear(void);
+bool ble_stream_database_current(void);
+esp_err_t ble_stream_database_mark(void);
 void ble_stream_binding_commit(bool fresh);
 
 /* Only host callbacks touch NimBLE channels and mbufs. */
@@ -38,6 +51,13 @@ typedef enum
 } ble_stream_send_result_t;
 
 uint8_t ble_stream_capabilities(void);
+const device_stream_network_t *ble_stream_network_provider(void);
+void ble_stream_subscription(uint16_t handle, uint16_t attr, uint32_t generation, bool notify);
+esp_err_t ble_stream_network_control(uint16_t handle, uint32_t generation,
+                                     const uint8_t *bytes, size_t length);
+void ble_stream_network_subscribe(uint16_t handle, uint32_t generation, bool notify);
+bool ble_stream_network_subscribed(uint16_t handle, uint32_t generation);
+uint32_t ble_stream_network_notify(uint16_t handle, uint32_t generation);
 void ble_stream_host_online(bool online);
 esp_err_t ble_stream_accept(void *channel, uint16_t handle, uint32_t generation,
                             size_t tx_limit, const uint8_t *binding);

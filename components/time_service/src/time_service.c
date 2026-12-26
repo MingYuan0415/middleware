@@ -1203,35 +1203,25 @@ static esp_err_t _cancel_active_sync(void)
     return result;
 }
 
-static esp_err_t _apply_local_time(const struct tm *local_time,
-                                   esp_err_t *rtc_result)
+static esp_err_t _apply_time(int64_t epoch, time_service_quality_t quality,
+                             esp_err_t *rtc_result)
 {
-    esp_err_t result = ESP_OK;
     xSemaphoreTake(s_update_mutex, portMAX_DELAY);
-    struct tm converted = *local_time;
-    converted.tm_isdst = -1;
-    errno = 0;
-    const time_t native_epoch = mktime(&converted);
-    if (native_epoch == (time_t) -1 && errno != 0)
-    {
-        result = ESP_ERR_INVALID_ARG;
-        goto exit;
-    }
-    result = _set_system_epoch((int64_t)native_epoch);
+    esp_err_t result = _set_system_epoch(epoch);
     if (result != ESP_OK)
     {
         goto exit;
     }
 
-    *rtc_result = _write_rtc_epoch((int64_t)native_epoch);
+    *rtc_result = _write_rtc_epoch(epoch);
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     const time_service_quality_t previous_quality = s_quality;
-    s_quality = TIME_SERVICE_QUALITY_MANUAL;
+    s_quality = quality;
     s_last_rtc_error = *rtc_result;
     xSemaphoreGive(s_state_mutex);
-    if (previous_quality != TIME_SERVICE_QUALITY_MANUAL)
+    if (previous_quality != quality)
     {
-        _publish_quality_event(TIME_SERVICE_QUALITY_MANUAL);
+        _publish_quality_event(quality);
     }
 
 exit:
@@ -1239,12 +1229,12 @@ exit:
     return result;
 }
 
-esp_err_t time_service_set_local(const struct tm *local_time)
+static esp_err_t _set_time(const struct tm *local_time, int64_t epoch)
 {
     esp_err_t result = ESP_OK;
     esp_err_t rtc_result = ESP_ERR_NOT_SUPPORTED;
     bool control_owned = false;
-    if (local_time == NULL || !time_service_core_tm_valid(local_time))
+    if (local_time && !time_service_core_tm_valid(local_time))
     {
         return ESP_ERR_INVALID_ARG;
     }
@@ -1261,12 +1251,30 @@ esp_err_t time_service_set_local(const struct tm *local_time)
         result = ESP_ERR_INVALID_STATE;
         goto exit;
     }
+    if (local_time)
+    {
+        struct tm converted = *local_time;
+        converted.tm_isdst = -1;
+        errno = 0;
+        epoch = (int64_t)mktime(&converted);
+        if (epoch == -1 && errno != 0)
+        {
+            result = ESP_ERR_INVALID_ARG;
+            goto exit;
+        }
+    }
+    else if (atomic_load(&s_network_state) & TIME_SERVICE_NETWORK_READY_BIT)
+    {
+        result = ESP_ERR_INVALID_STATE;
+        goto exit;
+    }
     result = _cancel_active_sync();
     if (result != ESP_OK)
     {
         goto exit;
     }
-    result = _apply_local_time(local_time, &rtc_result);
+    result = _apply_time(epoch, local_time ? TIME_SERVICE_QUALITY_MANUAL :
+                         TIME_SERVICE_QUALITY_PHONE, &rtc_result);
 
 exit:
     if (control_owned)
@@ -1276,9 +1284,23 @@ exit:
     if (result == ESP_OK && rtc_result != ESP_OK &&
             rtc_result != ESP_ERR_NOT_SUPPORTED)
     {
-        LOG_W("RTC write after manual update failed: 0x%x", rtc_result);
+        LOG_W("RTC write after clock update failed: 0x%x", rtc_result);
     }
     return result;
+}
+
+esp_err_t time_service_set_local(const struct tm *local_time)
+{
+    return local_time ? _set_time(local_time, 0) : ESP_ERR_INVALID_ARG;
+}
+
+esp_err_t time_service_set_phone_utc(uint64_t epoch_ms)
+{
+    if (epoch_ms < UINT64_C(1704067200000) || epoch_ms >= UINT64_C(4102444800000))
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return _set_time(NULL, (int64_t)(epoch_ms / 1000U));
 }
 
 time_service_quality_t time_service_get_quality(void)

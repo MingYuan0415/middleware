@@ -72,6 +72,7 @@ typedef enum
     MANAGER_MODE_MANUAL,
     MANAGER_MODE_FOREGROUND,
     MANAGER_MODE_AUTO,
+    MANAGER_MODE_PROBE,
 } manager_mode_t;
 
 typedef enum
@@ -93,6 +94,7 @@ typedef enum
     MANAGER_RADIO_TRANSIENT_SCAN,
     MANAGER_RADIO_IDLE_WINDOW,
     MANAGER_RADIO_ACTIVE,
+    MANAGER_RADIO_PARKED,
 } manager_radio_use_t;
 
 typedef enum

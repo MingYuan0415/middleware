@@ -11,6 +11,11 @@ extern "C" {
 #endif
 
 #define ESP_ERR_HTTP_BASE      (0x7000)
+#define ESP_ERR_HTTP_CONNECT (ESP_ERR_HTTP_BASE + 2)
+#define ESP_ERR_HTTP_WRITE_DATA (ESP_ERR_HTTP_BASE + 3)
+#define ESP_ERR_HTTP_CONNECTION_CLOSED (ESP_ERR_HTTP_BASE + 8)
+#define ESP_ERR_HTTP_READ_TIMEOUT (ESP_ERR_HTTP_BASE + 11)
+#define ESP_ERR_HTTP_INCOMPLETE_DATA (ESP_ERR_HTTP_BASE + 12)
 #define ESP_ERR_HTTP_EAGAIN    (ESP_ERR_HTTP_BASE + 7)
 
 typedef struct weather_host_http_client *esp_http_client_handle_t;
@@ -59,6 +64,7 @@ esp_http_client_handle_t esp_http_client_init(
     const esp_http_client_config_t *config);
 esp_err_t esp_http_client_set_header(esp_http_client_handle_t client,
                                      const char *key, const char *value);
+esp_err_t esp_http_client_set_timeout_ms(esp_http_client_handle_t client, int timeout_ms);
 esp_err_t esp_http_client_perform(esp_http_client_handle_t client);
 int esp_http_client_get_status_code(esp_http_client_handle_t client);
 esp_err_t esp_http_client_cancel_request(esp_http_client_handle_t client);

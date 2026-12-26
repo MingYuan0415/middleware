@@ -7,6 +7,7 @@
 #include <openssl/sha.h>
 
 #include "ble_stream.h"
+#include "device_link_network.h"
 #include "ble_gatt_registry.h"
 #include "ble_nimble_port_revoke_journal.h"
 #include "ble_l2cap_priv.h"
@@ -15,6 +16,7 @@
 #include "esp_heap_caps.h"
 #include "host_freertos.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "mt_log.h"
 #include "nv_storage.h"
 
@@ -25,6 +27,7 @@
 #define OPEN_SIZE 20U
 #define CONSUMED_STEP 65536U
 #define TX_WINDOW 131072U
+#define TEST_BLOCKS (2U * BLE_STREAM_CHANNELS)
 
 static struct
 {
@@ -35,6 +38,9 @@ static struct
     uint8_t unsupported[OPEN_SIZE];
     uint8_t consumed[10];
     uint8_t duplex[5];
+    uint8_t network[2];
+    uint8_t snapshot[27];
+    uint8_t state[22];
 } s_vectors;
 
 typedef struct test_task
@@ -48,11 +54,26 @@ static test_task_t s_tasks[8];
 static atomic_uint s_task_count;
 
 static struct ble_l2cap_chan s_channel;
+static struct
+{
+    struct ble_l2cap_chan channel;
+    uint8_t output[OPEN_SIZE + TX_WINDOW + 2];
+    atomic_size_t sent;
+    atomic_bool stalled;
+    atomic_bool disconnecting;
+    atomic_uint grants;
+} s_second;
 static struct os_mempool *s_pool;
-static struct os_mbuf s_buffers[2];
+static struct os_mbuf s_buffers[TEST_BLOCKS];
 static ble_l2cap_event_fn *s_callback;
 static ble_npl_event_fn *s_pump;
 static unsigned s_changed;
+static bool s_old_cccd;
+static bool s_new_cccd;
+static bool s_fail_copy;
+static atomic_uint s_notifications;
+static uint8_t s_value[27];
+static struct os_mbuf s_notify_buf;
 static uint8_t s_id[16];
 static uint8_t s_output[OPEN_SIZE + MAX_TRANSFER + 41];
 static const ble_gatt_registry_characteristic_t *s_consumed;
@@ -78,6 +99,13 @@ static atomic_bool s_monitoring;
 static atomic_uint s_file_logs;
 static atomic_bool s_logged;
 static atomic_bool s_release_log = true;
+#if BLE_STREAM_CHANNELS > 1
+    /* The host test can grant just one shared MSYS submission at a time. */
+    static bool s_contended;
+    static bool s_permit;
+    static unsigned s_waiting_mask;
+    static unsigned s_last_sender;
+#endif
 
 esp_err_t heap_caps_monitor_local_minimum_free_size_start(void)
 {
@@ -123,6 +151,31 @@ BaseType_t xTaskCreatePinnedToCore(void (*entry)(void *), const char *name, uint
     return pdPASS;
 }
 
+static atomic_uint s_external_stacks;
+static atomic_bool s_fail_worker;
+
+BaseType_t xTaskCreatePinnedToCoreWithCaps(void (*entry)(void *), const char *name,
+        uint32_t depth, void *arg, UBaseType_t priority, TaskHandle_t *task,
+        BaseType_t core, UBaseType_t caps)
+{
+    assert(caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    bool session = !strcmp(name, "stream_session");
+    assert(session || (!strcmp(name, "dln_control") && depth >= 4096U));
+    if (session && atomic_exchange(&s_fail_worker, false))
+    {
+        return pdFAIL;
+    }
+    ++s_external_stacks;
+    return xTaskCreatePinnedToCore(entry, name, depth, arg, priority, task, core);
+}
+
+void vTaskDeleteWithCaps(TaskHandle_t task)
+{
+    assert(!task && s_external_stacks);
+    --s_external_stacks;
+    vTaskDelete(task);
+}
+
 static void _test_join(void)
 {
     for (unsigned i = 0; i < s_task_count; ++i)
@@ -130,6 +183,7 @@ static void _test_join(void)
         assert(!pthread_join(s_tasks[i].thread, NULL));
     }
     s_task_count = 0;
+    assert(!s_external_stacks);
 }
 
 uint32_t ble_stream_authorized_generation(uint16_t handle, bool verify_store)
@@ -163,6 +217,53 @@ void ble_npl_eventq_put(void *queue, struct ble_npl_event *event)
     assert(!pthread_mutex_unlock(&s_host));
 }
 
+int ble_gatts_find_chr(int service, int chr, void *def, uint16_t *value)
+{
+    assert(service == 0x1801 && chr == 0x2a05 && !def);
+    *value = 24;
+    return 0;
+}
+
+int ble_store_read_cccd(const struct ble_store_key_cccd *key, struct ble_store_value_cccd *value)
+{
+    if (key->chr_val_handle == 24)
+    {
+        value->value_changed = s_new_cccd;
+        return s_new_cccd ? 0 : BLE_HS_ENOENT;
+    }
+    assert(key->chr_val_handle == 21);
+    value->peer_addr = 1;
+    return s_old_cccd ? 0 : BLE_HS_ENOENT;
+}
+
+int ble_store_write_cccd(const struct ble_store_value_cccd *value)
+{
+    assert(value->peer_addr == 1 && value->chr_val_handle == 24 && value->value_changed);
+    s_new_cccd = !s_fail_copy;
+    return s_fail_copy ? BLE_HS_ENOMEM : 0;
+}
+
+int ble_store_delete_cccd(const struct ble_store_key_cccd *key)
+{
+    assert(s_new_cccd && key->peer_addr == 1 && key->chr_val_handle == 21);
+    s_old_cccd = false;
+    return 0;
+}
+
+struct os_mbuf *ble_hs_mbuf_from_flat(const void *data, uint16_t len)
+{
+    assert(len == sizeof(s_value));
+    memcpy(s_value, data, len);
+    return &s_notify_buf;
+}
+
+int ble_gatts_notify_custom(uint16_t handle, uint16_t attr, struct os_mbuf *om)
+{
+    assert(handle == HANDLE && attr == 19 && om == &s_notify_buf);
+    ++s_notifications;
+    return 0;
+}
+
 void ble_svc_gatt_changed(uint16_t start, uint16_t end)
 {
     assert(start == 1 && end == UINT16_MAX);
@@ -172,7 +273,7 @@ void ble_svc_gatt_changed(uint16_t start, uint16_t end)
 int os_mempool_init(struct os_mempool *pool, unsigned blocks, size_t size,
                     void *memory, const char *name)
 {
-    assert(!s_pool && blocks == 2 && size >= BLE_STREAM_MTU && memory && name);
+    assert(!s_pool && blocks == TEST_BLOCKS && size >= BLE_STREAM_MTU && memory && name);
     s_pool = pool;
     pool->mp_num_free = blocks;
     return 0;
@@ -180,21 +281,21 @@ int os_mempool_init(struct os_mempool *pool, unsigned blocks, size_t size,
 
 void os_mempool_unregister(struct os_mempool *pool)
 {
-    assert(s_pool == pool && pool->mp_num_free == 2);
+    assert(s_pool == pool && pool->mp_num_free == TEST_BLOCKS);
     s_pool = NULL;
 }
 
 void os_mbuf_pool_init(struct os_mbuf_pool *mbufs, struct os_mempool *pool,
                        size_t size, unsigned blocks)
 {
-    assert(pool == s_pool && size >= BLE_STREAM_MTU && blocks == 2);
+    assert(pool == s_pool && size >= BLE_STREAM_MTU && blocks == TEST_BLOCKS);
     mbufs->omp_pool = pool;
 }
 
 struct os_mbuf *os_mbuf_get_pkthdr(struct os_mbuf_pool *mbufs, unsigned length)
 {
     assert(mbufs->omp_pool == s_pool && !length);
-    for (unsigned i = 0; i < 2; ++i)
+    for (unsigned i = 0; i < TEST_BLOCKS; ++i)
     {
         if (!s_buffers[i].om_omp)
         {
@@ -258,7 +359,7 @@ int ble_l2cap_get_chan_info(struct ble_l2cap_chan *chan, struct ble_l2cap_chan_i
 
 int ble_l2cap_recv_ready(struct ble_l2cap_chan *chan, struct os_mbuf *rx)
 {
-    assert(chan == &s_channel && !chan->coc_rx.sdus[0]);
+    assert((chan == &s_channel || chan == &s_second.channel) && !chan->coc_rx.sdus[0]);
     assert(chan->initial_credits == chan->coc_rx.credits);
     chan->coc_rx.sdus[0] = rx;
     return 0;
@@ -266,20 +367,33 @@ int ble_l2cap_recv_ready(struct ble_l2cap_chan *chan, struct os_mbuf *rx)
 
 int ble_l2cap_sig_le_credits(uint16_t handle, uint16_t scid, uint16_t credits)
 {
-    assert(handle == HANDLE && scid == s_channel.scid && s_channel.coc_rx.sdus[0]);
-    const unsigned balance = s_channel.coc_rx.credits;
+    struct ble_l2cap_chan *chan = scid == s_channel.scid ? &s_channel : &s_second.channel;
+    assert(handle == HANDLE && scid == chan->scid && chan->coc_rx.sdus[0]);
+    const unsigned balance = chan->coc_rx.credits;
     assert(balance <= BLE_STREAM_RX_SLOTS / 2U);
     assert(credits && credits + balance <= BLE_STREAM_RX_SLOTS);
     if (atomic_exchange(&s_fail_grant, false))
     {
         return BLE_HS_ENOMEM;
     }
-    ++s_grants;
+    if (chan == &s_channel)
+    {
+        ++s_grants;
+    }
+    else
+    {
+        ++s_second.grants;
+    }
     return 0;
 }
 
 int ble_l2cap_disconnect(struct ble_l2cap_chan *chan)
 {
+    if (chan == &s_second.channel)
+    {
+        s_second.disconnecting = true;
+        return 0;
+    }
     assert(chan == &s_channel);
     s_disconnecting = true;
     return 0;
@@ -287,7 +401,38 @@ int ble_l2cap_disconnect(struct ble_l2cap_chan *chan)
 
 int ble_l2cap_send(struct ble_l2cap_chan *chan, struct os_mbuf *tx)
 {
-    assert(chan == &s_channel && !s_stalled && tx->size + 2 <= chan->peer_coc_mps);
+    assert(tx->size + 2 <= chan->peer_coc_mps);
+#if BLE_STREAM_CHANNELS > 1
+    if (s_contended)
+    {
+        const unsigned sender = chan == &s_channel ? 1U : 2U;
+        if (!s_permit)
+        {
+            s_waiting_mask |= sender;
+            os_mbuf_free_chain(tx);
+            return BLE_HS_ENOMEM;
+        }
+        s_permit = false;
+        s_waiting_mask = 0;
+        s_last_sender = sender;
+    }
+#endif
+    if (chan == &s_second.channel)
+    {
+        const size_t before = s_second.sent;
+        assert(!s_second.stalled && before + tx->size <= sizeof(s_second.output));
+        memcpy(s_second.output + before, tx->bytes, tx->size);
+        s_second.sent = before + tx->size;
+        if (!before)
+        {
+            chan->coc_tx.sdus[0] = tx;
+            s_second.stalled = true;
+            return BLE_HS_ESTALLED;
+        }
+        os_mbuf_free_chain(tx);
+        return 0;
+    }
+    assert(chan == &s_channel && !s_stalled);
     if (s_block_tx || atomic_exchange(&s_retry, false))
     {
         s_tx_waiting = true;
@@ -340,8 +485,11 @@ static void _test_connect(unsigned mps)
     assert(_test_accept(&s_channel, HANDLE + 1) == BLE_HS_EAUTHOR);
     assert(_test_accept(&s_channel, HANDLE) == 0);
     assert(s_channel.coc_rx.credits == BLE_STREAM_RX_SLOTS);
-    struct ble_l2cap_chan second = s_channel;
-    assert(_test_accept(&second, HANDLE) == BLE_HS_ENOMEM);
+    if (!(ble_stream_capabilities() & BLE_STREAM_CONCURRENT_FILES_NETWORK))
+    {
+        struct ble_l2cap_chan second = s_channel;
+        assert(_test_accept(&second, HANDLE) == BLE_HS_ENOMEM);
+    }
     struct ble_l2cap_event event = {.type = BLE_L2CAP_EVENT_COC_CONNECTED,
         .connect = {.chan = &s_channel}
     };
@@ -356,38 +504,48 @@ static void _test_open(void)
     _test_connect(39);
 }
 
-static unsigned _test_credits(void)
+static unsigned _test_channel_credits(struct ble_l2cap_chan *chan)
 {
     assert(!pthread_mutex_lock(&s_host));
-    unsigned credits = s_channel.coc_rx.credits;
+    unsigned credits = chan->coc_rx.credits;
     assert(!pthread_mutex_unlock(&s_host));
     return credits;
 }
 
-static void _test_feed(const uint8_t *bytes, size_t size)
+static void _test_feed_to(struct ble_l2cap_chan *chan, const uint8_t *bytes, size_t size)
 {
     const TickType_t start = xTaskGetTickCount();
-    while (!_test_credits())
+    while (!_test_channel_credits(chan))
     {
         assert(xTaskGetTickCount() - start < pdMS_TO_TICKS(1000));
         vTaskDelay(1);
     }
     /* One credit per frame, with IDF continuation for an incomplete SDU. */
     assert(!pthread_mutex_lock(&s_host));
-    struct os_mbuf *rx = s_channel.coc_rx.sdus[0];
+    struct os_mbuf *rx = chan->coc_rx.sdus[0];
     assert(rx);
-    s_channel.coc_rx.sdus[0] = NULL;
+    chan->coc_rx.sdus[0] = NULL;
     rx->bytes = bytes;
     rx->size = size;
     const unsigned frames = (size + 2U + BLE_STREAM_RX_MPS - 1U) / BLE_STREAM_RX_MPS;
-    unsigned *credits = &s_channel.coc_rx.credits;
+    unsigned *credits = &chan->coc_rx.credits;
     *credits = frames < *credits ? *credits - frames : 0;
     struct ble_l2cap_event event = {.type = BLE_L2CAP_EVENT_COC_DATA_RECEIVED,
-        .receive = {.chan = &s_channel, .sdu_rx = rx}
+        .receive = {.chan = chan, .sdu_rx = rx}
     };
     assert(!s_callback(&event, NULL));
-    assert(s_channel.coc_rx.sdus[0]);
+    assert(chan->coc_rx.sdus[0]);
     assert(!pthread_mutex_unlock(&s_host));
+}
+
+static unsigned _test_credits(void)
+{
+    return _test_channel_credits(&s_channel);
+}
+
+static void _test_feed(const uint8_t *bytes, size_t size)
+{
+    _test_feed_to(&s_channel, bytes, size);
 }
 
 static void _test_wait(atomic_bool *flag)
@@ -426,18 +584,30 @@ static uint16_t _test_stream_id(void)
     return id;
 }
 
-static void _test_unstall(void)
+static void _test_unstall_channel(struct ble_l2cap_chan *chan)
 {
     assert(!pthread_mutex_lock(&s_host));
-    os_mbuf_free_chain(s_channel.coc_tx.sdus[0]);
-    s_channel.coc_tx.sdus[0] = NULL;
-    s_stalled = false;
-    s_tx_waiting = false;
+    os_mbuf_free_chain(chan->coc_tx.sdus[0]);
+    chan->coc_tx.sdus[0] = NULL;
+    if (chan == &s_channel)
+    {
+        s_stalled = false;
+        s_tx_waiting = false;
+    }
+    else
+    {
+        s_second.stalled = false;
+    }
     struct ble_l2cap_event event = {.type = BLE_L2CAP_EVENT_COC_TX_UNSTALLED,
-        .tx_unstalled = {.chan = &s_channel}
+        .tx_unstalled = {.chan = chan}
     };
     assert(!s_callback(&event, NULL));
     assert(!pthread_mutex_unlock(&s_host));
+}
+
+static void _test_unstall(void)
+{
+    _test_unstall_channel(&s_channel);
 }
 
 static void _test_response(uint8_t status)
@@ -490,19 +660,24 @@ static void _test_wait_sent(size_t target)
     }
 }
 
-static void _test_disconnect(void)
+static void _test_disconnect_channel(struct ble_l2cap_chan *chan)
 {
     assert(!pthread_mutex_lock(&s_host));
     struct ble_l2cap_event event = {.type = BLE_L2CAP_EVENT_COC_DISCONNECTED,
-        .disconnect = {.chan = &s_channel}
+        .disconnect = {.chan = chan}
     };
     assert(!s_callback(&event, NULL));
-    os_mbuf_free_chain(s_channel.coc_rx.sdus[0]);
-    if (s_channel.coc_tx.sdus[0])
+    os_mbuf_free_chain(chan->coc_rx.sdus[0]);
+    if (chan->coc_tx.sdus[0])
     {
-        os_mbuf_free_chain(s_channel.coc_tx.sdus[0]);
+        os_mbuf_free_chain(chan->coc_tx.sdus[0]);
     }
     assert(!pthread_mutex_unlock(&s_host));
+}
+
+static void _test_disconnect(void)
+{
+    _test_disconnect_channel(&s_channel);
 }
 
 static void _test_finish(void)
@@ -530,7 +705,7 @@ static void test_binding(void)
     nv_storage_fake_reset();
     assert(ble_stream_start() == ESP_OK);
     ble_stream_binding_commit(false);
-    assert(s_changed == 1 && nv_storage_fake_blob_len() == 16);
+    assert(s_changed == 1 && nv_storage_fake_blob_len() == 17);
     assert(ble_stream_binding_load(false, s_id, &created) == ESP_OK && !created);
     _test_connect(39);
     _test_binding_response(0);
@@ -573,7 +748,7 @@ static void test_binding(void)
     assert(nv_storage_set_blob("ble.stream.id", s_id, 15) == ESP_OK);
     _test_open();
     _test_binding_response(3);
-    assert(nv_storage_fake_blob_len() == 15);
+    assert(nv_storage_fake_blob_len() == 16);
     memcpy(s_id, s_vectors.accepted + 2, 16);
     assert(nv_storage_set_blob("ble.stream.id", s_id, 16) == ESP_OK);
 }
@@ -789,7 +964,7 @@ static void test_consumed_characteristic(void)
     };
     const ble_gatt_registry_service_t *service;
     assert(ble_gatt_registry_get_service(0, &service) == ESP_OK);
-    assert(service->characteristic_count == 2);
+    assert(service->characteristic_count == 3);
     assert(ble_gatt_registry_lookup_by_uuid(uuid, &s_consumed) == ESP_OK);
     assert(s_consumed == &service->characteristics[1]);
     assert(s_consumed->properties == BLE_GATT_REGISTRY_PROP_WRITE);
@@ -805,7 +980,7 @@ static void test_consumed_characteristic(void)
     }, 18));
 }
 
-static void test_info(void)
+static void _test_info(uint8_t capabilities)
 {
     const ble_gatt_registry_service_t *service;
     assert(ble_gatt_registry_get_service(0, &service) == ESP_OK);
@@ -827,7 +1002,10 @@ static void test_info(void)
     assert(!length);
     ++access.read_capacity;
     assert(info->access_cb(HANDLE, 0, &access, NULL) == 0);
-    assert(length == sizeof(bytes) && !memcmp(bytes, s_vectors.info, length));
+    uint8_t expected[sizeof(s_vectors.info)];
+    memcpy(expected, s_vectors.info, sizeof(expected));
+    expected[3] = capabilities;
+    assert(length == sizeof(expected) && !memcmp(bytes, expected, sizeof(expected)));
 }
 
 static void test_retiring_session(void)
@@ -837,7 +1015,7 @@ static void test_retiring_session(void)
     assert(device_stream_set_file_handler(_test_file, &s_channel) == ESP_OK);
     assert(ble_stream_capabilities() == 3);
     _test_open();
-    test_info();
+    _test_info(s_vectors.info[3]);
     _test_feed(request, 2);
     _test_wait(&s_stalled);
     assert(!s_entered && !s_monitoring);
@@ -1100,6 +1278,593 @@ static void test_generation_and_abort(void)
     _test_finish();
 }
 
+static atomic_uint s_ticket;
+static atomic_bool s_session;
+
+static void _test_snapshot(uint32_t generation, device_stream_network_status_t *status)
+{
+    assert(generation == s_generation);
+    status->request = 7;
+    status->route = 2;
+}
+
+static esp_err_t _test_control(uint32_t generation, const uint8_t *bytes, size_t size)
+{
+    assert(generation == s_generation && size == 22 && bytes[0] == 1);
+    s_ticket = 1;
+    return ESP_OK;
+}
+
+static uint32_t _test_ticket(uint32_t generation)
+{
+    return generation == s_generation ? s_ticket : 0;
+}
+
+static void _test_network_session(device_stream_t *stream, uint32_t generation, uint32_t ticket)
+{
+    assert(stream && generation == s_generation && ticket == 1);
+    s_session = true;
+}
+
+static void _test_lost(uint32_t generation)
+{
+    if (!generation || generation == s_generation)
+    {
+        s_ticket = 0;
+    }
+}
+
+static void _test_wake(void)
+{
+}
+
+static void _test_notify_wait(unsigned count)
+{
+    const TickType_t start = xTaskGetTickCount();
+    while (s_notifications < count)
+    {
+        assert(xTaskGetTickCount() - start < 2000);
+        vTaskDelay(1);
+    }
+}
+
+static void _test_subscribe(bool notify)
+{
+    /* Subscription changes and notification submission share the NimBLE host. */
+    assert(!pthread_mutex_lock(&s_host));
+    ble_stream_subscription(HANDLE, 19, s_generation, notify);
+    assert(!pthread_mutex_unlock(&s_host));
+}
+
+static void test_network_control(void)
+{
+    static const device_stream_network_t provider =
+    {
+        .snapshot = _test_snapshot,
+        .control = _test_control,
+        .ticket = _test_ticket,
+        .session = _test_network_session,
+        .lost = _test_lost,
+        .wake = _test_wake,
+    };
+    const ble_gatt_registry_characteristic_t *chr;
+    assert(ble_gatt_registry_get_characteristic(2, &chr) == ESP_OK);
+    assert(chr->uuid[12] == 0x23);
+    assert(chr->properties == (BLE_GATT_REGISTRY_PROP_READ |
+                               BLE_GATT_REGISTRY_PROP_WRITE | BLE_GATT_REGISTRY_PROP_NOTIFY));
+    assert(chr->read_admission == BLE_GATT_REGISTRY_ADMISSION_ENCRYPTED_SC_BOND);
+    assert(chr->write_admission == chr->read_admission && chr->tx_admission == chr->read_admission);
+    assert(ble_gatt_registry_assign_handle(chr->uuid, 19) == ESP_OK);
+    assert(device_stream_set_network(&provider) == ESP_OK);
+    assert(ble_stream_capabilities() == 6);
+    assert(device_stream_set_file_handler(_test_return_file, NULL) == ESP_OK);
+#if CONFIG_BT_NIMBLE_L2CAP_COC_MAX_NUM >= 2
+    const uint8_t capabilities = 15;
+#else
+    const uint8_t capabilities = 7;
+#endif
+    assert(ble_stream_capabilities() == capabilities);
+    _test_info(capabilities);
+    assert(device_stream_set_file_handler(NULL, NULL) == ESP_OK);
+    assert(ble_stream_capabilities() == 6);
+    assert(ble_stream_start() == ESP_OK);
+    assert(device_stream_set_network(NULL) == ESP_ERR_INVALID_STATE);
+    s_generation = 0x10203040;
+    nv_storage_fake_reset();
+    assert(nv_storage_set_blob("ble.stream.id", s_id, 16) == ESP_OK);
+    unsigned before = s_changed;
+    s_old_cccd = true;
+    s_fail_copy = true;
+    ble_stream_binding_commit(false);
+    assert(s_old_cccd && !s_new_cccd && s_changed == before);
+    s_fail_copy = false;
+    ble_stream_binding_commit(false);
+    assert(!s_old_cccd && s_new_cccd && s_changed == before + 1);
+    ble_stream_binding_commit(false);
+    assert(s_changed == before + 2);
+    s_new_cccd = false;
+    ble_stream_binding_commit(false);
+    assert(s_changed == before + 2);
+    uint8_t snapshot[27];
+    uint16_t length = 0;
+    ble_gatt_registry_access_context_t access =
+    {
+        .op = BLE_GATT_REGISTRY_OP_READ_CHR,
+        .read_out = snapshot,
+        .read_capacity = sizeof(snapshot),
+        .read_len = &length,
+    };
+    assert(chr->access_cb(HANDLE + 1, 19, &access, NULL) == BLE_ATT_ERR_INSUFFICIENT_AUTHOR);
+    assert(!chr->access_cb(HANDLE, 19, &access, NULL));
+    assert(length == sizeof(snapshot) && !memcmp(snapshot, s_vectors.snapshot, length));
+    access.op = BLE_GATT_REGISTRY_OP_WRITE_CHR;
+    access.write_data = s_vectors.state;
+    access.write_len = sizeof(s_vectors.state);
+    assert(chr->access_cb(HANDLE, 19, &access, NULL) == BLE_ATT_ERR_INSUFFICIENT_AUTHOR);
+    _test_subscribe(true);
+    _test_notify_wait(1);
+    assert(!memcmp(s_value, snapshot, length));
+    for (unsigned i = 0; i < 10; ++i)
+    {
+        device_stream_network_changed();
+    }
+    vTaskDelay(10);
+    assert(s_notifications == 1);
+    host_freertos_advance_ticks(750);
+    device_stream_network_changed();
+    _test_notify_wait(2);
+
+    --access.write_len;
+    assert(chr->access_cb(HANDLE, 19, &access, NULL) == BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN);
+    ++access.write_len;
+    s_vectors.state[5] ^= 1;
+    assert(chr->access_cb(HANDLE, 19, &access, NULL) == BLE_ATT_ERR_INSUFFICIENT_AUTHOR);
+    s_vectors.state[5] ^= 1;
+    s_vectors.state[1] ^= 1;
+    assert(chr->access_cb(HANDLE, 19, &access, NULL) == BLE_ATT_ERR_INSUFFICIENT_AUTHOR);
+    s_vectors.state[1] ^= 1;
+
+    _test_connect(39);
+    assert(!chr->access_cb(HANDLE, 19, &access, NULL));
+    _test_feed(s_vectors.network, 2);
+    _test_response(3);
+    _test_finish();
+
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        assert(ble_stream_start() == ESP_OK);
+        s_generation = 0x10203040;
+        ble_stream_binding_commit(false);
+        _test_subscribe(true);
+        assert(!chr->access_cb(HANDLE, 19, &access, NULL));
+        _test_connect(39);
+        if (!i)
+        {
+            _test_subscribe(false);
+            assert(!s_ticket);
+        }
+        _test_feed(s_vectors.network, 2);
+        _test_response(i ? 0 : 3);
+        if (i)
+        {
+            _test_wait(&s_session);
+        }
+        _test_finish();
+    }
+    assert(device_stream_set_network(NULL) == ESP_OK);
+}
+
+static void _test_phone(bool available, bool metered)
+{
+    assert(available == metered);
+    dln_set_route(available ? 2 : 0);
+}
+
+static void _test_start_network(void)
+{
+    const ble_gatt_registry_characteristic_t *chr;
+    assert(ble_gatt_registry_get_characteristic(2, &chr) == ESP_OK);
+    assert(!dln_start(_test_phone, NULL, NULL));
+    assert(!ble_stream_start());
+    s_generation = 0x10203040;
+    ble_stream_binding_commit(false);
+    _test_subscribe(true);
+    ble_gatt_registry_access_context_t access =
+    {
+        .op = BLE_GATT_REGISTRY_OP_WRITE_CHR,
+        .write_data = s_vectors.state,
+        .write_len = sizeof(s_vectors.state),
+    };
+    assert(!chr->access_cb(HANDLE, 19, &access, NULL));
+}
+
+static void _test_stop_network(void)
+{
+    assert(ble_stream_stop() == ESP_OK);
+    ble_stream_release();
+    dln_stop();
+    _test_join();
+    assert(!s_monitoring);
+    assert(device_stream_set_file_handler(NULL, NULL) == ESP_OK);
+}
+
+#if BLE_STREAM_CHANNELS > 1
+static void _test_second_connect(void)
+{
+    s_second.channel = (struct ble_l2cap_chan)
+    {
+        .conn_handle = HANDLE, .scid = 65, .peer_coc_mps = 247,
+        .coc_tx = {.mtu = BLE_STREAM_MTU, .credits = UINT16_MAX},
+    };
+    s_second.stalled = false;
+    s_second.disconnecting = false;
+    s_second.sent = 0;
+    s_second.grants = 0;
+    assert(!pthread_mutex_lock(&s_host));
+    assert(_test_accept(&s_channel, HANDLE) == BLE_HS_ENOMEM);
+    assert(_test_accept(&s_second.channel, HANDLE + 2) == BLE_HS_ENOMEM);
+    assert(ble_stream_accept(&s_second.channel, HANDLE, s_generation - 1, 245, s_id)
+           == ESP_ERR_INVALID_STATE);
+    assert(!_test_accept(&s_second.channel, HANDLE));
+    struct ble_l2cap_chan third = s_second.channel;
+    assert(_test_accept(&third, HANDLE) == BLE_HS_ENOMEM);
+    struct ble_l2cap_event event = {.type = BLE_L2CAP_EVENT_COC_CONNECTED,
+        .connect = {.chan = &s_second.channel}
+    };
+    assert(!s_callback(&event, NULL));
+    assert(!pthread_mutex_unlock(&s_host));
+}
+
+static uint16_t _test_second_open(uint8_t purpose)
+{
+    const uint8_t request[] = {1, purpose};
+    _test_feed_to(&s_second.channel, request, sizeof(request));
+    _test_wait(&s_second.stalled);
+    assert(s_second.sent == OPEN_SIZE);
+    assert(!memcmp(s_second.output, s_vectors.accepted, OPEN_SIZE - 2));
+    const uint16_t id = s_second.output[18] | ((uint16_t)s_second.output[19] << 8);
+    assert(id);
+    return id;
+}
+
+static void test_dual_arbitration(void)
+{
+    const uint8_t conflicts[][2] =
+    {
+        {BLE_STREAM_FILE, BLE_STREAM_FILE},
+        {BLE_STREAM_NETWORK, BLE_STREAM_NETWORK},
+        {BLE_STREAM_DIAGNOSTICS, BLE_STREAM_FILE},
+        {BLE_STREAM_NETWORK, BLE_STREAM_DIAGNOSTICS},
+    };
+    for (size_t i = 0; i < sizeof(conflicts) / sizeof(conflicts[0]); ++i)
+    {
+        assert(!device_stream_set_file_handler(_test_return_file, NULL));
+        _test_start_network();
+        _test_connect(247);
+        _test_second_connect();
+        /* The first channel starts earlier but the second completes OPEN first.
+         * Hold both replies in NimBLE to exercise the full private mbuf pool. */
+        _test_feed(s_vectors.files, 1);
+        _test_second_open(conflicts[i][0]);
+        _test_feed(&conflicts[i][1], 1);
+        _test_wait(&s_stalled);
+        /* The control task and the accepted session each own a PSRAM stack. */
+        assert(s_pool->mp_num_free == 0 && s_external_stacks == 2);
+        _test_response(2);
+        assert(!s_second.disconnecting && s_second.stalled);
+        _test_disconnect_channel(&s_second.channel);
+        _test_disconnect();
+        _test_stop_network();
+    }
+}
+
+static void test_dual_recovery(void)
+{
+    assert(!device_stream_set_file_handler(_test_return_file, NULL));
+    _test_start_network();
+    _test_connect(247);
+    _test_second_connect();
+    s_fail_worker = true;
+    _test_feed(s_vectors.files, 2);
+    _test_response(2);
+    assert(s_external_stacks == 1); /* Only dln_control survived the rejected OPEN. */
+    const uint16_t file_id = _test_second_open(BLE_STREAM_FILE);
+    _test_unstall_channel(&s_second.channel);
+    _test_disconnect();
+    _test_connect(39);
+    _test_feed(s_vectors.files, 2);
+    _test_response(2);
+    _test_disconnect();
+
+    /* A new handshake can time out without retiring its sibling. */
+    _test_connect(39);
+    _test_feed(s_vectors.network, 1);
+    host_freertos_advance_ticks(pdMS_TO_TICKS(20000));
+    _test_feed(s_vectors.network + 1, 1);
+    _test_wait(&s_disconnecting);
+    assert(!s_sent && !s_second.disconnecting);
+    _test_disconnect();
+    _test_connect(39);
+    _test_feed(s_vectors.network, 2);
+    _test_response(0);
+    assert(_test_stream_id() != file_id);
+    assert(_test_consume(file_id, CONSUMED_STEP) == BLE_ATT_ERR_VALUE_NOT_ALLOWED);
+    ble_stream_abort(s_generation - 1);
+    assert(!s_disconnecting && !s_second.disconnecting);
+    ble_stream_abort(s_generation);
+    _test_wait(&s_disconnecting);
+    _test_wait(&s_second.disconnecting);
+    _test_disconnect();
+    _test_disconnect_channel(&s_second.channel);
+    _test_stop_network();
+}
+
+static atomic_bool s_file_drained;
+
+static void _test_dual_file(device_stream_t *stream, const uint8_t binding[16], void *ctx)
+{
+    assert(!ctx && !memcmp(binding, s_id, sizeof(s_id)));
+    static const uint8_t block[CONSUMED_STEP] = {0x5a};
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        assert(!device_stream_write(stream, block, sizeof(block), BLE_STREAM_IDLE_MS));
+    }
+    assert(!device_stream_write(stream, block, 1, BLE_STREAM_IDLE_MS));
+    assert(!device_stream_write(stream, block, 1, BLE_STREAM_IDLE_MS));
+    uint8_t byte;
+    size_t n;
+    for (unsigned i = 0; i < BLE_STREAM_RX_SLOTS; ++i)
+    {
+        assert(!device_stream_read(stream, &byte, 1, &n, 2000) && n == 1 && byte == i);
+    }
+    s_file_drained = true;
+}
+
+static void _test_second_wait(size_t target)
+{
+    const TickType_t start = xTaskGetTickCount();
+    while (s_second.sent < target)
+    {
+        assert(xTaskGetTickCount() - start < pdMS_TO_TICKS(3000));
+        vTaskDelay(1);
+    }
+}
+
+static void _test_contention_file(device_stream_t *stream, const uint8_t binding[16], void *ctx)
+{
+    static const uint8_t block[4096] = {0x55};
+    assert(!ctx && !memcmp(binding, s_id, sizeof(s_id)));
+    assert(!device_stream_write(stream, block, sizeof(block), 3000));
+}
+
+static void _test_connected(struct ble_l2cap_chan *channel, dln_connection_t *conn)
+{
+    const uint8_t connected[] = {2, 0, 1, 0, 4, 0, 0, 64, 0, 0};
+    _test_feed_to(channel, connected, sizeof(connected));
+    assert(!dln_connect_wait(conn, 1000));
+}
+
+static void test_dual_unsubscribe(void)
+{
+    assert(!device_stream_set_file_handler(_test_contention_file, NULL));
+    _test_start_network();
+    _test_connect(247);
+    _test_feed(s_vectors.files, 2);
+    _test_wait(&s_stalled);
+    _test_second_connect();
+    dln_connection_t *conn;
+    assert(!dln_connect_begin("example.com", 443, true, &conn));
+    const uint16_t network_id = _test_second_open(BLE_STREAM_NETWORK);
+    assert(network_id != _test_stream_id());
+    _test_unstall_channel(&s_second.channel);
+    _test_second_wait(OPEN_SIZE + 23);
+    _test_connected(&s_second.channel, conn);
+
+    _test_subscribe(false);
+    _test_wait(&s_second.disconnecting);
+    assert(dln_poll(conn, false, 0) == ESP_ERR_INVALID_STATE);
+    dln_close(conn);
+    _test_disconnect_channel(&s_second.channel);
+    assert(!s_disconnecting && s_stalled);
+    _test_response(0);
+    _test_wait_sent(OPEN_SIZE + 4096);
+    assert(s_output[OPEN_SIZE] == 0x55);
+    _test_disconnect();
+    _test_stop_network();
+}
+
+static dln_connection_t *_test_phone_connect(void)
+{
+    dln_connection_t *conn;
+    assert(!dln_connect_begin("example.com", 443, true, &conn));
+    _test_response(0);
+    _test_wait_sent(OPEN_SIZE + 23);
+    _test_connected(&s_channel, conn);
+    return conn;
+}
+
+static void test_dual_contention(void)
+{
+    assert(!device_stream_set_file_handler(_test_contention_file, NULL));
+    _test_start_network();
+    _test_connect(247);
+    _test_second_connect();
+    _test_feed(s_vectors.network, 2);
+    _test_second_open(BLE_STREAM_FILE);
+    dln_connection_t *conn = _test_phone_connect();
+    assert(!pthread_mutex_lock(&s_host));
+    s_contended = true;
+    assert(!pthread_mutex_unlock(&s_host));
+    _test_unstall_channel(&s_second.channel);
+    static const uint8_t audio[4096] = {0x47};
+    size_t sent;
+    assert(!dln_write(conn, audio, sizeof(audio), &sent, 1000) && sent == sizeof(audio));
+
+    const TickType_t start = xTaskGetTickCount();
+    unsigned last = 0;
+    unsigned submitted = 0;
+    while (submitted < 8)
+    {
+        assert(xTaskGetTickCount() - start < 2000);
+        assert(!pthread_mutex_lock(&s_host));
+        if (s_waiting_mask == 3 && !s_permit)
+        {
+            if (s_last_sender)
+            {
+                assert(last != s_last_sender);
+                last = s_last_sender;
+                ++submitted;
+            }
+            s_permit = submitted < 8;
+        }
+        assert(!pthread_mutex_unlock(&s_host));
+        vTaskDelay(1);
+    }
+    assert(s_second.sent == OPEN_SIZE + 4 * 245);
+    assert(s_sent == OPEN_SIZE + 23 + 4 * 245);
+    /* The network slot goes away while the file still has queued SDUs. */
+    _test_disconnect();
+    assert(dln_poll(conn, false, 1000) == ESP_ERR_INVALID_STATE);
+    dln_close(conn);
+    assert(!pthread_mutex_lock(&s_host));
+    s_contended = false;
+    assert(!pthread_mutex_unlock(&s_host));
+    _test_second_wait(OPEN_SIZE + 4096);
+    assert(s_second.output[OPEN_SIZE] == 0x55);
+    _test_disconnect_channel(&s_second.channel);
+    _test_stop_network();
+}
+
+static void _test_fill_phone_window(dln_connection_t *conn)
+{
+    static const uint8_t data[4096] = {0x71};
+    size_t total = 23; /* CONNECT */
+    size_t consumed = 0;
+    while (total < TX_WINDOW)
+    {
+        const size_t remaining = TX_WINDOW - total - 6;
+        const size_t length = remaining < sizeof(data) ? remaining : sizeof(data);
+        size_t sent;
+        assert(!dln_write(conn, data, length, &sent, 1000) && sent == length);
+        _test_wait_sent(OPEN_SIZE + total + 6 + length);
+        const uint8_t *frame = s_output + OPEN_SIZE + total;
+        assert(frame[0] == 3 && frame[2] == 1 && frame[6] == data[0]);
+        total += length + 6;
+        consumed += length;
+        if (length == sizeof(data))
+        {
+            uint8_t update[14] = {4, 0, 1, 0, 8, 0};
+            for (unsigned j = 0; j < 4; ++j)
+            {
+                update[6 + j] = (uint8_t)(consumed >> (8U * j));
+            }
+            _test_feed(update, sizeof(update));
+        }
+    }
+    size_t sent;
+    assert(!dln_write(conn, data, 1, &sent, 1000) && sent == 1);
+    _test_window_wait(TX_WINDOW);
+}
+
+static void test_dual_windows(void)
+{
+    assert(!device_stream_set_file_handler(_test_dual_file, NULL));
+    _test_start_network();
+    _test_connect(247);
+    _test_second_connect();
+    _test_feed(s_vectors.network, 2);
+    const uint16_t file_id = _test_second_open(BLE_STREAM_FILE);
+    _test_wait(&s_stalled);
+    const uint16_t network_id = _test_stream_id();
+    assert(network_id != file_id && s_external_stacks == 3);
+    _test_unstall_channel(&s_second.channel);
+    _test_second_wait(OPEN_SIZE + TX_WINDOW);
+    assert(s_stalled && s_sent == OPEN_SIZE);
+    /* The file reader is blocked behind its window. Exhaust all of its RX
+     * credits, then make progress in both network directions. */
+    for (uint8_t i = 0; i < BLE_STREAM_RX_SLOTS; ++i)
+    {
+        _test_feed_to(&s_second.channel, &i, 1);
+    }
+    assert(!_test_channel_credits(&s_second.channel));
+    const unsigned grants_before = s_second.grants;
+    dln_connection_t *conn = _test_phone_connect();
+    _test_fill_phone_window(conn);
+    assert(s_grants && s_second.grants == grants_before);
+    assert(ble_stream_consumed(HANDLE, s_generation + 1, network_id, CONSUMED_STEP)
+           == ESP_ERR_INVALID_STATE);
+    assert(!_test_consume(file_id, CONSUMED_STEP));
+    _test_second_wait(OPEN_SIZE + TX_WINDOW + 2);
+    _test_wait(&s_file_drained);
+    const TickType_t start = xTaskGetTickCount();
+    while (s_second.grants == grants_before)
+    {
+        assert(xTaskGetTickCount() - start < 1000);
+        vTaskDelay(1);
+    }
+    assert(s_sent == OPEN_SIZE + TX_WINDOW);
+    assert(!memcmp(s_second.output + OPEN_SIZE, s_second.output + OPEN_SIZE + CONSUMED_STEP,
+                   CONSUMED_STEP));
+    _test_disconnect_channel(&s_second.channel);
+    assert(!_test_consume(file_id, TX_WINDOW));
+    assert(s_sent == OPEN_SIZE + TX_WINDOW);
+    assert(!_test_consume(network_id, CONSUMED_STEP));
+    _test_wait_sent(OPEN_SIZE + TX_WINDOW + 7);
+    const uint8_t reply[] = {3, 0, 1, 0, 1, 0, 42};
+    _test_feed(reply, sizeof(reply));
+    uint8_t byte;
+    size_t received;
+    assert(!dln_read(conn, &byte, 1, &received, 1000) && received == 1 && byte == 42);
+    dln_cancel(conn);
+    dln_close(conn);
+    _test_disconnect();
+    _test_stop_network();
+}
+#endif
+
+/* Drive the provider through the actual GATT and CoC entry points. */
+static void test_network_stream(void)
+{
+    assert(!device_stream_set_file_handler(_test_return_file, NULL));
+    _test_start_network();
+    dln_connection_t *first;
+    dln_connection_t *second;
+    assert(!dln_connect_begin("example.com", 443, true, &first));
+    assert(!dln_connect_begin("example.com", 443, false, &second));
+    _test_connect(23);
+    _test_feed(s_vectors.network, 2);
+    _test_response(0);
+    _test_wait_sent(OPEN_SIZE + 46);
+    assert(s_output[OPEN_SIZE] == 1 && s_output[OPEN_SIZE + 2] == 1);
+    assert(s_output[OPEN_SIZE + 23] == 1 && s_output[OPEN_SIZE + 25] == 2);
+    const uint8_t reply[] =
+    {
+        2, 0, 2, 0, 4, 0, 0, 64, 0, 0,
+        3, 0, 2, 0, 3, 0, 'a', 'b', 'c',
+    };
+    _test_feed(reply, 3);
+    _test_feed(reply + 3, sizeof(reply) - 3);
+    assert(!dln_connect_wait(second, 1000));
+    assert(dln_connect_wait(first, 0) == ESP_ERR_TIMEOUT);
+    uint8_t data[64];
+    size_t n;
+    assert(!dln_read(second, data, sizeof(data), &n, 1000));
+    assert(n == 3 && !memcmp(data, "abc", 3));
+    memset(data, 0xa5, sizeof(data));
+    assert(!dln_write(second, data, sizeof(data), &n, 0) && n == sizeof(data));
+    _test_wait_sent(OPEN_SIZE + 46 + 6 + n);
+    assert(!memcmp(s_output + OPEN_SIZE + 46 + 6, data, n));
+    ble_stream_abort(s_generation - 1);
+    assert(!dln_poll(second, true, 0));
+    ble_stream_abort(s_generation);
+    assert(dln_connect_wait(first, 0) == ESP_ERR_INVALID_STATE);
+    assert(dln_poll(second, true, 0) == ESP_ERR_INVALID_STATE);
+    dln_close(first);
+    dln_close(second);
+    _test_disconnect();
+    _test_stop_network();
+}
+
 int main(void)
 {
     assert(fread(&s_vectors, 1, sizeof(s_vectors), stdin) == sizeof(s_vectors));
@@ -1129,5 +1894,14 @@ int main(void)
     test_no_grant_timeout();
     test_deadlines();
     test_generation_and_abort();
+    test_network_control();
+    test_network_stream();
+#if BLE_STREAM_CHANNELS > 1
+    test_dual_arbitration();
+    test_dual_recovery();
+    test_dual_unsubscribe();
+    test_dual_contention();
+    test_dual_windows();
+#endif
     return 0;
 }

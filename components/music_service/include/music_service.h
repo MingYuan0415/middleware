@@ -465,6 +465,15 @@ esp_err_t music_service_get_diagnostics(music_service_diagnostics_t *diagnostics
 /** @brief Lock-free playback query used by the system PM guard. */
 bool music_service_is_playing(void);
 
+#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
+/**
+ * @brief Queue a synthetic HTTPS playback test on the existing audio worker.
+ * @param kbps Bit rate of the silent MP3 fixture, 128 or 320.
+ * @return ESP_OK on admission, or a busy, invalid or unavailable error.
+ */
+esp_err_t music_service_diagnostic(uint32_t kbps);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

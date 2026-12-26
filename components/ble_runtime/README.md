@@ -121,18 +121,33 @@ Read the separate Info characteristic on each authenticated ACL for the version,
 PSM and capabilities. Info, Stream Consumed and LE L2CAP connection-oriented
 channel (CoC) admission require an encrypted, authenticated Secure Connections
 bond with a 16-byte key.
-The host accepts one CoC at a time. The 20-second handshake deadline includes
-response transmission. After opening, 60 seconds without data progress ends the session.
+The S3 defaults accept two CoCs. P4 accepts one by default. With
+`CONFIG_BT_NIMBLE_L2CAP_COC_MAX_NUM` set to at least 2 and both file and
+network handlers registered, Info sets capability 8. A supporting phone can
+open one file and one network CoC on the same authenticated ACL and PSM.
+The host admits at most two channels. Diagnostics run exclusively.
+
+The host processes OPEN in the order it receives complete requests. A partial
+request leaves both purposes available. A conflicting request receives BUSY
+until the earlier channel detaches and its worker finishes. A worker allocation
+failure also returns BUSY. Each channel has a 20-second handshake deadline
+including response transmission and a 60-second data inactivity timeout.
+Closing one channel leaves its sibling running. ACL loss interrupts both.
 
 The runtime stores a random 16-byte ID per committed bond in `ble.stream.id`.
 Restore reuses the ID. Upgrading a bond without an ID creates one and requests
 Service Changed. Local revoke erases the ID before deleting the bond. A failed
 load or save denies OPEN. Only a successful response carries the binding ID.
 
+The database revision in `ble.stream.db` tracks the addition of Network Control.
+On upgrade the runtime copies a stored Service Changed subscription to its new
+handle, requests rediscovery and retains the existing Stream binding. Local
+revoke clears the revision with the binding.
+
 The two-byte OPEN request selects version and purpose. The 20-byte response
 contains status, version, the 16-byte binding ID and a little-endian 16-bit
-stream ID. A successful OPEN assigns a new nonzero stream ID, skipping zero
-on wrap. A refusal clears both IDs. The response fits one SDU at peer MPS 23.
+stream ID. A successful OPEN assigns a nonzero stream ID, skipping any ID
+still in use on wrap. A refusal clears both IDs. The response fits one SDU at peer MPS 23.
 
 Both CoC directions carry continuous bytes. After OPEN, the pump pauses before
 submitting an SDU that would put more than 128 KiB of downstream data in flight.
@@ -140,10 +155,24 @@ This counts all headers and trailers once NimBLE accepts the SDU, including
 stalled submissions. The phone reports cumulative bytes read in positive
 64 KiB multiples via Stream Consumed (GATT Write Request, little-endian 16-bit
 stream ID followed by a 64-bit count). Reports can skip intermediate boundaries.
-The callback checks the ACL handle and generation and wakes the pump directly.
+The callback checks the ACL handle and generation, then applies the count
+only to the indicated stream. Each channel has its own downstream window,
+receive credits and stall state. The shared pump attempts one SDU per ready
+channel per pass. After a successful submission the next channel takes priority
+when buffers are scarce.
 It rejects malformed or beyond-sent counts and ignores stale or duplicate reports
 without extending the idle deadline. Diagnostic builds log the number of window
 waits at detach.
+
+[device_stream_network.h](include/device_stream_network.h) registers a provider
+before host startup. Info advertises capability 4 while registered. Network
+Control accepts authenticated reads, write requests and notifications. Reads
+and notifications carry the same 27-byte snapshot. A notification requires
+ATT MTU 30 or higher. The host coalesces snapshots and repeats a pending
+request every 750 ms. Subscription, authorized ACL generation and sharing
+must hold at CoC admission and NETWORK OPEN. The Stream worker passes the
+provider a borrowed stream and periodically checks the same sharing epoch.
+Unsubscribe, authorization loss or shutdown revokes network access.
 
 [device_stream.h](include/device_stream.h) exposes the file transport.
 
@@ -162,8 +191,15 @@ interrupts I/O with `ESP_ERR_INVALID_STATE`. Stop waits for the I/O pump.
 A retiring callback can outlive stop and needs its context until it returns.
 A new file session during retirement receives BUSY.
 
-NimBLE callbacks own channel buffers and credits. The session worker uses a
-bounded receive queue in PSRAM. The local CoC MPS is 247 bytes. The outbound
+NimBLE callbacks own channel buffers and credits. The private pool has two
+mbufs per configured channel, one for RX and one for a stalled TX. Each
+accepted channel allocates a 24-slot receive queue in PSRAM. A successful
+OPEN starts a worker with a 10 KiB stack. The runtime places session
+stacks in PSRAM when both `CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM` and
+`CONFIG_SPIRAM_XIP_FROM_PSRAM` are enabled. Other builds use internal stacks.
+The shared I/O task uses a 3 KiB internal stack.
+
+The local CoC MPS is 247 bytes. The outbound
 SDU payload limit is the minimum of 245 bytes, the peer MTU and the peer MPS
 minus 2 bytes. With the 2-byte SDU length and 4-byte L2CAP header, a 245-byte
 payload fills one 251-byte link packet at the requested data length.
@@ -271,15 +307,20 @@ hardware remain outside this harness.
 These helpers do not simulate all of `ble_nimble_port.c` or the SDK. On x86_64,
 CTest disables ASLR for TSan when `setarch` is available.
 
-The stream test uses Python 3 to read `contracts/device_link/stream/vectors/golden.json`
-at test time and OpenSSL libcrypto for SHA-256. It runs the GATT registry, stream
+The stream test uses Python 3 to read the Stream and Network golden vectors
+under `contracts/device_link/` at test time and OpenSSL libcrypto for SHA-256. It runs the GATT registry, stream
 adapter, session workers and diagnostics with fake NimBLE, storage and RTOS
 boundaries. It checks that outbound SDUs reach 245 and 37 bytes for peer MPS
 values of 247 and 39 bytes, respectively. It also checks Info, OPEN at MPS 23,
 Stream Consumed authorization and validation, window exhaustion and resumption,
 retry accounting, timeout without grants, the 10 MiB duplex example, digest
 and trailer bytes, binding recovery, native credit exhaustion, stale generations,
-deadlines, close and pool reuse on restart.
+deadlines, close and pool reuse on restart. Network cases exercise subscription
+migration, notification retries, admission, two logical connections and
+generation loss through the production provider. The single and dual targets
+exercise the capability gate. Dual cases also check fragmented OPEN races,
+exclusive diagnostics, worker creation failure, independent windows, recovery
+after detach and alternating submissions under shared buffer pressure.
 The host substitutes the ACL authorization decision and models buffer ownership.
 SDK credit delivery requires hardware verification.
 

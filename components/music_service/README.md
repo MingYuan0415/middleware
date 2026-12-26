@@ -132,6 +132,12 @@ entry per parsed timestamp with nonempty text, up to 256 entries.
 
 ## Audio
 
+`network_service` selects a fresh route for each API, image, lyric and CDN
+request. Playback retains its selected connection when the preferred route
+changes. A broken stream or premature EOF leaves the current queue item in
+the error state for explicit retry. Transport errors preserve the credential.
+Phone sharing uses device-verified HTTPS to a DNS name on port 443.
+
 `music_stream.c` reads the CDN stream, uses `esp_audio_simple_dec` for
 MP3/FLAC, maps the decoded sample rate/channel/bit depth to the BSP format
 table, and writes PCM through `audio_service_write_leased()`. Partial PCM

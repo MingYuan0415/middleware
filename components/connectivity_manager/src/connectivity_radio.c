@@ -6,7 +6,8 @@
 void manager_radio_use(manager_worker_t *worker, manager_radio_use_t use)
 {
     worker->radio_use = use;
-    worker->desired_enabled = use == MANAGER_RADIO_ACTIVE || use == MANAGER_RADIO_IDLE_WINDOW;
+    worker->desired_enabled = use == MANAGER_RADIO_ACTIVE || use == MANAGER_RADIO_IDLE_WINDOW ||
+                              use == MANAGER_RADIO_PARKED;
     if (worker->desired_enabled)
     {
         worker->status.radio_idle_timeout = false;
@@ -170,6 +171,10 @@ void manager_refresh_idle_window(manager_worker_t *worker)
 
 void manager_resume_timers(manager_worker_t *worker, TickType_t elapsed)
 {
+    if (worker->radio_use == MANAGER_RADIO_PARKED)
+    {
+        worker->recovery_next_scan += elapsed;
+    }
     if (manager_sweeping(worker))
     {
         worker->cycle_retry_deadline += elapsed;
@@ -214,7 +219,7 @@ TickType_t manager_next_wait(const manager_worker_t *worker, TickType_t now)
         {
             wait = _radio_earlier(wait, now, worker->radio_idle_deadline);
         }
-        if (worker->phase == MANAGER_PHASE_RECOVERY_WAIT)
+        if (worker->phase == MANAGER_PHASE_RECOVERY_WAIT || worker->radio_use == MANAGER_RADIO_PARKED)
         {
             wait = _radio_earlier(wait, now, worker->recovery_next_scan);
         }

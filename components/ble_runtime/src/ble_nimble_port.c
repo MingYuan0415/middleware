@@ -4966,6 +4966,10 @@ static int _ble_nimble_port_gap_event(
               event->disconnect.conn.conn_handle,
               event->disconnect.reason, disconnect_current);
 
+        if (disconnect_current)
+        {
+            ble_stream_abort(port_event.identity.generation);
+        }
         if (disconnect_current && s_smp_io_initialized)
         {
             ble_nimble_smp_io_forget_connection(
@@ -5043,6 +5047,10 @@ static int _ble_nimble_port_gap_event(
                                            &description);
 
             port_event.encrypted = found && description.sec_state.encrypted;
+            if (!port_event.encrypted)
+            {
+                ble_stream_abort(port_event.identity.generation);
+            }
             /* SC-only enforces SC and a 16-byte key during SMP, but NimBLE
              * also upgrades every secured ATT attribute to authenticated
              * Level 4. With one connection, clear it only for an encrypted,
@@ -5107,8 +5115,12 @@ static int _ble_nimble_port_gap_event(
                                 event->subscribe.cur_indicate;
         port_event.notify = event->subscribe.cur_notify;
         port_event.indicate = event->subscribe.cur_indicate;
-        (void)_ble_nimble_port_capture_connection_identity(
-            &port_event, BLE_LINK_OPERATION_SUBSCRIBE);
+        if (_ble_nimble_port_capture_connection_identity(
+                    &port_event, BLE_LINK_OPERATION_SUBSCRIBE))
+        {
+            ble_stream_subscription(port_event.conn_handle, port_event.attr_handle,
+                                    port_event.identity.generation, port_event.notify);
+        }
         break;
     case BLE_GAP_EVENT_IDENTITY_RESOLVED:
         /* The peer RPA resolved to a stored identity: the identity

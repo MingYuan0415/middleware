@@ -94,8 +94,15 @@ configure_weather_host_target(weather_service_worker_test)
 
 add_executable(weather_service_port_test
     weather_service_port_test.c
+    ../../../network_service/src/network_service.c
+    ../../../network_service/src/network_request.c
+    ../../../network_service/tests/host/network_http_fake.c
     "${WEATHER_DIR}/src/weather_service_port.c")
 target_include_directories(weather_service_port_test PRIVATE
+    ../../../network_service/include
+    ../../../network_service/tests/host
+    ../../../network_http/include
+    ../../../time_service/include
     port_include
     include
     "${INTEGRATION_HOST}/include"
