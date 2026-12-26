@@ -16,7 +16,6 @@
 #include "esp_timer.h"
 #include "event_bus.h"
 #include "freertos/idf_additions.h"
-#include "nv_storage.h"
 #include "time_service.h"
 
 #include <stdatomic.h>
@@ -59,24 +58,6 @@ static bool _login_session_current(uint32_t session)
 bool music_service_login_session_current(uint32_t login_session)
 {
     return _login_session_current(login_session);
-}
-
-esp_err_t music_service_credential_lock(void)
-{
-    if (!s_music.initialized || s_music.credential_lock == NULL)
-    {
-        return ESP_ERR_INVALID_STATE;
-    }
-    return xSemaphoreTake(s_music.credential_lock, portMAX_DELAY) == pdTRUE ?
-           ESP_OK : ESP_ERR_INVALID_STATE;
-}
-
-void music_service_credential_unlock(void)
-{
-    if (s_music.credential_lock != NULL)
-    {
-        (void)xSemaphoreGive(s_music.credential_lock);
-    }
 }
 
 esp_err_t music_service_lock(void)
@@ -1639,17 +1620,8 @@ static void _music_service_run_login(music_login_type_t type, uint32_t session)
         {
             break;
         }
-        esp_err_t save_result =
+        const esp_err_t save_result =
             music_net_save_credential_if_current(&credential, session);
-        if (save_result == ESP_ERR_INVALID_STATE &&
-                _login_session_current(session) &&
-                !atomic_load_explicit(&s_login_cancel,
-                                      memory_order_acquire))
-        {
-            /* The persistence helper rejected the session only if logout or
-             * another terminal transition invalidated it. */
-            break;
-        }
         if (save_result != ESP_OK)
         {
             (void)_music_service_login_terminal(
@@ -1780,10 +1752,10 @@ static void _login_task(void *argument)
         }
         _music_service_run_login(command.type, command.session);
     }
-    atomic_store_explicit(&s_login_exited, true, memory_order_release);
     LOG_I("login task stack high water=%u B",
           (unsigned)uxTaskGetStackHighWaterMark(NULL));
-    vTaskDelete(NULL);
+    atomic_store_explicit(&s_login_exited, true, memory_order_release);
+    _music_service_task_park();
 }
 
 static esp_err_t _music_service_ensure_login_worker(void)
@@ -1792,17 +1764,23 @@ static esp_err_t _music_service_ensure_login_worker(void)
     {
         return ESP_ERR_INVALID_STATE;
     }
+    if (atomic_load_explicit(&s_api_stop, memory_order_acquire))
+    {
+        music_service_unlock();
+        return ESP_ERR_INVALID_STATE;
+    }
     if (s_music.login_task != NULL)
     {
         music_service_unlock();
         return ESP_OK;
     }
     atomic_store_explicit(&s_login_exited, false, memory_order_release);
-    const BaseType_t created = xTaskCreatePinnedToCore(
+    const BaseType_t created = xTaskCreatePinnedToCoreWithCaps(
                                    _login_task, "music_login",
                                    CONFIG_MUSIC_SERVICE_LOGIN_TASK_STACK_SIZE,
                                    NULL, s_music.config.api_task_priority,
-                                   &s_music.login_task, 0);
+                                   &s_music.login_task, 0,
+                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (created != pdPASS)
     {
         s_music.login_task = NULL;
@@ -2694,7 +2672,7 @@ static void _api_task(void *argument)
         }
     }
     atomic_store_explicit(&s_api_exited, true, memory_order_release);
-    vTaskDelete(NULL);
+    _music_service_task_park();
 }
 
 esp_err_t music_service_init(const music_service_config_t *config)
@@ -2761,71 +2739,33 @@ esp_err_t music_service_init(const music_service_config_t *config)
     atomic_store_explicit(&s_api_stop, false, memory_order_release);
     atomic_store_explicit(&s_api_exited, false, memory_order_release);
     atomic_store_explicit(&s_login_exited, true, memory_order_release);
-    music_credential_blob_t credential;
-    if (music_net_load_credential(&credential) == ESP_OK)
+    if (music_net_load_credential(&s_music.credential) == ESP_OK)
     {
-        s_music.credential = credential;
         s_music.credential_state = MUSIC_CREDENTIAL_PENDING_VALIDATION;
         s_music.credential_generation = 1U;
-        s_music.login_type = credential.login_type == 2U ?
+        s_music.login_type = s_music.credential.login_type == 2U ?
                              MUSIC_LOGIN_TYPE_QQ :
                              MUSIC_LOGIN_TYPE_WECHAT;
         s_music.status.login_type = s_music.login_type;
         s_music.status.logged_in = false;
         _music_service_set_account_locked(NULL);
     }
-    if (xTaskCreatePinnedToCore(_api_task, "music_api",
-                                CONFIG_MUSIC_SERVICE_API_TASK_STACK_SIZE, NULL,
-                                config->api_task_priority, &s_music.api_task,
-                                0) != pdPASS)
+    esp_err_t worker_result = ESP_OK;
+    if (xTaskCreatePinnedToCoreWithCaps(_api_task, "music_api",
+                                        CONFIG_MUSIC_SERVICE_API_TASK_STACK_SIZE,
+                                        NULL, config->api_task_priority, &s_music.api_task,
+                                        0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
     {
-        (void)music_stream_deinit();
-        s_music.initialized = false;
-        vQueueDeleteWithCaps(s_music.api_queue);
-        if (s_music.login_queue != NULL)
-        {
-            vQueueDeleteWithCaps(s_music.login_queue);
-        }
-        music_http_deinit();
-        vSemaphoreDelete(s_music.lock);
-        if (s_music.credential_lock != NULL)
-        {
-            vSemaphoreDelete(s_music.credential_lock);
-        }
-        memset(&s_music, 0, sizeof(s_music));
-        return ESP_ERR_NO_MEM;
+        atomic_store_explicit(&s_api_exited, true, memory_order_release);
+        worker_result = ESP_ERR_NO_MEM;
     }
-    const esp_err_t worker_result = s_music.credential_state == MUSIC_CREDENTIAL_NONE ?
-                                    ESP_OK : _music_service_ensure_login_worker();
+    else if (s_music.credential_state != MUSIC_CREDENTIAL_NONE)
+    {
+        worker_result = _music_service_ensure_login_worker();
+    }
     if (worker_result != ESP_OK)
     {
-        atomic_store_explicit(&s_api_stop, true, memory_order_release);
-        const music_api_command_t wake =
-        {
-            .type = MUSIC_API_CMD_WAKE,
-        };
-        (void)xQueueSend(s_music.api_queue, &wake, pdMS_TO_TICKS(100U));
-        for (uint32_t wait = 0U;
-                wait < 100U &&
-                !atomic_load_explicit(&s_api_exited, memory_order_acquire);
-                ++wait)
-        {
-            vTaskDelay(pdMS_TO_TICKS(10U));
-        }
-        s_music.initialized = false;
-        vQueueDeleteWithCaps(s_music.api_queue);
-        s_music.api_queue = NULL;
-        vQueueDeleteWithCaps(s_music.login_queue);
-        s_music.login_queue = NULL;
-        music_http_deinit();
-        vSemaphoreDelete(s_music.lock);
-        s_music.lock = NULL;
-        if (s_music.credential_lock != NULL)
-        {
-            vSemaphoreDelete(s_music.credential_lock);
-            s_music.credential_lock = NULL;
-        }
-        memset(&s_music, 0, sizeof(s_music));
+        (void)music_service_deinit();
         return worker_result;
     }
     const size_t internal_after =
@@ -2845,6 +2785,11 @@ esp_err_t music_service_deinit(void)
     {
         return ESP_OK;
     }
+    /* Serialize shutdown with lazy creation of the login worker. */
+    if (music_service_lock() != ESP_OK)
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
     atomic_store_explicit(&s_login_cancel, true, memory_order_release);
     if (atomic_fetch_add_explicit(&s_login_generation, 1U,
                                   memory_order_acq_rel) == UINT32_MAX)
@@ -2852,6 +2797,7 @@ esp_err_t music_service_deinit(void)
         atomic_store_explicit(&s_login_generation, 1U, memory_order_release);
     }
     atomic_store_explicit(&s_api_stop, true, memory_order_release);
+    music_service_unlock();
     music_login_command_t login_wake = {0};
     if (s_music.login_queue != NULL)
     {
@@ -2860,7 +2806,7 @@ esp_err_t music_service_deinit(void)
     }
     if (s_music.api_queue != NULL)
     {
-        const music_api_command_t api_wake =
+        static const music_api_command_t api_wake =
         {
             .type = MUSIC_API_CMD_WAKE,
         };
@@ -2897,15 +2843,21 @@ esp_err_t music_service_deinit(void)
     {
         return stream_result;
     }
-    s_music.api_task = NULL;
-    s_music.login_task = NULL;
+    if (s_music.api_task != NULL)
+    {
+        vTaskDeleteWithCaps(s_music.api_task);
+        s_music.api_task = NULL;
+    }
+    if (s_music.login_task != NULL)
+    {
+        vTaskDeleteWithCaps(s_music.login_task);
+        s_music.login_task = NULL;
+    }
     if (s_music.api_queue != NULL)
     {
-        music_api_command_t pending;
-        while (xQueueReceive(s_music.api_queue, &pending,
-                             0U) == pdTRUE)
+        while (xQueueReceive(s_music.api_queue, &s_api_command, 0U) == pdTRUE)
         {
-            music_snapshot_release(pending.playlist_snapshot);
+            music_snapshot_release(s_api_command.playlist_snapshot);
         }
         vQueueDeleteWithCaps(s_music.api_queue);
         s_music.api_queue = NULL;
@@ -3144,7 +3096,8 @@ esp_err_t music_service_login_begin(music_login_type_t type)
     {
         return ESP_ERR_INVALID_STATE;
     }
-    const bool allowed = !s_music.login_active &&
+    const bool allowed = !atomic_load_explicit(&s_api_stop, memory_order_acquire) &&
+                         !s_music.login_active &&
                          s_music.status.state !=
                          MUSIC_SERVICE_STATE_VALIDATING_SESSION &&
                          s_music.status.network_ready &&

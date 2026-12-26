@@ -212,6 +212,7 @@ typedef struct recorder_runtime
     TaskHandle_t command_task;
     QueueHandle_t command_queue;
     bool command_shutdown_sent;
+    atomic_bool command_exited;
 } recorder_runtime_t;
 
 static recorder_runtime_t s_recorder;
@@ -1281,7 +1282,7 @@ static void _recorder_apply_capture_shaping(uint8_t *pcm, size_t bytes)
     _recorder_apply_noise_gate(samples, frames);
 }
 
-static void _recorder_stream_park(void)
+static void _recorder_task_park(void)
 {
     for (;;)
     {
@@ -1310,7 +1311,7 @@ static void _recorder_task(void *argument)
         if (stop || file == NULL)
         {
             _recorder_finish(false, ESP_OK, false);
-            _recorder_stream_park();
+            _recorder_task_park();
             return;
         }
         const audio_service_lease_t audio_lease =
@@ -1332,7 +1333,7 @@ static void _recorder_task(void *argument)
             if (drain != ESP_OK && drain != ESP_ERR_TIMEOUT)
             {
                 _recorder_finish(true, ESP_ERR_INVALID_RESPONSE, false);
-                _recorder_stream_park();
+                _recorder_task_park();
                 return;
             }
             /* Shape the discarded block too: the filters are settled before
@@ -1346,7 +1347,7 @@ static void _recorder_task(void *argument)
                 (uint64_t)s_recorder.config.max_duration_seconds * 1000U)
         {
             _recorder_finish(false, ESP_OK, false);
-            _recorder_stream_park();
+            _recorder_task_park();
             return;
         }
         size_t received = 0U;
@@ -1370,7 +1371,7 @@ static void _recorder_task(void *argument)
                 else if (playback_pending == 0U)
                 {
                     _recorder_finish(false, ESP_OK, false);
-                    _recorder_stream_park();
+                    _recorder_task_park();
                     return;
                 }
             }
@@ -1438,7 +1439,7 @@ static void _recorder_task(void *argument)
         if (io_failed)
         {
             _recorder_finish(true, ESP_ERR_INVALID_RESPONSE, medium_eio);
-            _recorder_stream_park();
+            _recorder_task_park();
             return;
         }
         const int64_t position_us = esp_timer_get_time();
@@ -1495,6 +1496,20 @@ static void _recorder_stream_reap(void)
 }
 #endif
 
+static bool _recorder_command_create(void)
+{
+#ifdef ESP_PLATFORM
+    return xTaskCreatePinnedToCoreWithCaps(_recorder_command_task, "recorder_cmd",
+                                           RECORDER_COMMAND_STACK, NULL, 5,
+                                           &s_recorder.command_task, RECORDER_TASK_CORE,
+                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS;
+#else
+    return xTaskCreatePinnedToCore(_recorder_command_task, "recorder_cmd",
+                                   RECORDER_COMMAND_STACK, NULL, 5,
+                                   &s_recorder.command_task, RECORDER_TASK_CORE) == pdPASS;
+#endif
+}
+
 static bool _recorder_relative_path_valid(const char *path)
 {
     if (path == NULL || path[0] == '\0' || path[0] == '/' ||
@@ -1538,6 +1553,7 @@ esp_err_t recorder_service_init(const recorder_service_config_t *config)
     }
     memset(&s_recorder, 0, sizeof(s_recorder));
     atomic_init(&s_recorder.task_running, false);
+    atomic_init(&s_recorder.command_exited, false);
     s_recorder.gate_gain = 1.0F;
     s_recorder.config = *config;
     s_recorder.snapshot.state = RECORDER_SERVICE_IDLE;
@@ -1554,11 +1570,7 @@ esp_err_t recorder_service_init(const recorder_service_config_t *config)
     /* The directory is prepared by the worker after a mount succeeds; a boot
      * without a card must not create filesystem paths. */
     s_recorder.command_queue = xQueueCreate(4U, sizeof(recorder_command_t));
-    if (s_recorder.command_queue == NULL ||
-            xTaskCreatePinnedToCore(_recorder_command_task, "recorder_cmd",
-                                    RECORDER_COMMAND_STACK, NULL, 5,
-                                    &s_recorder.command_task,
-                                    RECORDER_TASK_CORE) != pdPASS)
+    if (s_recorder.command_queue == NULL || !_recorder_command_create())
     {
         if (s_recorder.command_queue != NULL)
         {
@@ -1601,24 +1613,20 @@ esp_err_t recorder_service_deinit(void)
             }
             s_recorder.command_shutdown_sent = true;
         }
-        for (;;)
+        while (!atomic_load_explicit(&s_recorder.command_exited, memory_order_acquire))
         {
-            _recorder_lock();
-            const bool command_running = s_recorder.command_task != NULL;
-            _recorder_unlock();
-            if (!command_running || esp_timer_get_time() >= deadline)
+            if (esp_timer_get_time() >= deadline)
             {
-                break;
+                return ESP_ERR_TIMEOUT;
             }
             vTaskDelay(pdMS_TO_TICKS(10U));
         }
+#ifdef ESP_PLATFORM
+        vTaskDeleteWithCaps(s_recorder.command_task);
+#endif
         _recorder_lock();
-        const bool command_running = s_recorder.command_task != NULL;
+        s_recorder.command_task = NULL;
         _recorder_unlock();
-        if (command_running)
-        {
-            return ESP_ERR_TIMEOUT;
-        }
         vQueueDelete(s_recorder.command_queue);
         s_recorder.command_queue = NULL;
     }
@@ -2357,10 +2365,12 @@ static void _recorder_command_task(void *argument)
 #ifdef ESP_PLATFORM
     _recorder_stream_reap();
 #endif
-    _recorder_lock();
-    s_recorder.command_task = NULL;
-    _recorder_unlock();
+    atomic_store_explicit(&s_recorder.command_exited, true, memory_order_release);
+#ifdef ESP_PLATFORM
+    _recorder_task_park();
+#else
     vTaskDelete(NULL);
+#endif
 }
 
 static esp_err_t _recorder_submit_command(recorder_command_type_t type,

@@ -29,6 +29,7 @@
 组件依赖 `ble_runtime`、FreeRTOS 和 ESP-IDF 的按能力分配内存接口。
 `CONFIG_DEVICE_LINK_NETWORK_MAX_CONNECTIONS` 默认为 2，最大为 4。S3 目标使用 4 条连接，P4 使用 2 条。
 启用外部任务栈和 PSRAM XIP 时，4 KiB 控制任务栈放在 PSRAM 中。
+参考目标将连接槽表放入外部 BSS。
 每个占用的连接槽在 PSRAM 中分配两个 16 KiB 环形缓冲区。流工作任务在 PSRAM 中使用
 两个帧缓冲区，每个容纳 6 字节头部、最多 4096 字节的载荷及本地管理字段。
 槽位耗尽或分配失败时返回 `ESP_ERR_NO_MEM`。只有启用

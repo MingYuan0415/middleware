@@ -212,9 +212,10 @@ status if it is superseded or the manager shuts down.
 
 - Singleton; statically allocated policy worker, low-level Wi-Fi worker,
   command queue, and semaphores.
-- The terminal outbox holds the command queue depth plus two events. Its
-  payloads use external BSS when enabled. Queue indices, synchronization
-  objects, and worker stacks stay in internal RAM.
+- The terminal outbox holds the command queue depth plus two events. When
+  external BSS is enabled, PSRAM holds the outbox, command pool, policy
+  state and cached snapshots. Internal RAM holds the queue of command
+  pointers, indices, synchronization objects and worker stacks.
 - Admission reserves one terminal slot per client operation until delivery.
   Exhaustion returns `ESP_ERR_NO_MEM`. Internal candidate scans update the scan
   cache without consuming client slots. UI backpressure delays delivery but

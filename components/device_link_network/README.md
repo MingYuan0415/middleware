@@ -38,7 +38,9 @@ destination address. The caller owns TLS and the choice of route.
 The component uses `ble_runtime`, FreeRTOS and the ESP-IDF capability allocator.
 `CONFIG_DEVICE_LINK_NETWORK_MAX_CONNECTIONS` defaults to two and supports up to
 four. The S3 target selects four connections. P4 uses two.
-The 4 KiB control worker uses PSRAM when external task stacks and PSRAM XIP are enabled. Each live slot allocates two 16 KiB rings in PSRAM. The Stream worker
+The 4 KiB control worker uses PSRAM when external task stacks and PSRAM XIP
+are enabled. The connection table uses external BSS on the reference targets.
+Each live slot allocates two 16 KiB rings in PSRAM. The Stream worker
 uses two frame buffers in PSRAM, each holding a six-byte header, up to 4096
 payload bytes and local bookkeeping. Slot or allocation exhaustion returns
 `ESP_ERR_NO_MEM`. Only builds with `CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS`

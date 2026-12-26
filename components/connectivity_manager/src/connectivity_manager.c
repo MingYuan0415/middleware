@@ -86,15 +86,9 @@ typedef struct manager_shared
                       sizeof(manager_command_t *)];
         uintptr_t alignment;
     } queue_storage;
-    manager_command_t
-    command_pool[CONNECTIVITY_MANAGER_COMMAND_POOL_CAPACITY];
     bool command_pool_used[CONNECTIVITY_MANAGER_COMMAND_POOL_CAPACITY];
     TaskHandle_t worker;
     StaticTask_t worker_control;
-    /* The policy state stays in the singleton: as a task-stack local it
-     * consumed half the worker stack, and the scan-snapshot publish chain
-     * (event bus plus Device Link callbacks) runs on this same task. */
-    manager_worker_t worker_state;
     StackType_t worker_stack[CONFIG_CONNECTIVITY_MANAGER_TASK_STACK];
     connectivity_manager_config_t config;
     TickType_t cached_next_scan;
@@ -105,9 +99,6 @@ typedef struct manager_shared
     atomic_int control_result;
     atomic_bool worker_stopping;
     atomic_uint_fast64_t rollback_generation;
-    connectivity_manager_status_snapshot_t status_cache;
-    connectivity_manager_scan_snapshot_t scan_cache;
-    connectivity_manager_profile_snapshot_t profile_cache;
     event_bus_sub_handle_t wifi_status_subscription;
     event_bus_sub_handle_t wifi_scan_subscription;
     size_t terminal_outbox_head;
@@ -115,14 +106,25 @@ typedef struct manager_shared
     atomic_uint outstanding;
 } manager_shared_t;
 
+/* Only tasks access these payloads. The queue carries pointers and the
+ * worker uses its internal stack for NVS and Device Link callbacks. */
+typedef struct manager_payloads
+{
+    manager_worker_t worker;
+    manager_command_t command_pool[CONNECTIVITY_MANAGER_COMMAND_POOL_CAPACITY];
+    manager_terminal_event_t terminal_outbox[CONNECTIVITY_MANAGER_TERMINAL_OUTBOX_CAPACITY];
+    connectivity_manager_status_snapshot_t status_cache;
+    connectivity_manager_scan_snapshot_t scan_cache;
+    connectivity_manager_profile_snapshot_t profile_cache;
+} manager_payloads_t;
+
 static manager_shared_t s_manager;
 static atomic_uint_fast64_t s_manager_generation;
 #ifdef ESP_PLATFORM
-    static EXT_RAM_BSS_ATTR manager_terminal_event_t
+    static EXT_RAM_BSS_ATTR manager_payloads_t s_payloads;
 #else
-    static manager_terminal_event_t
+    static manager_payloads_t s_payloads;
 #endif
-s_terminal_outbox[CONNECTIVITY_MANAGER_TERMINAL_OUTBOX_CAPACITY];
 static atomic_int s_manager_lifecycle = MANAGER_LIFECYCLE_OFFLINE;
 static atomic_uint s_manager_api_users = 0U;
 static atomic_bool s_manager_deinit_active = false;
@@ -148,8 +150,8 @@ static manager_command_t *_manager_command_pool_acquire(
         if (!s_manager.command_pool_used[index])
         {
             s_manager.command_pool_used[index] = true;
-            s_manager.command_pool[index] = *command;
-            slot = &s_manager.command_pool[index];
+            slot = &s_payloads.command_pool[index];
+            *slot = *command;
             break;
         }
     }
@@ -163,10 +165,9 @@ static void _manager_command_pool_release(manager_command_t *command)
     for (size_t index = 0U;
             index < CONNECTIVITY_MANAGER_COMMAND_POOL_CAPACITY; ++index)
     {
-        if (command == &s_manager.command_pool[index])
+        if (command == &s_payloads.command_pool[index])
         {
-            _manager_secure_zero(&s_manager.command_pool[index],
-                                 sizeof(s_manager.command_pool[index]));
+            _manager_secure_zero(command, sizeof(*command));
             s_manager.command_pool_used[index] = false;
             break;
         }
@@ -292,7 +293,7 @@ static void _manager_cache_status_snapshot(
 {
     worker->status.generation = snapshot->generation;
     xSemaphoreTake(s_manager.mutex, portMAX_DELAY);
-    s_manager.status_cache = *snapshot;
+    s_payloads.status_cache = *snapshot;
     s_manager.cached_next_scan = worker->recovery_next_scan;
     xSemaphoreGive(s_manager.mutex);
 }
@@ -303,7 +304,7 @@ static void _manager_cache_scan_snapshot(
 {
     worker->scan.generation = snapshot->generation;
     xSemaphoreTake(s_manager.mutex, portMAX_DELAY);
-    s_manager.scan_cache = *snapshot;
+    s_payloads.scan_cache = *snapshot;
     xSemaphoreGive(s_manager.mutex);
 }
 
@@ -314,7 +315,7 @@ static void _manager_publish_profiles(manager_worker_t *worker)
     published.generation = _manager_next_generation();
     worker->profile_generation = published.generation;
     xSemaphoreTake(s_manager.mutex, portMAX_DELAY);
-    s_manager.profile_cache = published;
+    s_payloads.profile_cache = published;
     xSemaphoreGive(s_manager.mutex);
     const esp_err_t result = event_bus_publish(
                                  CONNECTIVITY_MANAGER_MSG,
@@ -354,7 +355,7 @@ static bool _manager_flush_terminal_outbox(void)
     while (s_manager.terminal_outbox_count > 0U)
     {
         manager_terminal_event_t *event =
-            &s_terminal_outbox[s_manager.terminal_outbox_head];
+            &s_payloads.terminal_outbox[s_manager.terminal_outbox_head];
         const esp_err_t result = _manager_dispatch_terminal(event);
         if (result != ESP_OK)
         {
@@ -381,7 +382,7 @@ static void _manager_queue_terminal(const manager_terminal_event_t *event)
     const size_t tail = (s_manager.terminal_outbox_head +
                          s_manager.terminal_outbox_count) %
                         CONNECTIVITY_MANAGER_TERMINAL_OUTBOX_CAPACITY;
-    s_terminal_outbox[tail] = *event;
+    s_payloads.terminal_outbox[tail] = *event;
     ++s_manager.terminal_outbox_count;
 }
 
@@ -2000,7 +2001,7 @@ static void _manager_reconcile_radio(manager_worker_t *worker)
 static void _manager_worker_run(void *argument)
 {
     (void)argument;
-    manager_worker_t *worker = &s_manager.worker_state;
+    manager_worker_t *worker = &s_payloads.worker;
     const esp_err_t init_result = _manager_worker_init(worker);
     atomic_store_explicit(&s_manager.control_result, init_result,
                           memory_order_release);
@@ -2213,8 +2214,7 @@ static void _manager_release_resources(void)
     s_manager.mutex = NULL;
     _manager_secure_zero(&s_manager.queue_storage,
                          sizeof(s_manager.queue_storage));
-    _manager_secure_zero(s_manager.command_pool,
-                         sizeof(s_manager.command_pool));
+    _manager_secure_zero(&s_payloads, sizeof(s_payloads));
     memset(s_manager.command_pool_used, 0,
            sizeof(s_manager.command_pool_used));
 }
@@ -2644,7 +2644,7 @@ esp_err_t connectivity_manager_get_status(
         return ESP_OK;
     }
     xSemaphoreTake(s_manager.mutex, portMAX_DELAY);
-    *snapshot = s_manager.status_cache;
+    *snapshot = s_payloads.status_cache;
     if (snapshot->recovery_waiting && snapshot->state != CONNECTIVITY_MANAGER_STATE_SUSPENDED)
     {
         snapshot->retry_delay_ms = _manager_ticks_until(s_manager.cached_next_scan) *
@@ -2669,7 +2669,7 @@ esp_err_t connectivity_manager_get_scan_snapshot(
         return ESP_OK;
     }
     xSemaphoreTake(s_manager.mutex, portMAX_DELAY);
-    *snapshot = s_manager.scan_cache;
+    *snapshot = s_payloads.scan_cache;
     xSemaphoreGive(s_manager.mutex);
     _manager_api_release();
     return ESP_OK;
@@ -2696,7 +2696,7 @@ esp_err_t connectivity_manager_get_profiles(
         return ESP_OK;
     }
     xSemaphoreTake(s_manager.mutex, portMAX_DELAY);
-    *snapshot = s_manager.profile_cache;
+    *snapshot = s_payloads.profile_cache;
     xSemaphoreGive(s_manager.mutex);
     _manager_api_release();
     return ESP_OK;

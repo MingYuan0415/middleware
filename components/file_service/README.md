@@ -38,7 +38,8 @@ Initialization allocates, outside the state lock, a fixed pool that prefers
 PSRAM and falls back to the ordinary 8-bit heap, containing four sessions with
 their own request slots, one storage request slot, published batches/details,
 and dedicated worker scratch. These objects are neither allocated nor freed
-during operation; the queue only copies slot pointers. The worker's 6144-byte
+during operation. The queue copies slot pointers. The mount path and browse
+root each use a 1 KiB buffer in external BSS on the reference targets. The worker's 6144-byte
 stack is allocated explicitly with `SPIRAM | 8BIT` and does not fall back to
 internal RAM; the TCB, queues, and locks remain in internal RAM. No 1 KiB or
 larger stack object exists on the worker, initialization, or submission chain.

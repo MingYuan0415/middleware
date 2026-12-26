@@ -53,16 +53,22 @@ Snapshots, images, and audio buffers live in PSRAM. All snapshot/image
 `acquire()` calls are reference-counted borrows: the service keeps its own
 reference, `release()` only drops the caller reference, and replacing a cache
 entry never invalidates a page that still holds a reference. The service
-runtime state, cookie jar, and both command queues also live in PSRAM. The API
-and login worker stacks stay in internal RAM because credential save/erase
-goes through NVS, which disables the flash cache. Without a saved credential,
+runtime state, cookie jar, command queues and API, login and audio worker
+stacks also live in PSRAM. At shutdown the owner waits for each worker to
+finish before reclaiming its stack with `vTaskDeleteWithCaps`.
+
+Without a saved credential,
 the login worker starts on the first login request. With a saved credential,
 it starts at service initialization for session checks. The login worker is the
 account worker: it owns QR login and serialized server-session validation, so
 the probe does not occupy the catalog/playback worker task; HTTP requests still
-share the transport mutex. Credential save/erase uses a separate persistence
-mutex so logout cannot be undone by a late QR save. The audio worker is created
-lazily on the first playback and runs from a PSRAM stack through the
+share the transport mutex. A separate mutex serializes credential changes.
+For each runtime save or erase the caller starts a short-lived NVS task with
+a 4 KiB internal stack, waits for completion and reclaims the task before
+releasing the mutex. A save checks the login session before and after writing
+and removes a credential invalidated during the write. Factory reset before
+initialization erases the key directly. The audio worker starts on first
+playback and uses the
 `audio_service` exclusive playback lease. Cookie state has its own mutex, while
 clearing waits for the active HTTP transfer to finish.
 
@@ -138,12 +144,13 @@ changes. A broken stream or premature EOF leaves the current queue item in
 the error state for explicit retry. Transport errors preserve the credential.
 Phone sharing uses device-verified HTTPS to a DNS name on port 443.
 
-`music_stream.c` reads the CDN stream, uses `esp_audio_simple_dec` for
-MP3/FLAC, maps the decoded sample rate/channel/bit depth to the BSP format
+`music_stream.c` selects MP3 or FLAC from the URL path, ignoring the query
+and fragment. It decodes with `esp_audio_simple_dec`, maps the decoded
+sample rate/channel/bit depth to the BSP format
 table, and writes PCM through `audio_service_write_leased()`. Partial PCM
 writes are completed with bounded retries; a repeated write failure is reported
 as a playback error instead of silently dropping audio. When the BSP has no
-24-bit clock pair for the decoded rate, PCM is converted to 16-bit before the
+24-bit clock pair for the decoded rate, PCM is converted in place to 16-bit before the
 write. Pause releases the exclusive audio lease and closes the codec so other
 audio consumers can use the device; resume reconfigures the saved PCM format and
 acquires the lease again. Audio decoding and network reads run on the dedicated
@@ -163,6 +170,8 @@ quality (128 kbps) so first playback starts faster on constrained networks.
 The pure QQ login protocol parsers, credential syntax checks, the
 reference-counted snapshot allocator, the queue removal transition table, and
 the queue window/page/removal mapping helpers have standalone host tests.
+Tests also cover cancellation during a save, NVS task creation failures and
+cleanup, signed FLAC URLs and in-place PCM conversion.
 Queue view tests also cover filtering across pages, short responses, fetch
 errors, and the request limit. The simulator exercises login, session expiry,
 late-page cleanup and the UI states

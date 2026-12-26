@@ -7,6 +7,7 @@
 
 #include "ble_gatt_registry.h"
 #include "ble_link_gatt.h"
+#include "esp_attr.h"
 
 void ble_nimble_gatt_handle_registered(
     struct ble_gatt_register_ctxt *context, void *arg)
@@ -30,13 +31,14 @@ void ble_nimble_gatt_handle_registered(
 
 esp_err_t ble_nimble_gatt_database_register(ble_gatt_access_fn *access)
 {
-    static struct ble_gatt_svc_def services[
+    /* The host retains these descriptions for the lifetime of the database. */
+    static EXT_RAM_BSS_ATTR struct ble_gatt_svc_def services[
             BLE_GATT_REGISTRY_MAX_SERVICES + 1];
-    static struct ble_gatt_chr_def characteristics[
+    static EXT_RAM_BSS_ATTR struct ble_gatt_chr_def characteristics[
             BLE_GATT_REGISTRY_MAX_CHARACTERISTICS +
             BLE_GATT_REGISTRY_MAX_SERVICES];
-    static ble_uuid128_t service_uuids[BLE_GATT_REGISTRY_MAX_SERVICES];
-    static ble_uuid128_t characteristic_uuids[
+    static EXT_RAM_BSS_ATTR ble_uuid128_t service_uuids[BLE_GATT_REGISTRY_MAX_SERVICES];
+    static EXT_RAM_BSS_ATTR ble_uuid128_t characteristic_uuids[
         BLE_GATT_REGISTRY_MAX_CHARACTERISTICS];
     size_t service_count = 0U;
     size_t characteristic_cursor = 0U;

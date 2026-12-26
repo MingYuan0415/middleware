@@ -501,16 +501,25 @@ esp_err_t ble_stream_read_exact(device_stream_t *stream, uint8_t *bytes, size_t 
     return ESP_OK;
 }
 
-static bool _stream_start_worker(device_stream_t *stream)
+static bool _stream_start_task(void (*entry)(void *), const char *name, uint32_t stack,
+                               void *arg)
 {
 #if STREAM_EXTERNAL_STACK
-    return xTaskCreatePinnedToCoreWithCaps(_stream_worker, "stream_session", STREAM_WORKER_STACK,
-                                           stream, STREAM_PRIORITY, NULL, CONFIG_MAIN_PROJECT_TASK_CORE_ID,
+    return xTaskCreatePinnedToCoreWithCaps(entry, name, stack, arg, STREAM_PRIORITY, NULL,
+                                           CONFIG_MAIN_PROJECT_TASK_CORE_ID,
                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS;
 #else
-    return xTaskCreatePinnedToCore(_stream_worker, "stream_session", STREAM_WORKER_STACK,
-                                   stream, STREAM_PRIORITY, NULL,
+    return xTaskCreatePinnedToCore(entry, name, stack, arg, STREAM_PRIORITY, NULL,
                                    CONFIG_MAIN_PROJECT_TASK_CORE_ID) == pdPASS;
+#endif
+}
+
+static void _stream_exit_task(void)
+{
+#if STREAM_EXTERNAL_STACK
+    vTaskDeleteWithCaps(NULL);
+#else
+    vTaskDelete(NULL);
 #endif
 }
 
@@ -541,7 +550,7 @@ static uint8_t _stream_admit(device_stream_t *stream)
     {
         return STREAM_OPEN_DENIED;
     }
-    if (!_stream_start_worker(stream))
+    if (!_stream_start_task(_stream_worker, "stream_session", STREAM_WORKER_STACK, stream))
     {
         return STREAM_OPEN_BUSY;
     }
@@ -685,11 +694,7 @@ static void _stream_worker(void *arg)
               stats.internal_free, stats.psram_free);
     }
 #endif
-#if STREAM_EXTERNAL_STACK
-    vTaskDeleteWithCaps(NULL);
-#else
-    vTaskDelete(NULL);
-#endif
+    _stream_exit_task();
 }
 
 /* Keep blocking NPL queue submission off the host and outside the stream
@@ -704,7 +709,7 @@ static void _stream_io(void *arg)
         {
             s_io_running = false;
             _stream_unlock();
-            vTaskDelete(NULL);
+            _stream_exit_task();
             return;
         }
         TickType_t delay = pdMS_TO_TICKS(s_retry ? 2U : 1000U);
@@ -728,9 +733,7 @@ static bool _stream_start_io(void)
 {
     if (!s_io_running)
     {
-        s_io_running = xTaskCreatePinnedToCore(_stream_io, "stream_io", STREAM_IO_STACK,
-                                               NULL, STREAM_PRIORITY, NULL,
-                                               CONFIG_MAIN_PROJECT_TASK_CORE_ID) == pdPASS;
+        s_io_running = _stream_start_task(_stream_io, "stream_io", STREAM_IO_STACK, NULL);
     }
     return s_io_running;
 }

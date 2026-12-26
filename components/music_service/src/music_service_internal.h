@@ -156,7 +156,6 @@ typedef struct music_service_runtime
     music_image_t *login_qr;
     music_image_t *image[MUSIC_IMAGE_CACHE_SLOTS];
     music_credential_blob_t credential;
-    music_credential_blob_t login_credential;
     music_credential_state_t credential_state;
     bool profile_loaded;
     bool profile_requested;
@@ -193,6 +192,16 @@ typedef struct music_service_runtime
 
 extern music_service_runtime_t s_music;
 
+/* After signalling completion, leave the stack to the owner. WithCaps
+ * self-deletion would need another internal stack at shutdown. */
+static inline void _music_service_task_park(void)
+{
+    for (;;)
+    {
+        vTaskDelay(portMAX_DELAY);
+    }
+}
+
 esp_err_t music_service_lock(void);
 void music_service_unlock(void);
 void music_service_publish(uint32_t sub_type, uint32_t token);
@@ -219,12 +228,13 @@ void music_service_stream_finished(uint32_t play_generation);
 void music_service_stream_failed(music_service_failure_t failure,
                                  uint32_t play_generation);
 
-/* music_catalog.c / music_auth.c */
+/* music_persistence.c */
 esp_err_t music_net_load_credential(music_credential_blob_t *credential);
-esp_err_t music_net_save_credential(const music_credential_blob_t *credential);
 esp_err_t music_net_erase_credential(void);
 esp_err_t music_net_save_credential_if_current(
     const music_credential_blob_t *credential, uint32_t login_session);
+
+/* music_catalog.c / music_auth.c */
 esp_err_t music_net_check_session(const char *musicid, const char *musickey);
 esp_err_t music_net_login_begin(music_login_type_t type, uint32_t session);
 esp_err_t music_net_login_poll(music_login_type_t type,
@@ -251,8 +261,6 @@ esp_err_t music_net_fetch_song_url(uint32_t credential_generation,
                                    char *url, size_t url_size,
                                    music_quality_t *actual_quality);
 
-esp_err_t music_service_credential_lock(void);
-void music_service_credential_unlock(void);
 bool music_service_login_session_current(uint32_t login_session);
 esp_err_t music_stream_init(uint32_t priority);
 #if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS

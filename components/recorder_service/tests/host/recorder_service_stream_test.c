@@ -62,6 +62,8 @@ BaseType_t __wrap_xTaskCreatePinnedToCoreWithCaps(
     void *context, UBaseType_t priority, TaskHandle_t *task,
     BaseType_t core, UBaseType_t caps)
 {
+    assert(caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    assert(depth == (strcmp(name, "recorder_cmd") == 0 ? RECORDER_COMMAND_STACK : 4096U));
     if (atomic_exchange(&s_fail_create, false)) return pdFAIL;
     const BaseType_t result = __real_xTaskCreatePinnedToCoreWithCaps(
                                   entry, name, depth, context, priority, task, core, caps);
@@ -176,7 +178,7 @@ static recorder_service_snapshot_t _command(void)
 
 static void _reaped(size_t owner_count)
 {
-    WAIT_UNTIL(host_caps_task_count() == s_base_caps);
+    WAIT_UNTIL(host_caps_task_count() == s_base_caps + 1U);
     assert(host_caps_task_owner_delete_count() == owner_count + 1U);
     assert(host_dynamic_task_count() == s_base_tasks + 1U);
     assert(host_caps_task_wrong_delete_count() == s_base_wrong);
@@ -208,7 +210,7 @@ static void _start_record(void)
     assert(_command().last_error == ESP_OK);
     _io_entered(1U);
     assert(_snapshot().state == RECORDER_SERVICE_RECORDING);
-    assert(host_caps_task_count() == s_base_caps + 1U);
+    assert(host_caps_task_count() == s_base_caps + 2U);
     assert(fake_sd_leases(SD_STORAGE_SERVICE_USAGE_SESSION) == 1U);
     sd_storage_service_usage_t denied = {0};
     assert(sd_storage_service_usage_acquire(SD_STORAGE_SERVICE_USAGE_MAINTENANCE,
@@ -316,7 +318,7 @@ static void _quick_restart(const recorder_service_target_t *target, bool next_pl
     assert(_command().last_error == ESP_OK);
     _io_entered(1U);
     assert(host_caps_task_owner_delete_count() == owners + 1U);
-    assert(host_caps_task_count() == s_base_caps + 1U);
+    assert(host_caps_task_count() == s_base_caps + 2U);
     _stop_blocked(false);
     _reaped(owners + 1U);
     assert(!recorder_service_is_busy());
@@ -371,7 +373,7 @@ static void _creation_failures(const recorder_service_target_t *target)
     assert(_command().last_error == ESP_ERR_NO_MEM);
     assert(_snapshot().state == RECORDER_SERVICE_ERROR);
     assert(!_running());
-    assert(host_caps_task_count() == s_base_caps);
+    assert(host_caps_task_count() == s_base_caps + 1U);
     assert(host_caps_task_owner_delete_count() == owners);
     assert(_open_files() == descriptors);
     assert(fake_sd_leases(SD_STORAGE_SERVICE_USAGE_SESSION) == 0U);
@@ -764,6 +766,7 @@ static void _release_failure_recovery(const recorder_service_config_t *config)
     assert(fake_audio_active_lease().generation == retained.generation);
     assert(recorder_service_deinit() == ESP_FAIL);
     assert(s_recorder.command_queue == NULL && s_initialized);
+    assert(host_caps_task_count() == s_base_caps);
     assert(fake_audio_active_lease().generation == retained.generation);
     assert(recorder_service_deinit() == ESP_FAIL);
     s_fake_audio_stop_error = ESP_OK;
@@ -788,7 +791,12 @@ int main(void)
         .directory = "Recordings", .max_duration_seconds = 10U,
         .minimum_free_bytes = 0U,
     };
+    atomic_store(&s_fail_create, true);
+    assert(recorder_service_init(&config) == ESP_ERR_NO_MEM);
+    assert(s_recorder.command_queue == NULL && !s_initialized);
+    assert(host_dynamic_task_count() == s_base_tasks);
     assert(recorder_service_init(&config) == ESP_OK);
+    assert(host_caps_task_count() == s_base_caps + 1U);
     recorder_service_target_t target = _record_stop();
     const unsigned descriptors = _open_files();
     _play_eof(&target, false);
@@ -829,7 +837,7 @@ int main(void)
     _stop_blocked(true);
     WAIT_UNTIL(host_dynamic_task_count() == s_base_tasks);
     assert(host_caps_task_count() == s_base_caps);
-    assert(host_caps_task_owner_delete_count() == owners + 1U);
+    assert(host_caps_task_owner_delete_count() == owners + 2U);
     assert(host_caps_task_wrong_delete_count() == s_base_wrong);
     assert(host_caps_task_self_delete_count() == s_base_self);
     assert(fake_sd_leases(SD_STORAGE_SERVICE_USAGE_SESSION) == 0U);

@@ -2,6 +2,7 @@
 #include "mt_log.h"
 
 #include "music_service_internal.h"
+#include "music_stream_format.h"
 
 #include "audio_service.h"
 #include "esp_crt_bundle.h"
@@ -25,7 +26,6 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <strings.h>
 
 #define MUSIC_STREAM_QUEUE_DEPTH 4U
 #define MUSIC_STREAM_MAX_REDIRECTS 8U
@@ -66,22 +66,6 @@ typedef struct music_stream_runtime
 } music_stream_runtime_t;
 
 static music_stream_runtime_t s_stream;
-
-static esp_audio_simple_dec_type_t _decoder_type(const char *url)
-{
-    if (url == NULL)
-    {
-        return ESP_AUDIO_SIMPLE_DEC_TYPE_MP3;
-    }
-    const char *query = strchr(url, '?');
-    const size_t length = query == NULL ? strlen(url) :
-                          (size_t)(query - url);
-    if (length >= 5U && strcasecmp(url + length - 5U, ".flac") == 0)
-    {
-        return ESP_AUDIO_SIMPLE_DEC_TYPE_FLAC;
-    }
-    return ESP_AUDIO_SIMPLE_DEC_TYPE_MP3;
-}
 
 static void _stream_set_status(music_playback_state_t state,
                                music_service_failure_t failure)
@@ -174,24 +158,20 @@ static esp_err_t _stream_open_audio(uint32_t sample_rate, uint8_t bits,
         .mclk_multiple = bits == 24U ? 384U : 256U,
     };
     esp_err_t result = audio_service_configure(&config);
-    if (result != ESP_OK)
+    if (result == ESP_OK)
     {
-        LOG_E("audio configure failed: %s", esp_err_to_name(result));
-        (void)xSemaphoreGive(s_stream.audio_lock);
-        return result;
+        result = audio_service_acquire(AUDIO_SERVICE_SESSION_PLAYBACK, &s_stream.lease);
+        if (result == ESP_OK)
+        {
+            s_stream.lease_held = true;
+        }
+        else
+        {
+            (void)audio_service_configure(&s_stream.default_audio);
+        }
     }
-    result = audio_service_acquire(AUDIO_SERVICE_SESSION_PLAYBACK,
-                                   &s_stream.lease);
-    if (result != ESP_OK)
-    {
-        LOG_E("audio acquire failed: %s", esp_err_to_name(result));
-        (void)audio_service_configure(&s_stream.default_audio);
-        (void)xSemaphoreGive(s_stream.audio_lock);
-        return result;
-    }
-    s_stream.lease_held = true;
     (void)xSemaphoreGive(s_stream.audio_lock);
-    return ESP_OK;
+    return result;
 }
 
 /* Called with audio_lock held. The BSP default is restored after every
@@ -251,33 +231,6 @@ static esp_err_t _stream_pause_audio(void)
     return result;
 }
 
-static size_t _pcm24_to_pcm16(const uint8_t *source, size_t source_bytes,
-                              uint8_t *destination, size_t destination_size)
-{
-    if (source == NULL || destination == NULL ||
-            (source_bytes % 3U) != 0U)
-    {
-        return 0U;
-    }
-    const size_t samples = source_bytes / 3U;
-    const size_t needed = samples * 2U;
-    if (needed > destination_size)
-    {
-        return 0U;
-    }
-    for (size_t index = 0U; index < samples; ++index)
-    {
-        const uint32_t raw = (uint32_t)source[index * 3U] |
-                             ((uint32_t)source[index * 3U + 1U] << 8U) |
-                             ((uint32_t)source[index * 3U + 2U] << 16U);
-        const int32_t sign_extended = (int32_t)(raw << 8U) >> 8U;
-        const int16_t converted = (int16_t)(sign_extended >> 8);
-        destination[index * 2U] = (uint8_t)(converted & 0xFF);
-        destination[index * 2U + 1U] = (uint8_t)((converted >> 8) & 0xFF);
-    }
-    return needed;
-}
-
 /* esp_http_client_open/fetch_headers leave redirect handling to the caller. */
 static esp_err_t _stream_open(esp_http_client_handle_t client)
 {
@@ -335,10 +288,8 @@ static void _stream_play_url(const char *url, uint32_t duration_ms,
     uint64_t played_bytes = 0U;
     uint32_t sample_rate = 44100U;
     uint8_t channels = 2U;
-    uint8_t bits = 16U;
     uint8_t source_bits = 16U;
     bool convert_24_to_16 = false;
-    uint8_t *pcm16 = NULL;
 
     _stream_set_status(MUSIC_PLAYBACK_BUFFERING,
                        MUSIC_SERVICE_FAILURE_NONE);
@@ -346,6 +297,7 @@ static void _stream_play_url(const char *url, uint32_t duration_ms,
             xSemaphoreTake(s_stream.lock, portMAX_DELAY) == pdTRUE)
     {
         s_stream.status.duration_ms = duration_ms;
+        s_stream.status.position_ms = 0U;
         s_stream.status.generation = generation;
         (void)xSemaphoreGive(s_stream.lock);
     }
@@ -382,12 +334,14 @@ static void _stream_play_url(const char *url, uint32_t duration_ms,
         goto cleanup;
     }
     transfer = _stream_open(client);
+    if (atomic_load_explicit(&s_stream.stop, memory_order_acquire))
+    {
+        goto cleanup;
+    }
     if (transfer != ESP_OK)
     {
-        if (!atomic_load_explicit(&s_stream.stop, memory_order_acquire))
-        {
-            LOG_W("playback open failed err=%d", (int)transfer);
-        }
+        LOG_W("playback open failed err=%d route=%u generation=%lu",
+              (int)transfer, (unsigned)request.path.route, (unsigned long)request.path.generation);
         _stream_set_status(MUSIC_PLAYBACK_ERROR,
                            MUSIC_SERVICE_FAILURE_NETWORK);
         failure_reason = MUSIC_SERVICE_FAILURE_NETWORK;
@@ -408,16 +362,20 @@ static void _stream_play_url(const char *url, uint32_t duration_ms,
     }
 
     network_request_connected(&request);
+    const esp_audio_simple_dec_type_t type = _music_stream_is_flac(url) ?
+        ESP_AUDIO_SIMPLE_DEC_TYPE_FLAC : ESP_AUDIO_SIMPLE_DEC_TYPE_MP3;
     esp_audio_simple_dec_cfg_t decoder_config =
     {
-        .dec_type = _decoder_type(url),
-        .dec_cfg = NULL,
-        .cfg_size = 0,
-        .use_frame_dec = false,
+        .dec_type = type,
     };
-    if (esp_audio_simple_dec_open(&decoder_config, &decoder) !=
-            ESP_AUDIO_ERR_OK)
+    const esp_audio_err_t open_result = esp_audio_simple_dec_open(&decoder_config, &decoder);
+    if (open_result != ESP_AUDIO_ERR_OK)
     {
+        LOG_E("decoder open failed err=%d type=%d internal=%u dma_block=%u psram=%u",
+              (int)open_result, (int)decoder_config.dec_type,
+              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
         _stream_set_status(MUSIC_PLAYBACK_ERROR,
                            MUSIC_SERVICE_FAILURE_DECODE);
         failure_reason = MUSIC_SERVICE_FAILURE_DECODE;
@@ -470,26 +428,28 @@ static void _stream_play_url(const char *url, uint32_t duration_ms,
 #endif
         const int read_length = esp_http_client_read(client, (char *)input,
             MUSIC_STREAM_READ_BYTES);
+        if (atomic_load_explicit(&s_stream.stop, memory_order_acquire))
+        {
+            break;
+        }
 #if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
         const uint32_t elapsed_ms = (esp_timer_get_time() - read_started) / 1000;
         if (elapsed_ms > longest_read_ms)
         {
             longest_read_ms = elapsed_ms;
         }
-        if (generation == 0U)
-        {
-            const size_t heap = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-            const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-            min_heap = heap < min_heap ? heap : min_heap;
-            min_dma_block = largest < min_dma_block ? largest : min_dma_block;
-        }
+        const size_t heap = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        min_heap = heap < min_heap ? heap : min_heap;
+        min_dma_block = largest < min_dma_block ? largest : min_dma_block;
 #endif
         if (read_length < 0 || (read_length == 0 &&
                                 !esp_http_client_is_complete_data_received(client)))
         {
             transfer = read_length < 0 ? ESP_ERR_HTTP_CONNECTION_CLOSED :
                        ESP_ERR_HTTP_INCOMPLETE_DATA;
-            LOG_E("HTTP read failed: %d", read_length);
+            LOG_E("HTTP read failed: %d route=%u generation=%lu", read_length,
+                  (unsigned)request.path.route, (unsigned long)request.path.generation);
             _stream_set_status(MUSIC_PLAYBACK_ERROR,
                                MUSIC_SERVICE_FAILURE_NETWORK);
             failure_reason = MUSIC_SERVICE_FAILURE_NETWORK;
@@ -588,41 +548,28 @@ static void _stream_play_url(const char *url, uint32_t duration_ms,
                     {
                         sample_rate = info.sample_rate;
                         channels = info.channel == 0U ? 2U : info.channel;
-                        bits = info.bits_per_sample == 0U ? 16U :
-                               info.bits_per_sample;
+                        source_bits = info.bits_per_sample == 0U ? 16U :
+                                      info.bits_per_sample;
                     }
-                    source_bits = bits;
+                    convert_24_to_16 = false;
                     esp_err_t audio_result = _stream_open_audio(
-                                                 sample_rate, bits, channels);
-                    if (audio_result != ESP_OK &&
-                            atomic_load_explicit(&s_stream.pause,
-                                                 memory_order_acquire))
+                                                 sample_rate, source_bits, channels);
+                    if (audio_result != ESP_OK && source_bits == 24U)
                     {
-                        break;
-                    }
-                    if (audio_result != ESP_OK && bits == 24U)
-                    {
-                        /* The BSP has no 24-bit clock pair for some common
-                         * sample rates. Decode is still 24-bit; convert the
-                         * PCM to 16-bit rather than reporting the misleading
-                         * AUDIO_BUSY error. */
+                        /* Some sample rates have only a 16-bit BSP clock pair. */
                         audio_result = _stream_open_audio(sample_rate, 16U,
                                                           channels);
-                        if (audio_result == ESP_OK)
-                        {
-                            bits = 16U;
-                            convert_24_to_16 = true;
-                            pcm16 = heap_caps_malloc(
-                                        (MUSIC_STREAM_PCM_MAX_BYTES / 3U) * 2U,
-                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-                            if (pcm16 == NULL)
-                            {
-                                audio_result = ESP_ERR_NO_MEM;
-                            }
-                        }
+                        convert_24_to_16 = audio_result == ESP_OK;
                     }
                     if (audio_result != ESP_OK)
                     {
+                        if (atomic_load_explicit(&s_stream.pause, memory_order_acquire))
+                        {
+                            break;
+                        }
+                        LOG_E("audio open failed rate=%lu source_bits=%u channels=%u err=%s",
+                              (unsigned long)sample_rate, source_bits, channels,
+                              esp_err_to_name(audio_result));
                         _stream_set_status(MUSIC_PLAYBACK_ERROR,
                                            MUSIC_SERVICE_FAILURE_AUDIO_BUSY);
                         failure_reason = MUSIC_SERVICE_FAILURE_AUDIO_BUSY;
@@ -638,16 +585,11 @@ static void _stream_play_url(const char *url, uint32_t duration_ms,
                 size_t chunk_written = 0U;
                 uint32_t write_retries = 0U;
                 esp_err_t write_result = ESP_OK;
-                const uint8_t *write_data = output.buffer;
                 size_t write_size = output.decoded_size;
                 if (convert_24_to_16)
                 {
-                    const size_t converted = _pcm24_to_pcm16(
-                                                 output.buffer,
-                                                 output.decoded_size, pcm16,
-                                                 (MUSIC_STREAM_PCM_MAX_BYTES /
-                                                  3U) * 2U);
-                    if (converted == 0U)
+                    write_size = _music_stream_pcm24_to_pcm16(output.buffer, write_size);
+                    if (write_size == 0U)
                     {
                         _stream_set_status(MUSIC_PLAYBACK_ERROR,
                                            MUSIC_SERVICE_FAILURE_DECODE);
@@ -656,15 +598,13 @@ static void _stream_play_url(const char *url, uint32_t duration_ms,
                         fatal = true;
                         break;
                     }
-                    write_data = pcm16;
-                    write_size = converted;
                 }
                 while (offset < write_size)
                 {
                     size_t written = 0U;
                     write_result = audio_service_write_leased(
                                        s_stream.lease,
-                                       (uint8_t *)write_data + offset,
+                                       output.buffer + offset,
                                        write_size - offset,
                                        &written, 1000U);
                     chunk_written += written;
@@ -787,10 +727,6 @@ cleanup:
     {
         heap_caps_free(pcm);
     }
-    if (pcm16 != NULL)
-    {
-        heap_caps_free(pcm16);
-    }
     if (client != NULL)
     {
         _stream_clear_http_client(request.http);
@@ -817,6 +753,12 @@ cleanup:
               (unsigned long)longest_read_ms, (unsigned)failure_reason,
               (unsigned)uxTaskGetStackHighWaterMark(NULL), (unsigned)min_heap, (unsigned)min_dma_block);
         return;
+    }
+    if (min_heap != SIZE_MAX)
+    {
+        LOG_I("playback generation=%lu min_heap=%u dma_block=%u max_read_ms=%lu",
+              (unsigned long)generation, (unsigned)min_heap, (unsigned)min_dma_block,
+              (unsigned long)longest_read_ms);
     }
 #endif
     if (natural_end)
@@ -906,7 +848,7 @@ static void _stream_task(void *argument)
         }
     }
     atomic_store_explicit(&s_stream.exited, true, memory_order_release);
-    vTaskDeleteWithCaps(NULL);
+    _music_service_task_park();
 }
 
 static esp_err_t _stream_register_decoders(void)
@@ -1024,8 +966,7 @@ esp_err_t music_stream_deinit(void)
                                  MUSIC_STREAM_EVENT_STATE_CHANGED);
     }
     _stream_abort_http();
-    music_stream_command_t wake;
-    memset(&wake, 0, sizeof(wake));
+    static const music_stream_command_t wake = {0};
     (void)xQueueSend(s_stream.queue, &wake, pdMS_TO_TICKS(100U));
     for (uint32_t wait = 0U; wait < 100U; ++wait)
     {
@@ -1063,6 +1004,8 @@ esp_err_t music_stream_deinit(void)
             return result;
         }
     }
+    vTaskDeleteWithCaps(s_stream.task);
+    s_stream.task = NULL;
     if (s_stream.queue != NULL)
     {
         vQueueDeleteWithCaps(s_stream.queue);

@@ -12,6 +12,7 @@
 #include "esp_transport.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "lwip/sockets.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/x509_crt.h"
@@ -244,8 +245,12 @@ static int _network_http_connect_async(esp_transport_handle_t transport, const c
             goto exit;
         }
     }
-    int result = mbedtls_ssl_handshake(&tls->ssl);
-    if (_network_http_would_block(result))
+    /* Give the async caller a scheduling point between CPU-heavy TLS steps
+     * when a background request shares the BLE core with music playback. */
+    const int result = tls->async ? mbedtls_ssl_handshake_step(&tls->ssl) :
+                       mbedtls_ssl_handshake(&tls->ssl);
+    if (_network_http_would_block(result) ||
+            (result == 0 && !mbedtls_ssl_is_handshake_over(&tls->ssl)))
     {
         if (tls->async && esp_timer_get_time() < tls->deadline_us)
         {
@@ -277,7 +282,27 @@ exit:
 static int _network_http_connect(esp_transport_handle_t transport, const char *host,
                                  int port, int timeout_ms)
 {
-    return _network_http_connect_async(transport, host, port, timeout_ms) == 1 ? 0 : -1;
+    network_http_t *http = esp_transport_get_context_data(transport);
+    phone_tls_t *tls = http->tls;
+    /* The phone may still be draining the previous socket after a redirect
+     * or track change. Retry only a refused CONNECT, within the original
+     * request deadline, before sending any HTTP data. */
+    for (uint32_t delay_ms = 50U; ; delay_ms *= 2U)
+    {
+        if (_network_http_connect_async(transport, host, port, timeout_ms) == 1)
+        {
+            return 0;
+        }
+        if (tls->error != ESP_ERR_NOT_FINISHED || delay_ms > 400U ||
+                _network_http_remaining(tls) <= delay_ms)
+        {
+            return -1;
+        }
+#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
+        LOG_I("phone CONNECT busy, retry in %u ms", (unsigned)delay_ms);
+#endif
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
+    }
 }
 
 static int _network_http_read(esp_transport_handle_t transport, char *data, int size, int timeout_ms)

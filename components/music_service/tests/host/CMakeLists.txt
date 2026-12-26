@@ -10,6 +10,8 @@ set_property(CACHE MUSIC_SERVICE_SANITIZER PROPERTY STRINGS none address thread)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS ON)
+set(MUSIC_SIM_DIR ${CMAKE_CURRENT_LIST_DIR}/../../../../../../sim)
+find_package(Threads REQUIRED)
 
 function(configure_music_host_target target)
     target_compile_options(${target} PRIVATE
@@ -53,16 +55,22 @@ add_test(NAME music_login_protocol_test COMMAND music_login_protocol_test)
 add_executable(music_persistence_test
     music_persistence_test.c
     ../../src/music_persistence.c
+    ${MUSIC_SIM_DIR}/ports/sim_freertos.c
 )
 target_include_directories(music_persistence_test PRIVATE
     ../../include
     ../../src
     ../../../event_bus/include
     ../../../nv_storage/include
-    ${CMAKE_CURRENT_LIST_DIR}/../../../../../../sim/stubs/include
+    ${MUSIC_SIM_DIR}/stubs/include
 )
+target_link_libraries(music_persistence_test PRIVATE Threads::Threads)
+target_link_options(music_persistence_test PRIVATE
+    -Wl,--wrap=xTaskCreatePinnedToCoreWithCaps
+    -Wl,--wrap=xSemaphoreCreateBinary)
 configure_music_host_target(music_persistence_test)
 add_test(NAME music_persistence_test COMMAND music_persistence_test)
+set_tests_properties(music_persistence_test PROPERTIES TIMEOUT 10)
 
 add_executable(music_service_cache_test
     music_service_cache_test.c
@@ -156,8 +164,6 @@ target_include_directories(music_profile_test PRIVATE
 configure_music_host_target(music_profile_test)
 add_test(NAME music_profile_test COMMAND music_profile_test)
 
-set(MUSIC_SIM_DIR ${CMAKE_CURRENT_LIST_DIR}/../../../../../../sim)
-find_package(Threads REQUIRED)
 add_executable(music_song_url_test
     music_song_url_test.c
     ../../src/music_catalog.c

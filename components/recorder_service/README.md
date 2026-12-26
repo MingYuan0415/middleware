@@ -79,12 +79,11 @@ entries themselves are rejected.
 
 - Singleton; commands go through a bounded queue to a pinned worker task, and
   recording and playback share one stream task.
-  The device stream task's 4096-byte stack is explicitly allocated with
-  `SPIRAM | 8BIT` and does not fall back to internal RAM; the shared 512-byte
+  On the device the 4096-byte stream stack and 6144-byte command stack
+  both use `SPIRAM | 8BIT`. The shared 512-byte
   PCM buffer lives in internal RAM and holds one 8 ms block, because a PSRAM
   access during a flash-cache-off window would stall the worker past the 90 ms
-  I2S ring. The TCB, queues, locks, and the 6144-byte command stack remain
-  internal.
+  I2S ring. The TCBs, queues and locks use internal RAM.
   The stream task is pinned to core 1 at priority 7, above the LVGL worker at 6;
   otherwise every redraw preempts it and the I2S driver overwrites the oldest
   descriptor, losing a whole 15 ms block per late read.
@@ -220,7 +219,8 @@ entries themselves are rejected.
   STOP and SHUTDOWN are sent in FIFO order; an enqueue failure can be retried,
   and after SHUTDOWN has been sent successfully a timeout retry only waits for
   exit and no longer appends commands to a queue nobody consumes.
-  After the command task exits it deletes the queue and clears the pointer; a
+  After the command task signals completion, deinit reclaims the task
+  with `vTaskDeleteWithCaps`, deletes the queue and clears its pointer. A
   later audio release failure still lets the next deinit retry the remaining
   cleanup directly without touching an empty queue. After a successful deinit,
   init, recording, and playback work again.
@@ -281,13 +281,7 @@ direction); keeping the index in PSRAM preserves that internal DMA headroom.
 
 ### Device Verification Scope
 
-On-device checks confirmed a long recording after a weather HTTPS update, file
-browsing, pause/resume, stop, and playback to its natural end, including
-continuous recording with Wi-Fi/BLE enabled. The stream stack and PCM were in
-PSRAM while the command stack remained in internal RAM; every observed stream
-task was reclaimed, and no LCD DMA allocation or display submit failure
-occurred.
-
-These results support the current resource placement scheme, but they do not
-guarantee internal heap headroom for all wireless loads and do not replace cold
-boot, standby/wake, or filesystem power-loss verification.
+Device checks cover recording during wireless traffic, file browsing,
+pause/resume, stop and playback to natural EOF. Check both worker stack
+watermarks, task reclamation, LCD DMA allocation and display submission.
+Cold boot, standby/wake and filesystem power loss require separate checks.

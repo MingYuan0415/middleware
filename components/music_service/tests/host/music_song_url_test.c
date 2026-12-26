@@ -1,5 +1,6 @@
 #include "music_http.h"
 #include "music_service_internal.h"
+#include "music_stream_format.h"
 #include "network_http_fake.h"
 #include "network_request.h"
 #include "time_service.h"
@@ -205,8 +206,31 @@ static void test_url_capacity(void)
     assert(_fetch(url, sizeof(url)) == ESP_ERR_INVALID_SIZE && !url[0]);
 }
 
+static void test_stream_format(void)
+{
+    assert(_music_stream_is_flac("https://cdn.example/track.flac"));
+    assert(_music_stream_is_flac("https://cdn.example/track.FlAc?sign=a#start"));
+    assert(_music_stream_is_flac("track.FLAC#fragment"));
+    assert(!_music_stream_is_flac("track.flac.mp3?name=other.flac"));
+    assert(!_music_stream_is_flac("a"));
+
+    uint8_t samples[] =
+    {
+        0x00, 0x00, 0x80, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00,
+        0xAB, 0x34, 0x12, 0xFF, 0xFF, 0x7F,
+    };
+    const uint8_t expected[] =
+    {
+        0x00, 0x80, 0xFF, 0xFF, 0x00, 0x00, 0x34, 0x12, 0xFF, 0x7F,
+    };
+    assert(_music_stream_pcm24_to_pcm16(samples, sizeof(samples) - 1U) == 0U);
+    assert(_music_stream_pcm24_to_pcm16(samples, sizeof(samples)) == sizeof(expected));
+    assert(memcmp(samples, expected, sizeof(expected)) == 0);
+}
+
 int main(void)
 {
+    test_stream_format();
     test_playback_routes();
     test_relative_urls();
     test_absolute_and_wifi_urls();

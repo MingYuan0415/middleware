@@ -194,10 +194,11 @@ A new file session during retirement receives BUSY.
 NimBLE callbacks own channel buffers and credits. The private pool has two
 mbufs per configured channel, one for RX and one for a stalled TX. Each
 accepted channel allocates a 24-slot receive queue in PSRAM. A successful
-OPEN starts a worker with a 10 KiB stack. The runtime places session
-stacks in PSRAM when both `CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM` and
+OPEN starts a worker with a 10 KiB stack. Session stacks and the shared
+3 KiB I/O stack use PSRAM when both `CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM` and
 `CONFIG_SPIRAM_XIP_FROM_PSRAM` are enabled. Other builds use internal stacks.
-The shared I/O task uses a 3 KiB internal stack.
+The GATT service and characteristic descriptions, UUIDs and Device Link
+command work slots use external BSS on the reference targets.
 
 The local CoC MPS is 247 bytes. The outbound
 SDU payload limit is the minimum of 245 bytes, the peer MTU and the peer MPS

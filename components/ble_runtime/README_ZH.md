@@ -160,8 +160,8 @@ NimBLE 回调管理通道缓冲区和信用额度。私有内存池按配置为�
 分别用于接收和暂停中的发送。每条已接纳的通道在 PSRAM 中分配 24 个接收槽。
 OPEN 成功后启动栈大小为 10 KiB 的工作任务。当同时启用
 `CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM` 和 `CONFIG_SPIRAM_XIP_FROM_PSRAM`
-时，会话任务栈放入 PSRAM。其他构建使用内部栈。
-共享 I/O 任务使用 3 KiB 内部栈。
+时，会话任务栈与共享 I/O 任务的 3 KiB 栈都放入 PSRAM。其他构建使用内部栈。
+参考目标将 GATT 服务和特征定义、UUID 及 Device Link 命令工作槽放入外部 BSS。
 
 本地 CoC MPS 为 247 字节。发送 SDU 的有效载荷上限取 245 字节、对端 MTU 和
 对端 MPS 减去 2 字节三者中的最小值。按请求的链路数据长度，245 字节的有效载荷

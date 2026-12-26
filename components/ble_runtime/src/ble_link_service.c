@@ -4,6 +4,10 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#ifdef ESP_PLATFORM
+    #include "esp_attr.h"
+#endif
+
 #include "ble_link_service.h"
 #include "ble_runtime.h"
 #include "ble_link_session.h"
@@ -32,7 +36,6 @@ typedef struct ble_link_service
     ble_link_v1_owner_ops_t owner_ops;
     void *owner_arg;
     device_link_v1_engine_t engine;
-    ble_link_work_t work[BLE_LINK_SERVICE_WORK_SLOTS];
     ble_link_operation_identity_t tx_identity;
     uint32_t flow_counter;
     uint16_t att_mtu;
@@ -51,6 +54,11 @@ typedef struct ble_link_service
 } ble_link_service_t;
 
 static ble_link_service_t s_service;
+#ifdef ESP_PLATFORM
+    static EXT_RAM_BSS_ATTR ble_link_work_t s_work[BLE_LINK_SERVICE_WORK_SLOTS];
+#else
+    static ble_link_work_t s_work[BLE_LINK_SERVICE_WORK_SLOTS];
+#endif
 static ble_runtime_weather_location_fn_t s_location_handler;
 static bool s_location_busy;
 
@@ -124,10 +132,10 @@ static ble_link_work_t *_ble_link_service_alloc_work(void)
 {
     for (size_t i = 0U; i < BLE_LINK_SERVICE_WORK_SLOTS; ++i)
     {
-        if (!s_service.work[i].used)
+        if (!s_work[i].used)
         {
-            s_service.work[i].used = true;
-            return &s_service.work[i];
+            s_work[i].used = true;
+            return &s_work[i];
         }
     }
     return NULL;
@@ -367,6 +375,7 @@ void ble_link_service_init(ble_link_service_output_t output, void *arg)
     }
     _ble_link_service_lock();
     memset(&s_service, 0, sizeof(s_service));
+    memset(s_work, 0, sizeof(s_work));
     memset(&snapshot, 0, sizeof(snapshot));
     snapshot.state = DEVICE_LINK_V1_WIFI_IDLE;
     snapshot.failure = DEVICE_LINK_V1_WIFI_FAILURE_NONE;

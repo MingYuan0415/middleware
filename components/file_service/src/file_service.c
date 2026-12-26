@@ -17,6 +17,10 @@
 #include "freertos/task.h"
 #include "sd_storage_service.h"
 
+#ifdef ESP_PLATFORM
+    #include "esp_attr.h"
+#endif
+
 #define FILE_SERVICE_QUEUE_DEPTH (FILE_SERVICE_MAX_SESSIONS + 1U)
 #define FILE_SERVICE_TASK_STACK 6144U
 #define FILE_SERVICE_STOP_TIMEOUT_MS 5000U
@@ -89,8 +93,6 @@ static struct
     bool suspended;
     bool stopping;
     uint32_t pending;
-    char mount_path[FILE_SERVICE_PATH_BYTES];
-    char root_path[FILE_SERVICE_PATH_BYTES];
     sd_storage_service_config_t config;
     file_service_space_t space;
     uint32_t space_generation;
@@ -100,6 +102,13 @@ static struct
     QueueHandle_t queue;
     TaskHandle_t task;
 } s_files;
+#ifdef ESP_PLATFORM
+    static EXT_RAM_BSS_ATTR char s_mount_path[FILE_SERVICE_PATH_BYTES];
+    static EXT_RAM_BSS_ATTR char s_root_path[FILE_SERVICE_PATH_BYTES];
+#else
+    static char s_mount_path[FILE_SERVICE_PATH_BYTES];
+    static char s_root_path[FILE_SERVICE_PATH_BYTES];
+#endif
 /* IDs deliberately survive service reinitialization and never encode an epoch. */
 static uint32_t s_next_session;
 static uint32_t s_next_operation;
@@ -314,8 +323,8 @@ static esp_err_t _path(request_slot_t *slot, int *system_error)
 {
     char *path = s_files.pool->work.path;
     int length = slot->relative_path[0] == '\0' ?
-                 snprintf(path, FILE_SERVICE_PATH_BYTES, "%s", s_files.root_path) :
-                 snprintf(path, FILE_SERVICE_PATH_BYTES, "%s/%s", s_files.root_path,
+                 snprintf(path, FILE_SERVICE_PATH_BYTES, "%s", s_root_path) :
+                 snprintf(path, FILE_SERVICE_PATH_BYTES, "%s/%s", s_root_path,
                           slot->relative_path);
     if (length < 0 || (size_t)length >= FILE_SERVICE_PATH_BYTES)
         return ESP_ERR_INVALID_SIZE;
@@ -804,6 +813,8 @@ static void _free_resources(void)
     if (s_files.lock != NULL) vSemaphoreDelete(s_files.lock);
     heap_caps_free(s_files.pool);
     memset(&s_files, 0, sizeof(s_files));
+    memset(s_mount_path, 0, sizeof(s_mount_path));
+    memset(s_root_path, 0, sizeof(s_root_path));
 }
 
 /* Caller holds the state lock. Queue send is a nonblocking pointer copy, not
@@ -840,18 +851,18 @@ esp_err_t file_service_init(const file_service_config_t *config)
         return ESP_ERR_INVALID_ARG;
     if (s_files.initialized) return ESP_ERR_INVALID_STATE;
     memset(&s_files, 0, sizeof(s_files));
-    strcpy(s_files.mount_path, config->mount_path);
-    size_t length = strlen(s_files.mount_path);
-    while (length > 1U && s_files.mount_path[length - 1U] == '/')
-        s_files.mount_path[--length] = '\0';
+    strcpy(s_mount_path, config->mount_path);
+    size_t length = strlen(s_mount_path);
+    while (length > 1U && s_mount_path[length - 1U] == '/')
+        s_mount_path[--length] = '\0';
     const char *relative = config->root_relative_path;
     int count = relative == NULL || relative[0] == '\0' ?
-                snprintf(s_files.root_path, FILE_SERVICE_PATH_BYTES, "%s", s_files.mount_path) :
-                snprintf(s_files.root_path, FILE_SERVICE_PATH_BYTES, "%s/%s", s_files.mount_path, relative);
+                snprintf(s_root_path, FILE_SERVICE_PATH_BYTES, "%s", s_mount_path) :
+                snprintf(s_root_path, FILE_SERVICE_PATH_BYTES, "%s/%s", s_mount_path, relative);
     if (count < 0 || (size_t)count >= FILE_SERVICE_PATH_BYTES) return ESP_ERR_INVALID_SIZE;
     s_files.config = (sd_storage_service_config_t)
     {
-        .mount_path = s_files.mount_path,
+        .mount_path = s_mount_path,
         .max_files = config->max_files > 0 ? config->max_files : 5,
         .allocation_unit_size = config->allocation_unit_size
     };

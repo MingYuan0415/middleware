@@ -8,7 +8,9 @@
 
 Initialize one owner for each request. The I/O worker borrows the ESP handle until `network_http_cleanup`. A second task can call `network_http_cancel` to interrupt I/O. The owner waits for cancellation calls to finish before cleanup. Wi-Fi uses the ESP client transports. On the phone route the device runs mbedTLS with required peer authentication, SNI, hostname and chain verification. The production clients use the ESP certificate bundle. The custom transport accepts HTTPS on port 443.
 
-The initial phone timeout covers channel establishment, TCP, TLS and HTTP together. For a long body, call `network_http_stream_body` after validating the response headers to switch to per-I/O deadlines. An asynchronous client polls connect and read progress through ESP HTTP. The BIO maps incomplete reads and writes to the matching mbedTLS retry status.
+The initial phone timeout covers channel establishment, TCP, TLS and HTTP together. For a long body, call `network_http_stream_body` after validating the response headers to switch to per-I/O deadlines. An asynchronous client polls connect and read progress through ESP HTTP. Each connect poll advances at most one TLS handshake step. The BIO maps incomplete reads and writes to the matching mbedTLS retry status.
+
+When the phone rejects CONNECT as busy, a synchronous client retries before sending HTTP data. The delays are 50, 100, 200 and 400 ms, subject to the original request deadline.
 
 ## Verification
 

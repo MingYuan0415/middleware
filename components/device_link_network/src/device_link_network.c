@@ -10,6 +10,10 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#ifdef ESP_PLATFORM
+    #include "esp_attr.h"
+#endif
+
 #if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM && CONFIG_SPIRAM_XIP_FROM_PSRAM
     #include "freertos/idf_additions.h"
     #define DLN_EXTERNAL_STACK 1
@@ -111,7 +115,11 @@ static SemaphoreHandle_t s_io;
 static SemaphoreHandle_t s_dispatch;
 static SemaphoreHandle_t s_done;
 static dln_callbacks_t s_callbacks;
-static dln_connection_t s_slots[DLN_LIMIT];
+#ifdef ESP_PLATFORM
+    static EXT_RAM_BSS_ATTR dln_connection_t s_slots[DLN_LIMIT];
+#else
+    static dln_connection_t s_slots[DLN_LIMIT];
+#endif
 static bool s_running;
 static bool s_attached;
 static bool s_metered;

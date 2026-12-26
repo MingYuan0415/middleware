@@ -153,6 +153,7 @@ BaseType_t xTaskCreatePinnedToCore(void (*entry)(void *), const char *name, uint
 
 static atomic_uint s_external_stacks;
 static atomic_bool s_fail_worker;
+static atomic_bool s_fail_io;
 
 BaseType_t xTaskCreatePinnedToCoreWithCaps(void (*entry)(void *), const char *name,
         uint32_t depth, void *arg, UBaseType_t priority, TaskHandle_t *task,
@@ -160,8 +161,14 @@ BaseType_t xTaskCreatePinnedToCoreWithCaps(void (*entry)(void *), const char *na
 {
     assert(caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     bool session = !strcmp(name, "stream_session");
-    assert(session || (!strcmp(name, "dln_control") && depth >= 4096U));
+    bool io = !strcmp(name, "stream_io");
+    assert(session || io || (!strcmp(name, "dln_control") && depth >= 4096U));
+    assert(!io || depth == 3072U);
     if (session && atomic_exchange(&s_fail_worker, false))
+    {
+        return pdFAIL;
+    }
+    if (io && atomic_exchange(&s_fail_io, false))
     {
         return pdFAIL;
     }
@@ -1489,6 +1496,20 @@ static void _test_stop_network(void)
 }
 
 #if BLE_STREAM_CHANNELS > 1
+static void test_dual_io_stack_failure(void)
+{
+    assert(!dln_start(_test_phone, NULL, NULL));
+    assert(!ble_stream_start());
+    s_generation = 0x10203040;
+    ble_stream_binding_commit(false);
+    s_fail_io = true;
+    _test_subscribe(true);
+    assert(!s_fail_io && s_external_stacks == 1);
+    _test_subscribe(true);
+    assert(s_external_stacks == 2);
+    _test_stop_network();
+}
+
 static void _test_second_connect(void)
 {
     s_second.channel = (struct ble_l2cap_chan)
@@ -1548,8 +1569,8 @@ static void test_dual_arbitration(void)
         _test_second_open(conflicts[i][0]);
         _test_feed(&conflicts[i][1], 1);
         _test_wait(&s_stalled);
-        /* The control task and the accepted session each own a PSRAM stack. */
-        assert(s_pool->mp_num_free == 0 && s_external_stacks == 2);
+        /* The control task, the accepted session and the shared stream_io task each own a PSRAM stack. */
+        assert(s_pool->mp_num_free == 0 && s_external_stacks == 3);
         _test_response(2);
         assert(!s_second.disconnecting && s_second.stalled);
         _test_disconnect_channel(&s_second.channel);
@@ -1567,7 +1588,7 @@ static void test_dual_recovery(void)
     s_fail_worker = true;
     _test_feed(s_vectors.files, 2);
     _test_response(2);
-    assert(s_external_stacks == 1); /* Only dln_control survived the rejected OPEN. */
+    assert(s_external_stacks == 2); /* Only dln_control and stream_io survived the rejected OPEN. */
     const uint16_t file_id = _test_second_open(BLE_STREAM_FILE);
     _test_unstall_channel(&s_second.channel);
     _test_disconnect();
@@ -1776,7 +1797,7 @@ static void test_dual_windows(void)
     const uint16_t file_id = _test_second_open(BLE_STREAM_FILE);
     _test_wait(&s_stalled);
     const uint16_t network_id = _test_stream_id();
-    assert(network_id != file_id && s_external_stacks == 3);
+    assert(network_id != file_id && s_external_stacks == 4);
     _test_unstall_channel(&s_second.channel);
     _test_second_wait(OPEN_SIZE + TX_WINDOW);
     assert(s_stalled && s_sent == OPEN_SIZE);
@@ -1897,6 +1918,7 @@ int main(void)
     test_network_control();
     test_network_stream();
 #if BLE_STREAM_CHANNELS > 1
+    test_dual_io_stack_failure();
     test_dual_arbitration();
     test_dual_recovery();
     test_dual_unsubscribe();
