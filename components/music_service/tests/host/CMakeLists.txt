@@ -157,6 +157,32 @@ configure_music_host_target(music_profile_test)
 add_test(NAME music_profile_test COMMAND music_profile_test)
 
 set(MUSIC_SIM_DIR ${CMAKE_CURRENT_LIST_DIR}/../../../../../../sim)
+find_package(Threads REQUIRED)
+add_executable(music_song_url_test
+    music_song_url_test.c
+    ../../src/music_catalog.c
+    ../../src/music_api.c
+    ../../src/music_login_protocol.c
+    ../../../network_service/src/network_service.c
+    ../../../network_service/src/network_request.c
+    ../../../network_service/tests/host/network_http_fake.c
+    ${MUSIC_CJSON_DIR}/cJSON.c
+)
+target_include_directories(music_song_url_test PRIVATE
+    ../../include ../../src ../../../event_bus/include ../../../mt_log/include
+    ../../../network_service/include ../../../network_service/tests/host
+    ../../../network_http/include ../../../time_service/include
+    ${MUSIC_SIM_DIR}/stubs/include ${MUSIC_CJSON_DIR}
+)
+target_compile_definitions(music_song_url_test PRIVATE
+    CONFIG_MT_LOG_DEFAULT_LEVEL=0 CONFIG_MUSIC_SERVICE_MAX_RESPONSE_BYTES=524288
+)
+target_compile_options(music_song_url_test PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(music_song_url_test PRIVATE -Wl,--gc-sections)
+target_link_libraries(music_song_url_test PRIVATE Threads::Threads)
+configure_music_host_target(music_song_url_test)
+add_test(NAME music_song_url_test COMMAND music_song_url_test)
+
 set(MUSIC_PNG_DIR ${CMAKE_CURRENT_LIST_DIR}/../../../../../../managed_components/espressif__libpng/libpng)
 configure_file(${MUSIC_PNG_DIR}/scripts/pnglibconf.h.prebuilt pnglibconf.h COPYONLY)
 add_executable(music_lyric_test

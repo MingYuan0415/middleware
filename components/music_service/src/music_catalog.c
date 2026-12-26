@@ -14,6 +14,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+
 static void _parse_playlist_basic(const cJSON *playlist,
                                   music_playlist_t *output,
                                   music_playlist_kind_t kind)
@@ -689,6 +691,131 @@ static void _song_filename(const music_song_t *song, music_quality_t quality,
     *extension = suffix;
 }
 
+typedef struct music_cdn
+{
+    const char *host;
+    size_t host_length;
+    const char *suffix;
+    bool https;
+} music_cdn_t;
+
+/* Keep the signed path and query verbatim, including when upgrading HTTP :80. */
+static bool _music_cdn_parse(const char *base, music_cdn_t *cdn)
+{
+    const bool https = strncasecmp(base, "https://", 8) == 0;
+    if (!https && strncasecmp(base, "http://", 7) != 0)
+    {
+        return false;
+    }
+    const char *host = base + (https ? 8 : 7);
+    size_t length = strspn(host, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-");
+    if (length > 253U || !memchr(host, '.', length) || host[0] == '.' ||
+            host[length - 1U] == '.' || strspn(host, "0123456789.") == length)
+    {
+        return false;
+    }
+    const char *suffix = host + length;
+    if (strncmp(suffix, ":443", 4) == 0)
+    {
+        length += 4;
+        suffix += 4;
+    }
+    else if (!https && strncmp(suffix, ":80", 3) == 0)
+    {
+        suffix += 3;
+    }
+    if (*suffix != '\0' && *suffix != '/' && *suffix != '?')
+    {
+        return false;
+    }
+    *cdn = (music_cdn_t)
+    {
+        .host = host, .host_length = length, .suffix = suffix, .https = https,
+    };
+    return true;
+}
+
+static bool _music_cdn_select(const cJSON *sip, music_cdn_t *cdn)
+{
+    if (!cJSON_IsArray(sip))
+    {
+        return false;
+    }
+    const cJSON *item = NULL;
+    cJSON_ArrayForEach(item, sip)
+    {
+        const char *base = cJSON_GetStringValue(item);
+        music_cdn_t candidate;
+        if (!base || !_music_cdn_parse(base, &candidate) || strpbrk(candidate.suffix, "?#"))
+        {
+            continue;
+        }
+        if (candidate.https)
+        {
+            *cdn = candidate;
+            return true;
+        }
+        /* Keep the legacy ws fallback behind other HTTP origins. */
+        if (!cdn->host || (strncasecmp(cdn->host, "ws", 2) == 0 &&
+                           strncasecmp(candidate.host, "ws", 2) != 0))
+        {
+            *cdn = candidate;
+        }
+    }
+    return cdn->host != NULL;
+}
+
+static esp_err_t _music_song_url(const cJSON *data, char *url, size_t url_size)
+{
+    const cJSON *info = cJSON_GetObjectItemCaseSensitive(data, "midurlinfo");
+    const cJSON *first = cJSON_IsArray(info) ? cJSON_GetArrayItem(info, 0) : NULL;
+    const char *path = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(first, "purl"));
+    const bool wifiurl = !path || !*path;
+    if (wifiurl)
+    {
+        path = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(first, "wifiurl"));
+        if (!path || !*path)
+        {
+            return ESP_ERR_NOT_FOUND;
+        }
+    }
+
+    music_cdn_t cdn = {0};
+    const char *separator = "";
+    if (path[strcspn(path, ":/?#")] == ':')
+    {
+        if (!_music_cdn_parse(path, &cdn))
+        {
+            return ESP_ERR_INVALID_RESPONSE;
+        }
+        path = "";
+    }
+    else
+    {
+        const bool found = wifiurl ?
+                           _music_cdn_parse("https://isure.stream.qqmusic.qq.com/", &cdn) :
+                           _music_cdn_select(cJSON_GetObjectItemCaseSensitive(data, "sip"), &cdn);
+        if (!found)
+        {
+            return ESP_ERR_INVALID_RESPONSE;
+        }
+        path += strspn(path, "/");
+        const size_t length = strlen(cdn.suffix);
+        if (!length || cdn.suffix[length - 1U] != '/')
+        {
+            separator = "/";
+        }
+    }
+    const int written = snprintf(url, url_size, "https://%.*s%s%s%s", (int)cdn.host_length,
+                                 cdn.host, cdn.suffix, separator, path);
+    if (written < 0 || (size_t)written >= url_size)
+    {
+        url[0] = '\0';
+        return ESP_ERR_INVALID_SIZE;
+    }
+    return ESP_OK;
+}
+
 static esp_err_t _music_net_fetch_song_url_one(
     uint32_t credential_generation, const music_song_t *song,
     music_quality_t quality, char *url, size_t url_size)
@@ -756,84 +883,9 @@ static esp_err_t _music_net_fetch_song_url_one(
     {
         return request_result;
     }
-    const cJSON *midurlinfo = cJSON_GetObjectItemCaseSensitive(result.data,
-        "midurlinfo");
-    const cJSON *first = cJSON_IsArray(midurlinfo) ?
-                         cJSON_GetArrayItem(midurlinfo, 0) : NULL;
-    char purl[512];
-    music_json_string(first, "purl", purl, sizeof(purl));
-    if (purl[0] == '\0')
-    {
-        /* The newer vkey response exposes a relative wifiurl instead of
-         * purl. Keep purl as the primary field and use wifiurl as fallback. */
-        music_json_string(first, "wifiurl", purl, sizeof(purl));
-        if (purl[0] != '\0')
-        {
-            if (strncmp(purl, "https://", 8) == 0)
-            {
-                (void)snprintf(url, url_size, "%s", purl);
-                music_api_result_release(&result);
-                return ESP_OK;
-            }
-            if (strncmp(purl, "http://", 7) == 0)
-            {
-                (void)snprintf(url, url_size, "https://%s", purl + 7);
-                music_api_result_release(&result);
-                return ESP_OK;
-            }
-            const char *path = purl[0] == '/' ? purl + 1 : purl;
-            (void)snprintf(url, url_size,
-                           "https://isure.stream.qqmusic.qq.com/%s", path);
-            music_api_result_release(&result);
-            return ESP_OK;
-        }
-        music_api_result_release(&result);
-        LOG_W("no play url for %s", song->songmid);
-        return ESP_ERR_NOT_FOUND;
-    }
-    if (strncmp(purl, "https://", 8) == 0)
-    {
-        (void)snprintf(url, url_size, "%s", purl);
-        music_api_result_release(&result);
-        return ESP_OK;
-    }
-    if (strncmp(purl, "http://", 7) == 0)
-    {
-        (void)snprintf(url, url_size, "https://%s", purl + 7);
-        music_api_result_release(&result);
-        return ESP_OK;
-    }
-    const cJSON *sip = cJSON_GetObjectItemCaseSensitive(result.data, "sip");
-    const char *domain = NULL;
-    if (cJSON_IsArray(sip))
-    {
-        const cJSON *item = NULL;
-        cJSON_ArrayForEach(item, sip)
-        {
-            if (cJSON_IsString(item) && item->valuestring != NULL &&
-                    strncmp(item->valuestring, "http://ws", 9) != 0)
-            {
-                domain = item->valuestring;
-                break;
-            }
-        }
-        if (domain == NULL)
-        {
-            const cJSON *fallback = cJSON_GetArrayItem(sip, 0);
-            if (cJSON_IsString(fallback))
-            {
-                domain = fallback->valuestring;
-            }
-        }
-    }
-    if (domain == NULL)
-    {
-        music_api_result_release(&result);
-        return ESP_ERR_INVALID_RESPONSE;
-    }
-    (void)snprintf(url, url_size, "%s%s", domain, purl);
+    const esp_err_t err = _music_song_url(result.data, url, url_size);
     music_api_result_release(&result);
-    return ESP_OK;
+    return err;
 }
 
 esp_err_t music_net_fetch_song_url(uint32_t credential_generation,

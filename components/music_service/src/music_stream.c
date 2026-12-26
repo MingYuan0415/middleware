@@ -362,6 +362,8 @@ static void _stream_play_url(const char *url, uint32_t duration_ms,
     transfer = network_request_init(&request, &config, true);
     if (transfer != ESP_OK)
     {
+        LOG_W("playback init failed err=%d https=%d", (int)transfer,
+              strncmp(url, "https://", 8) == 0);
         failure_reason = transfer == ESP_ERR_NO_MEM ? MUSIC_SERVICE_FAILURE_INTERNAL :
                          MUSIC_SERVICE_FAILURE_NETWORK;
         _stream_set_status(MUSIC_PLAYBACK_ERROR, failure_reason);
@@ -382,6 +384,10 @@ static void _stream_play_url(const char *url, uint32_t duration_ms,
     transfer = _stream_open(client);
     if (transfer != ESP_OK)
     {
+        if (!atomic_load_explicit(&s_stream.stop, memory_order_acquire))
+        {
+            LOG_W("playback open failed err=%d", (int)transfer);
+        }
         _stream_set_status(MUSIC_PLAYBACK_ERROR,
                            MUSIC_SERVICE_FAILURE_NETWORK);
         failure_reason = MUSIC_SERVICE_FAILURE_NETWORK;
@@ -391,6 +397,7 @@ static void _stream_play_url(const char *url, uint32_t duration_ms,
     const int http_status = esp_http_client_get_status_code(client);
     if (http_status < 200 || http_status >= 300)
     {
+        LOG_W("playback HTTP status=%d", http_status);
         const music_service_failure_t status_failure =
             (http_status == 401 || http_status == 403) ?
             MUSIC_SERVICE_FAILURE_AUTH : MUSIC_SERVICE_FAILURE_NETWORK;
