@@ -8,8 +8,8 @@ if [ -z "${IDF_PATH:-}" ]; then
 fi
 
 version="$($IDF_PATH/tools/idf.py --version)"
-if [ "$version" != "ESP-IDF v6.1" ]; then
-    echo "ESP-IDF baseline changed: expected ESP-IDF v6.1, got $version" >&2
+if [ "$version" != "ESP-IDF v6.1.1" ]; then
+    echo "ESP-IDF baseline changed: expected ESP-IDF v6.1.1, got $version" >&2
     exit 1
 fi
 
@@ -45,55 +45,55 @@ NIMBLE_HOST="$NIMBLE/nimble/host"
 
 check_source \
     "$NIMBLE_HOST/include/host/ble_gatt.h" \
-    "bb321c6e8d7c1b4245e04f9a927e443368a46495139ed15d26f93b2c8511aff0"
+    "526f33672b12ffe46ef6cb15801a92585a7fb9c317e912903bf0e4acaa7102dc"
 check_source \
     "$NIMBLE_HOST/include/host/ble_gap.h" \
-    "f98ffc8c997ca99f0664af90d28bdd34b21a9c867c9231e73270fa0b8477e2e3"
+    "92012bd86839472c12e131cf710df6176aceefdeaefda218c6cbfdec69d65b80"
 check_source \
     "$NIMBLE_HOST/src/ble_gap.c" \
-    "0ad365b2a423b54e9ee4365cdb52a0ffefe4d70be144e36288cc50781f85fe5b"
+    "5ac0f49729bb05389348dec7eb698a18876b62ffb1a4d25ac4a701315a416f9a"
 check_source \
     "$NIMBLE_HOST/src/ble_hs_pvcy.c" \
-    "bf5c4650e974e51a8055cf2b6ca278a81f9c47ccb9606445de28d6a43ae46756"
+    "da7d6a5c7fd08914287acf4e533b7aa15840d3418219ceda3484d37fcef16419"
 check_source \
     "$NIMBLE_HOST/src/ble_store.c" \
-    "901b3671751f9d381c717adf4ba213d9a9b87a6162d33195f7cbd6fbd724a6ca"
+    "20e33ddbf0bf19671e1fabbd3cf12512013555f7ca0828b1025cee422655c2fd"
 check_source \
     "$NIMBLE_HOST/src/ble_hs_conn.c" \
-    "a502dda47f92e14a1b084ea58f5e8235c31799b5549ffb0e1df8c5f506990c0b"
+    "27a3d815e5b7b71a27757f5409192650249c4af08f0de734e8f3cc956819e01d"
 check_source \
     "$NIMBLE_HOST/src/ble_store_util.c" \
-    "c66e4bdde4c8cac5b47401dfe8404908ac2706b4046c740dbfe04d7c00a97fa5"
+    "2ba950c46b83b7411a00033406c044441a594d8fb614965487e16e5f195f1b5f"
 check_source \
     "$NIMBLE_HOST/store/config/src/ble_store_config.c" \
-    "88257faee279574ed4651bdb95e73c4d16ed6137477af21b4c3cab736c0f24d7"
+    "08f750e582c48b271a9280926386bf7676d2d6a8bd9091d2f0682f85de11237b"
 check_source \
     "$NIMBLE_HOST/store/config/src/ble_store_nvs.c" \
-    "6e0751b414d760caeb9eab0eb109fc706000efa87baf7c25e4b5593e87528aba"
+    "8cc38037557375fd75af1c3cacaa2cc36da3c12c1dd9efe7a9ffa4a13cdb2441"
 check_source \
     "$NIMBLE_HOST/src/ble_gatts.c" \
-    "6544a5839bb51a584dc563f01cfea220b9203790568c182a4cfe95ed89046096"
+    "f47e5827ee25beef8adadc4cf08e453586b6dda0209bc353726d7fa45d2ededd"
 check_source \
     "$NIMBLE_HOST/src/ble_gattc.c" \
-    "924e8a0e577eb41651bd5873722199e8255534789fc4cea207026dc659149fb9"
+    "8a1e30497f4c632ef407d30cb92748e90657c57ee947d3efb62978ed1943eae5"
 check_source \
     "$NIMBLE_HOST/src/ble_att_svr.c" \
-    "6a0c33d7c11a81fd022c13349a3da8b8da82993c41177568a8a5238cbf2c0799"
+    "e025a45415a3356c0ebe9d1316847dd50d3f1ce650a3a0893c7eb4925f385afd"
 check_source \
     "$NIMBLE_HOST/src/ble_sm.c" \
-    "384e25aae3ea1f623aef7a6f10cefe5ed7bbeb972f2ee163a6c6ed3ba2e01a7e"
+    "6f00074f6b4225cc21833f3340e82582629aed185647f49400947bdf76bf5eef"
 check_source \
     "$NIMBLE/porting/nimble/src/nimble_port.c" \
-    "209d768fb6c6c184363863a17a2e94b66fc9d2e6ff91d55ddca14100b5e20677"
+    "da06b59f6354dc564444b1cb259692170b2b52716fdfa9df3d1b692aabc82d61"
 check_source \
     "$NIMBLE_HOST/src/ble_hs.c" \
-    "90ae77dbddc00846be4a3be99ae72992186996dc54a7352b7a5b4997308caaf2"
+    "54e9d6b0c93a1bd1ad6218bfe667b8a2c39b9824c22f84987794d70416c46682"
 check_source \
     "$NIMBLE_HOST/src/ble_hs_cfg.c" \
     "5d0dedb23d5e7c1ca7512d95fd81bc2804c52cc51e291f0ed9903376c4163f3b"
 check_source \
     "$NIMBLE_HOST/src/ble_hs_startup.c" \
-    "e9e522760447054d4134137f4ae5e269a1a2b825616507ef994834869c9c1ad1"
+    "18ad00c11d52f22aa8bf948ba01d8e06feb7172ba319d6acee5f047df2403ea5"
 check_source \
     "$NIMBLE_HOST/src/ble_hs_mbuf.c" \
     "a4c4caec4990adb35c1fc3b3a16d13674988ec040b4b930e428d6ea87e2255a8"
@@ -102,15 +102,13 @@ check_source \
     "a97eca1a502bbf4d1f91a0ce6ff0996c74dc68606e13e8e67f7fcfd676e6c9c7"
 check_source \
     "components/bt/host/nimble/port/include/esp_nimble_cfg.h" \
-    "e6320cf226de4b7f2e4c949df2cd5b0b76f450134240fa872031fd8c5002fe3a"
+    "8f30517605c773514025a9e824953e4e4c5caa49ff3f507fcf5aab0384d6e5c8"
 check_source \
     "components/bt/host/nimble/Kconfig.in" \
-    "d7c66583d864a8105d30049607e8490788335964eade5bf2e9afe929278a9044"
+    "ca665471f9ebc76b4b1cbcc6878b1ff4eae45fcc3473a72339f6459ce412632b"
 
-# The cold-boot host config has no store writer. NimBLE privacy startup installs
-# one during every controller startup. ble_hs_sync() runs this path
-# both initially and after a host reset, before invoking the project sync
-# callback that captures or restores its guard.
+# Privacy startup installs the config store on first initialization. After
+# a host reset, sync may see the existing guard or a reinstalled writer.
 check_contains \
     "$NIMBLE/porting/nimble/src/nimble_port.c" \
     "ble_transport_hs_init();"
@@ -129,6 +127,9 @@ check_contains \
 check_contains \
     "$NIMBLE_HOST/src/ble_hs_startup.c" \
     "ble_hs_pvcy_set_default_irk();"
+check_contains \
+    "$NIMBLE_HOST/src/ble_hs_pvcy.c" \
+    "if (!ble_hs_pvcy_ctx->pvcy_started)"
 check_contains \
     "$NIMBLE_HOST/src/ble_hs_pvcy.c" \
     "ble_store_config_init();"
@@ -159,13 +160,14 @@ check_contains \
     "$NIMBLE_HOST/store/config/src/ble_store_nvs.c" \
     "ESP_LOGE(TAG, \"NVS operation failed, can't retrieve the bonding info\");"
 
-# Generic PEER_ADDR iteration seeds BLE_ADDR_ANY, but the fixed config-store
-# finder compares that address exactly against both fields. It therefore
-# cannot enumerate RPA_REC and the runtime must use durable blobs plus exact
-# ble_store_read_rpa_rec() keys for restore, cleanup and reset verification.
+# The PEER_ADDR iterator accepts BLE_ADDR_ANY. Exact lookups by either
+# address still support targeted restore, revoke and reset verification.
 check_contains \
     "$NIMBLE_HOST/src/ble_store.c" \
     "key.rpa_rec.peer_rpa_addr = *BLE_ADDR_ANY;"
+check_contains \
+    "$NIMBLE_HOST/store/config/src/ble_store_config.c" \
+    "if (ble_addr_cmp(&key->peer_rpa_addr, BLE_ADDR_ANY))"
 check_contains \
     "$NIMBLE_HOST/store/config/src/ble_store_config.c" \
     "ble_addr_cmp(&rpa_rec->peer_rpa_addr, &key->peer_rpa_addr) &&"

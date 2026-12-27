@@ -280,7 +280,7 @@ before declaring completion. The next poll reports a failed host retry batch
 while the marker remains. `begin`
 rewrites malformed markers, including blobs larger than the current version.
 
-The root build pins the required ESP-IDF v6.1 behavior, including
+The root build pins the required ESP-IDF v6.1.1 behavior, including
 `MYNEWT_VAL_BLE_RESTART_PAIR=0`. `scripts/check_idf_assumptions.sh` verifies the
 GAP, GATT, ATT, SM, store, and host-event source assumptions used here.
 

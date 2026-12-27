@@ -3023,9 +3023,8 @@ static int _ble_nimble_port_unpair_peer(const ble_addr_t *peer_id_addr)
         LOG_W("peer privacy cleanup failed result=%d", privacy_result);
         return privacy_result;
     }
-    /* IDF v6.1 ble_gap_unpair() logs but discards a nonzero result from
-     * ble_store_util_delete_peer(). Perform the single explicit durable
-     * delete and honor its result instead. */
+    /* The caller owns ACL termination. Delete the records directly and
+     * check persistence even when the peer has only residual entries. */
     int result = ble_store_util_delete_peer(peer_id_addr);
 
     if (result != 0)
@@ -3073,9 +3072,7 @@ static int _ble_nimble_port_unpair_peer(const ble_addr_t *peer_id_addr)
             }
         }
     }
-    /* IDF v6.1 does not treat BLE_ADDR_ANY as a wildcard for RPA records,
-     * so its PEER_ADDR iterator cannot verify deletion. The config store does
-     * support an exact identity key; use it for the targeted readback. */
+    /* Check this peer by identity, including an RPA-only residual. */
     struct ble_store_key_rpa_rec rpa_key =
     {
         .peer_rpa_addr = *peer_id_addr,
@@ -3851,9 +3848,8 @@ static esp_err_t _ble_nimble_port_clear_runtime_store(void *context)
             }
         }
     }
-    /* The IDF PEER_ADDR wildcard iterator and ble_store_clear() cannot see
-     * RPA records. Delete both exact lookup forms captured before the first
-     * namespace erase, including an RPA-only orphan with no OUR_SEC index. */
+    /* Use both lookup forms captured before namespace erase so an orphan
+     * with no OUR_SEC entry can still be removed and verified. */
     for (size_t i = 0U; i < reset->rpa_count; ++i)
     {
         const struct ble_store_value_rpa_rec *rpa = &reset->rpa[i];
@@ -3986,8 +3982,8 @@ static esp_err_t _ble_nimble_port_reset_audit_empty(void *context)
  *
  * Used by the revoke sweep: PEER_SEC and CCCD records carry the peer identity
  * even when the OUR_SEC record (the bonded_peers() index) was already deleted
- * by an interrupted unpair. RPA records use the durable exact-key collector
- * below because IDF v6.1 cannot iterate that family.
+ * by an interrupted unpair. The reset snapshot tracks both addresses
+ * of each RPA record separately for exact readback after deletion.
  */
 typedef struct ble_nimble_port_residual_sweep
 {
@@ -5234,6 +5230,70 @@ static int _ble_nimble_port_gap_event(
                                     port_event.identity.generation, port_event.notify);
         }
         break;
+    case BLE_GAP_EVENT_ADV_COMPLETE:
+        port_event.type = BLE_PORT_EVENT_ADV_COMPLETE;
+        port_event.status = event->adv_complete.reason;
+        port_event.host_reset_pending = !ble_hs_synced();
+        if (port_event.host_reset_pending)
+        {
+            /* ble_hs_reset() emits ADV_COMPLETE before reset_cb. Fence the
+             * independent ADV task now, before it can execute a command queued
+             * by the retiring host generation. */
+            atomic_store_explicit(&s_adv_host_ready, false,
+                                  memory_order_release);
+        }
+        break;
+    case BLE_GAP_EVENT_NOTIFY_TX:
+        port_event.type = BLE_PORT_EVENT_NOTIFY_TX;
+        port_event.conn_handle = event->notify_tx.conn_handle;
+        port_event.attr_handle = event->notify_tx.attr_handle;
+        port_event.status = event->notify_tx.status;
+        port_event.indication = event->notify_tx.indication != 0;
+        if (_ble_nimble_port_tx_tracker_translate(
+                    event->notify_tx.conn_handle, event->notify_tx.attr_handle,
+                    port_event.indication, event->notify_tx.status != 0,
+                    &port_event.identity) && port_event.indication &&
+                event->notify_tx.status != 0)
+        {
+            ble_link_service_wake_owner();
+        }
+        if (event->notify_tx.status == 0)
+        {
+            port_event.tx_result = BLE_PORT_TX_SENT;
+        }
+        else if (event->notify_tx.status == BLE_HS_EDONE)
+        {
+            port_event.tx_result = BLE_PORT_TX_CONFIRMED;
+        }
+        else if (event->notify_tx.status == BLE_HS_ETIMEOUT)
+        {
+            port_event.tx_result = BLE_PORT_TX_TIMEOUT;
+        }
+        else
+        {
+            port_event.tx_result = BLE_PORT_TX_ERROR;
+        }
+        break;
+    default:
+        return 0;
+    }
+    _ble_nimble_port_dispatch(&port_event);
+    return 0;
+}
+
+/* Direct identity and passkey events can reach both callbacks in IDF 6.1.1.
+ * Deferred passkey events and repeat-pairing decisions use the connection
+ * callback alone. Handle each event here once. */
+static int _ble_nimble_port_gap_connection_event(
+    struct ble_gap_event *event, void *arg)
+{
+    (void)arg;
+    if (event == NULL)
+    {
+        return 0;
+    }
+    switch (event->type)
+    {
     case BLE_GAP_EVENT_IDENTITY_RESOLVED:
         /* The peer RPA resolved to a stored identity: the identity
          * address is now known and the admission decision can run. */
@@ -5397,76 +5457,9 @@ static int _ble_nimble_port_gap_event(
 #endif
         return 0;
     }
-    case BLE_GAP_EVENT_ADV_COMPLETE:
-        port_event.type = BLE_PORT_EVENT_ADV_COMPLETE;
-        port_event.status = event->adv_complete.reason;
-        port_event.host_reset_pending = !ble_hs_synced();
-        if (port_event.host_reset_pending)
-        {
-            /* ble_hs_reset() emits ADV_COMPLETE before reset_cb. Fence the
-             * independent ADV task now, before it can execute a command queued
-             * by the retiring host generation. */
-            atomic_store_explicit(&s_adv_host_ready, false,
-                                  memory_order_release);
-        }
-        break;
-    case BLE_GAP_EVENT_NOTIFY_TX:
-        port_event.type = BLE_PORT_EVENT_NOTIFY_TX;
-        port_event.conn_handle = event->notify_tx.conn_handle;
-        port_event.attr_handle = event->notify_tx.attr_handle;
-        port_event.status = event->notify_tx.status;
-        port_event.indication = event->notify_tx.indication != 0;
-        if (_ble_nimble_port_tx_tracker_translate(
-                    event->notify_tx.conn_handle, event->notify_tx.attr_handle,
-                    port_event.indication, event->notify_tx.status != 0,
-                    &port_event.identity) && port_event.indication &&
-                event->notify_tx.status != 0)
-        {
-            ble_link_service_wake_owner();
-        }
-        if (event->notify_tx.status == 0)
-        {
-            port_event.tx_result = BLE_PORT_TX_SENT;
-        }
-        else if (event->notify_tx.status == BLE_HS_EDONE)
-        {
-            port_event.tx_result = BLE_PORT_TX_CONFIRMED;
-        }
-        else if (event->notify_tx.status == BLE_HS_ETIMEOUT)
-        {
-            port_event.tx_result = BLE_PORT_TX_TIMEOUT;
-        }
-        else
-        {
-            port_event.tx_result = BLE_PORT_TX_ERROR;
-        }
-        break;
     default:
         return 0;
     }
-    _ble_nimble_port_dispatch(&port_event);
-    return 0;
-}
-
-static int _ble_nimble_port_gap_connection_event(
-    struct ble_gap_event *event, void *arg)
-{
-    if (event == NULL)
-    {
-        return 0;
-    }
-    /* Most GAP connection events are already delivered to the global listener.
-     * NimBLE v6.1 emits identity resolution, repeat pairing and passkey
-     * actions only through the callback captured by ble_gap_adv_start();
-     * forward those three to avoid dropping security events or double
-     * reducing the events handled by the global listener. */
-    if (event->type == BLE_GAP_EVENT_IDENTITY_RESOLVED ||
-            event->type == BLE_GAP_EVENT_REPEAT_PAIRING ||
-            event->type == BLE_GAP_EVENT_PASSKEY_ACTION)
-    {
-        return _ble_nimble_port_gap_event(event, arg);
-    }
-    return 0;
 }
 
 static void _ble_nimble_port_on_sync(void)
@@ -5478,10 +5471,8 @@ static void _ble_nimble_port_on_sync(void)
         ble_nimble_pairing_gate_request(&s_pairing_gate_state, false);
         ble_hs_cfg.sm_sec_lvl = 1;
         LOG_I("host synchronized");
-        /* ESP-IDF's NimBLE privacy startup reinitializes the store callbacks
-         * before every initial sync and host-reset resync. Reinstall the writer
-         * guard only when that exact original callback is observed; an unknown
-         * replacement is left untouched and fails this run closed. */
+        /* Privacy startup may retain the guard across a host reset. Reinstall
+         * it only if the original store writer is present again. */
         const esp_err_t guard_result =
             _ble_nimble_port_reconcile_store_write_guard();
 

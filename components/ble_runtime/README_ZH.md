@@ -225,7 +225,7 @@ Peer 清理会验证 OUR_SEC、PEER_SEC、CCCD 及适用隐私记录的移除。
 完成之前确认日志不存在。标记仍存在时，下次轮询会收到主机重试耗尽的错误。`begin` 会重写格式错误的标记，
 包括大于当前版本的 blob。
 
-根构建固定所需的 ESP-IDF v6.1 行为，包括
+根构建固定所需的 ESP-IDF v6.1.1 行为，包括
 `MYNEWT_VAL_BLE_RESTART_PAIR=0`。`scripts/check_idf_assumptions.sh` 验证此处
 使用的 GAP、GATT、ATT、SM、store 与 host 事件源码假设。
 

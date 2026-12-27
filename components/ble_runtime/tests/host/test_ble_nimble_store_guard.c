@@ -170,7 +170,7 @@ static void test_writer_guard_survives_startup_and_reset_resync(void)
     assert(callback == _guarded_writer);
     assert(callback_guard.original == _original_writer);
 
-    /* Every host-reset resync restores the same IDF writer before sync. */
+    /* A fresh store initialization restores the original IDF writer. */
     callback = _original_writer;
     assert(ble_nimble_store_callback_guard_reconcile(
                &callback_guard, &callback, _guarded_writer) == ESP_OK);

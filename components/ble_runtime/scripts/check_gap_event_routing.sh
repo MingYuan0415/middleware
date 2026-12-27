@@ -10,19 +10,25 @@ if [ ! -f "$source_path" ]; then
     exit 1
 fi
 
-connection_callback=$(awk '
-    /static int _ble_nimble_port_gap_connection_event\(/ { in_function = 1 }
-    in_function { print }
-    in_function && /^}/ { exit }
-' "$source_path")
-
-printf '%s\n' "$connection_callback" | grep -F \
-    'BLE_GAP_EVENT_IDENTITY_RESOLVED' >/dev/null
-printf '%s\n' "$connection_callback" | grep -F \
-    'BLE_GAP_EVENT_REPEAT_PAIRING' >/dev/null
-printf '%s\n' "$connection_callback" | grep -F \
-    'BLE_GAP_EVENT_PASSKEY_ACTION' >/dev/null
-printf '%s\n' "$connection_callback" | grep -F \
-    '_ble_nimble_port_gap_event(event, arg)' >/dev/null
+awk '
+    /^static int _ble_nimble_port_gap_connection_event\(/ { owner = "connection" }
+    /^static int _ble_nimble_port_gap_event\(/ { owner = "listener" }
+    /^}/ { owner = "" }
+    owner && $1 == "case" { handled[owner, $2] = 1 }
+    END {
+        split("IDENTITY_RESOLVED REPEAT_PAIRING PASSKEY_ACTION", events, " ")
+        for (i in events) {
+            label = "BLE_GAP_EVENT_" events[i] ":"
+            if (!handled["connection", label] || handled["listener", label]) {
+                print label " expected only in the connection callback" > "/dev/stderr"
+                exit 1
+            }
+        }
+        if (!handled["listener", "BLE_GAP_EVENT_CONNECT:"]) {
+            print "Missing global GAP connect handler" > "/dev/stderr"
+            exit 1
+        }
+    }
+' "$source_path"
 
 echo "BLE GAP connection callback routing verified"
