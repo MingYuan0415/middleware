@@ -58,8 +58,30 @@ esp_err_t photo_service_load(photo_job_t **job, const char *name,
                              uint32_t generation, uint32_t revision,
                              uint16_t max_width, uint16_t max_height);
 
+/**
+ * @brief Load an image without resizing. On a dimension mismatch the job returns
+ * ESP_ERR_INVALID_SIZE with no pixels and the original dimensions when representable.
+ * @param job Empty slot to poll and release as for photo_service_load().
+ * @param name Filename in DCIM.
+ * @param generation Expected SD mount generation.
+ * @param revision Expected content revision.
+ * @param width Required source width in pixels.
+ * @param height Required source height in pixels.
+ * @return ESP_OK on admission, ESP_ERR_TIMEOUT when busy, or an admission error.
+ */
+esp_err_t photo_service_load_exact(photo_job_t **job, const char *name,
+                                   uint32_t generation, uint32_t revision,
+                                   uint16_t width, uint16_t height);
+
 /** @brief Return NULL while pending. Completed results are valid until release. */
 const photo_result_t *photo_service_poll(const photo_job_t *job);
+
+/**
+ * @brief Share a completed result without copying its pixels or holding an SD lease.
+ * @param job A job for which the caller holds a reference.
+ * @return An independently releasable reference, or NULL for a missing or pending job.
+ */
+photo_job_t *photo_service_retain(photo_job_t *job);
 
 /** @brief Drop the caller reference and clear the slot. Accepted saves still finish. */
 void photo_service_release(photo_job_t **job);

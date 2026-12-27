@@ -335,6 +335,44 @@ static void test_save_roundtrip_and_inflight_lease(void)
     result = _photo_finish_job(&job);
     assert(result->error == ESP_OK && result->width == 64 && result->height == 96);
     photo_service_release(&job);
+    assert(photo_service_retain(NULL) == NULL);
+    assert(photo_service_load_exact(&job, "IMG00001.PNG", generation, revision + 1U, 320, 480) ==
+           ESP_OK);
+    assert(photo_service_retain(job) == NULL);
+    result = _photo_finish_job(&job);
+    assert(result->error == ESP_OK);
+    assert(strcmp(result->name, "IMG00001.PNG") == 0);
+    assert(result->generation == generation && result->revision == revision + 1U);
+    assert(result->width == 320 && result->height == 480);
+    assert(result->pixels != NULL);
+    assert(memcmp(result->pixels, expected, PIXEL_COUNT * sizeof(*expected)) == 0);
+    assert(sd_storage_service_content_revision() == revision + 1U);
+    photo_job_t *retained = photo_service_retain(job);
+    assert(retained == job);
+    photo_service_release(&job);
+    assert(job == NULL);
+    assert(_photo_snapshot().access_users == 0U);
+    const photo_result_t *retained_result = photo_service_poll(retained);
+    assert(retained_result == result);
+    assert(retained_result->pixels != NULL);
+    assert(memcmp(retained_result->pixels, expected, PIXEL_COUNT * sizeof(*expected)) == 0);
+    snap = _photo_snapshot();
+    assert(snap.access_users == 0U && snap.session_users == 0U);
+    photo_service_release(&retained);
+    assert(retained == NULL);
+    assert(photo_service_load_exact(&job, "IMG00001.PNG", generation, revision + 1U, 160, 240) ==
+           ESP_OK);
+    snap = _photo_snapshot();
+    assert(snap.access_users == 1U && snap.session_users == 0U);
+    result = _photo_finish_job(&job);
+    assert(result->error == ESP_ERR_INVALID_SIZE);
+    assert(result->width == 320 && result->height == 480);
+    assert(result->pixels == NULL);
+    assert(sd_storage_service_content_revision() == revision + 1U);
+    photo_service_release(&job);
+    assert(job == NULL);
+    snap = _photo_snapshot();
+    assert(snap.access_users == 0U && snap.session_users == 0U);
     free(pixels);
     free(expected);
     (void)root;
@@ -772,6 +810,12 @@ static void test_jpeg_decode(void)
     assert(photo_codec_fit(bytes, size, 24, 24, &pixels, &width, &height) == ESP_OK);
     assert(pixels != NULL && width == 24U && height == 8U);
     free(pixels);
+    assert(photo_codec_exact(bytes, size, 88, 31, &pixels, &width, &height) == ESP_OK);
+    assert(pixels != NULL && width == 88U && height == 31U);
+    free(pixels);
+    assert(photo_codec_exact(bytes, size, 88, 32, &pixels, &width, &height) ==
+           ESP_ERR_INVALID_SIZE);
+    assert(pixels == NULL && width == 88U && height == 31U);
 }
 
 int main(void)

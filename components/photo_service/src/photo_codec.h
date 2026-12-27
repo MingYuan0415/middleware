@@ -48,6 +48,32 @@ esp_err_t photo_codec_fit(const uint8_t *data, size_t size,
                           uint16_t **pixels, uint16_t *width,
                           uint16_t *height);
 
+/**
+ * @brief Decode a PNG or baseline JPEG only at an exact source resolution.
+ *
+ * Decoding and RGB565 output match photo_codec_fit when the source dimensions
+ * equal exact_width and exact_height. A source with any other dimensions is
+ * rejected before scaling or pixel decoding; width and height then report the
+ * source dimensions.
+ *
+ * @param data points to the encoded image bytes.
+ * @param size is the encoded byte count.
+ * @param exact_width is the required source and output width in pixels.
+ * @param exact_height is the required source and output height in pixels.
+ * @param pixels receives malloc'd packed RGB565 little-endian pixels owned by
+ *        the caller.
+ * @param width receives the output width, or the source width on mismatch.
+ * @param height receives the output height, or the source height on mismatch.
+ * @return ESP_OK on success; ESP_ERR_INVALID_ARG for invalid arguments;
+ *         ESP_ERR_INVALID_SIZE for unsupported or mismatched dimensions;
+ *         ESP_ERR_NO_MEM on allocation failure; ESP_ERR_INVALID_RESPONSE for
+ *         invalid or unsupported image data.
+ */
+esp_err_t photo_codec_exact(const uint8_t *data, size_t size,
+                            uint16_t exact_width, uint16_t exact_height,
+                            uint16_t **pixels, uint16_t *width,
+                            uint16_t *height);
+
 #ifdef __cplusplus
 }
 #endif

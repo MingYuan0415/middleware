@@ -22,6 +22,7 @@ struct photo_job
     sd_storage_service_usage_t usage;
     uint16_t max_width;
     uint16_t max_height;
+    bool exact;
     uint16_t *input;
     photo_result_t result;
 };
@@ -80,8 +81,16 @@ static void _photo_service_worker(void *arg)
         if (err == ESP_OK && atomic_load_explicit(&job->refs, memory_order_acquire) > 1)
         {
             uint16_t *pixels = NULL;
-            err = photo_codec_fit(data, size, job->max_width, job->max_height,
-                                  &pixels, &result->width, &result->height);
+            if (job->exact)
+            {
+                err = photo_codec_exact(data, size, job->max_width, job->max_height,
+                                        &pixels, &result->width, &result->height);
+            }
+            else
+            {
+                err = photo_codec_fit(data, size, job->max_width, job->max_height,
+                                      &pixels, &result->width, &result->height);
+            }
             result->pixels = pixels;
         }
     }
@@ -119,7 +128,7 @@ uint32_t photo_service_revision(void)
 
 static esp_err_t _photo_service_start(photo_job_t **job, const uint16_t *pixels,
                                       const char *name, uint32_t generation, uint32_t revision,
-                                      uint16_t max_width, uint16_t max_height)
+                                      uint16_t max_width, uint16_t max_height, bool exact)
 {
     if (job == NULL)
     {
@@ -176,6 +185,7 @@ static esp_err_t _photo_service_start(photo_job_t **job, const uint16_t *pixels,
         memcpy(created->result.name, name, strlen(name) + 1U);
         created->max_width = max_width;
         created->max_height = max_height;
+        created->exact = exact;
     }
 
     if (xTaskCreatePinnedToCore(_photo_service_worker, "photo_service",
@@ -207,24 +217,40 @@ esp_err_t photo_service_save(photo_job_t **job, const uint16_t *pixels)
     {
         return ESP_ERR_INVALID_ARG;
     }
-    return _photo_service_start(job, pixels, NULL, 0, 0, 0, 0);
+    return _photo_service_start(job, pixels, NULL, 0, 0, 0, 0, false);
 }
 
 esp_err_t photo_service_index(photo_job_t **job)
 {
-    return _photo_service_start(job, NULL, NULL, 0, 0, 0, 0);
+    return _photo_service_start(job, NULL, NULL, 0, 0, 0, 0, false);
+}
+
+static esp_err_t _photo_service_load(photo_job_t **job, const char *name,
+                                     uint32_t generation, uint32_t revision,
+                                     uint16_t width, uint16_t height, bool exact)
+{
+    if (name == NULL || name[0] == '\0' || strnlen(name, PHOTO_NAME_BYTES) >= PHOTO_NAME_BYTES ||
+            strpbrk(name, "/\\") != NULL || width == 0U || height == 0U)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return _photo_service_start(job, NULL, name, generation, revision, width, height, exact);
 }
 
 esp_err_t photo_service_load(photo_job_t **job, const char *name,
                              uint32_t generation, uint32_t revision,
                              uint16_t max_width, uint16_t max_height)
 {
-    if (name == NULL || name[0] == '\0' || strnlen(name, PHOTO_NAME_BYTES) >= PHOTO_NAME_BYTES ||
-            strpbrk(name, "/\\") != NULL || max_width == 0U || max_height == 0U)
-    {
-        return ESP_ERR_INVALID_ARG;
-    }
-    return _photo_service_start(job, NULL, name, generation, revision, max_width, max_height);
+    return _photo_service_load(job, name, generation, revision,
+                               max_width, max_height, false);
+}
+
+esp_err_t photo_service_load_exact(photo_job_t **job, const char *name,
+                                   uint32_t generation, uint32_t revision,
+                                   uint16_t width, uint16_t height)
+{
+    return _photo_service_load(job, name, generation, revision,
+                               width, height, true);
 }
 
 const photo_result_t *photo_service_poll(const photo_job_t *job)
@@ -234,6 +260,16 @@ const photo_result_t *photo_service_poll(const photo_job_t *job)
         return NULL;
     }
     return &job->result;
+}
+
+photo_job_t *photo_service_retain(photo_job_t *job)
+{
+    if (photo_service_poll(job) == NULL)
+    {
+        return NULL;
+    }
+    atomic_fetch_add_explicit(&job->refs, 1, memory_order_relaxed);
+    return job;
 }
 
 void photo_service_release(photo_job_t **job)

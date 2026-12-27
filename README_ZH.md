@@ -77,11 +77,14 @@ idf_component_register(SRCS "app.c" REQUIRES connectivity_manager event_bus)
 - `chore_service` 的 job 是短时有界回调：运行在单 worker 上，串行执行；`run` 须主动轮询取消令牌并及时返回，不得调用 LVGL、发起同步 HTTP 或无限等待。`submit` 成功后参数所有权转移给服务，`release` 在完成、取消或关闭后于 worker 上恰好执行一次；`cancel` 是协作式静默等待（返回即保证 `release` 已执行），拒绝 worker 自身调用。周期 job 从完成时刻固定延迟调度，挂起期间到期不追补，唤醒后最多立即补一次。`suspend`/`resume` 遵循仓库 PAUSE/RESUME 握手（超时回滚），整笔事务由独立生命周期锁串行，杜绝相反命令合并与 ack 互擦；停机会用 STOPPED 位唤醒在途挂起/恢复等待者，不会死锁。job 类 API 可在任意任务调用且与 `deinit` 并发安全：进程生命周期的接纳门先原子关闭、排空在途调用，新实例以新 epoch 重开接纳并沿用单调槽位代际，旧句柄永不指向新实例；仅 init 与并发 deinit 要求调用方串行化。休眠协调中该服务最先挂起、最后恢复。
 - `camera_service_init(ops)`/`camera_service_deinit()` 由 runtime 调用（BSP ops 表必须存活到 deinit 之后）；`camera_service_start()`/`camera_service_stop()` 由 UI 调用，且不得与生命周期调用重叠。worker 从 1280x960 RGB565 帧中心裁出 640x960 区域，对每个 2x2 像素块按通道取均值，生成 320x480 预览。P4 对紧密排列的输入使用阻塞式 PPA 缩放，行尾有填充或硬件不可用时回退到软件处理。三个 PSRAM 缓冲区分别供 UI 借阅、最新就绪帧和缩放输出使用，只保留最新的就绪帧。在 LVGL timer 上下文中，首次以 `camera_preview_t view = {0}` 调用 `camera_service_acquire_preview(session, &view)` 借阅，后续传回同一个 `view` 交换帧（返回 `ESP_ERR_NOT_FOUND` 时原 `view` 保持有效），并用 `camera_service_release_preview(session, &view)` 归还。deinit 从不强释仍被借阅的槽位：stop 或借阅占用失败时保留会话并返回错误，使 runtime stop 在释放 BSP 前阻塞并重试。
 - `photo_service.h` 同时只接收一个后台任务。保存时获取 SESSION 租约并复制预览帧，加载时获取 ACCESS 租约。
-轮询结果在调用方释放任务前有效。已接收的保存任务在调用方释放后继续执行。后台任务将无损 PNG
+`photo_service_retain()` 为已完成任务增加一次引用，轮询结果在最后一个引用释放前有效。后台任务在发布结果前释放 SD 租约。
+已接收的保存任务在调用方释放后继续执行。后台任务将无损 PNG
 写入独占临时文件，同步并关闭后以空闲文件名发布（如 `DCIM/IMG00001.PNG`），再递增内容修订号。
 编号超过 99999 后从头寻找空号。相册仅扫描 `DCIM` 下的第一层可见文件，按修改时间降序排列，
 时间相同时按文件名字节序降序排列。加载时校验索引的挂载代次和内容修订号，按文件名直接读取，
-适配请求尺寸。保存成功后返回实际文件名及存储版本。
+适配请求尺寸。`photo_service_load_exact()` 同样校验挂载代次和内容修订号，并在解码像素前检查原图尺寸。
+尺寸不符时，任务结果返回 `ESP_ERR_INVALID_SIZE` 和宽高字段可表示的原图尺寸。
+保存成功后返回实际文件名及存储版本。
 支持 PNG 与基线 JPEG（`.jpg`、`.jpeg`、`.png` 扩展名不区分大小写），文件名最长 255 字节。
 解码限制为每个文件 4 MiB、单边 2048 像素、总计 2,097,152 像素。大图等比缩小，小图保持原尺寸。
 非隔行、无透明度的 8 位 RGB PNG 在宽高恰好各缩小一半时，采用与相机预览相同的 2x2 RGB565 均值算法。

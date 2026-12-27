@@ -198,17 +198,24 @@ and the UI dispatcher have stopped.
   force-releases a borrowed slot: on stop/borrow failure it keeps the session and
   returns the error so runtime stop can block and retry before BSP release.
 - `photo_service.h` accepts one background job at a time. Saves copy the
-  preview and acquire a SESSION lease. Loads acquire an ACCESS lease. Poll
-  results live until the caller releases the job. An accepted save continues
-  after release. The worker writes a lossless PNG to an exclusive temporary
-  file, syncs and closes it, publishes it under an unused name such as
+  preview and acquire a SESSION lease. Loads acquire an ACCESS lease.
+  `photo_service_retain()` takes another reference to a completed job, and
+  poll results stay valid until the last reference is released. The worker
+  releases the SD lease before publishing the result. An accepted save
+  continues after release. The worker writes a lossless PNG to an exclusive
+  temporary file, syncs and closes it, publishes it under an unused name such as
   `DCIM/IMG00001.PNG`, then advances the content revision. Numbering wraps
   after 99999. The album scans only visible files directly in `DCIM`, in
   descending modification time order with descending bytewise name as the
   tie-breaker. Exact-name loads validate the index generation and revision,
-  fit the requested dimensions and avoid a directory walk. Saves return the
-  published name and volume version. It accepts PNG and baseline JPEG
-  (`.jpg`/`.jpeg`/`.png`, case-insensitive) with names up to 255 bytes.
+  fit the requested dimensions and avoid a directory walk.
+  `photo_service_load_exact()` checks the same generation and revision and
+  requires matching source dimensions. On a mismatch it returns a job result
+  with `ESP_ERR_INVALID_SIZE` and the original dimensions when representable,
+  before decoding pixels.
+  Saves return the published name and volume version. It accepts PNG and
+  baseline JPEG (`.jpg`/`.jpeg`/`.png`, case-insensitive) with names up
+  to 255 bytes.
   Decode limits are 4 MiB per file, 2048 per axis and 2,097,152 pixels.
   Large images scale down proportionally and small images keep their size.
   When both dimensions halve, non-interlaced opaque 8-bit RGB PNGs use

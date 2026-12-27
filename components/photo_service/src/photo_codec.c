@@ -36,8 +36,19 @@ static bool _photo_jpeg_signature(const uint8_t *data, size_t size)
     return size >= 2U && data[0] == 0xFFU && data[1] == 0xD8U;
 }
 
-static bool _photo_bad_dimensions(uint32_t width, uint32_t height)
+static bool _photo_bad_dimensions(uint32_t width, uint32_t height,
+                                  uint16_t max_width, uint16_t max_height,
+                                  bool exact, uint16_t *actual_width, uint16_t *actual_height)
 {
+    if (exact && (width != max_width || height != max_height))
+    {
+        if (width <= UINT16_MAX && height <= UINT16_MAX)
+        {
+            *actual_width = (uint16_t)width;
+            *actual_height = (uint16_t)height;
+        }
+        return true;
+    }
     return width == 0U || height == 0U ||
            width > PHOTO_MAX_DIMENSION || height > PHOTO_MAX_DIMENSION ||
            width * height > PHOTO_MAX_PIXELS;
@@ -119,8 +130,8 @@ static void _photo_half_rgb_row(const uint8_t *top_row, const uint8_t *bottom_ro
 
 static esp_err_t _photo_decode_png(const uint8_t *data, size_t size,
                                    uint16_t max_width, uint16_t max_height,
-                                   uint16_t **pixels, uint16_t *width,
-                                   uint16_t *height)
+                                   bool exact, uint16_t **pixels,
+                                   uint16_t *width, uint16_t *height)
 {
     esp_err_t volatile err = ESP_OK;
     png_structp png_ptr = NULL;
@@ -161,7 +172,7 @@ static esp_err_t _photo_decode_png(const uint8_t *data, size_t size,
     png_get_IHDR(png_ptr, info_ptr, &png_width, &png_height, &bit_depth,
                  &color_type, &interlace_type, &compression_type,
                  &filter_method);
-    if (_photo_bad_dimensions(png_width, png_height))
+    if (_photo_bad_dimensions(png_width, png_height, max_width, max_height, exact, width, height))
     {
         err = ESP_ERR_INVALID_SIZE;
         goto exit;
@@ -318,8 +329,8 @@ static void _photo_jpeg_scale_dimensions(uint32_t source_width,
 
 static esp_err_t _photo_decode_jpeg(const uint8_t *data, size_t size,
                                     uint16_t max_width, uint16_t max_height,
-                                    uint16_t **pixels, uint16_t *width,
-                                    uint16_t *height)
+                                    bool exact, uint16_t **pixels,
+                                    uint16_t *width, uint16_t *height)
 {
     esp_err_t err = ESP_OK;
     jpeg_dec_handle_t decoder = NULL;
@@ -359,7 +370,8 @@ static esp_err_t _photo_decode_jpeg(const uint8_t *data, size_t size,
         err = ESP_ERR_INVALID_RESPONSE;
         goto exit;
     }
-    if (_photo_bad_dimensions(header.width, header.height))
+    if (_photo_bad_dimensions(header.width, header.height, max_width, max_height,
+                              exact, width, height))
     {
         err = ESP_ERR_INVALID_SIZE;
         goto exit;
@@ -537,10 +549,10 @@ exit:
     return err;
 }
 
-esp_err_t photo_codec_fit(const uint8_t *data, size_t size,
-                          uint16_t max_width, uint16_t max_height,
-                          uint16_t **pixels, uint16_t *width,
-                          uint16_t *height)
+static esp_err_t _photo_codec_decode(const uint8_t *data, size_t size,
+                                     uint16_t max_width, uint16_t max_height,
+                                     bool exact, uint16_t **pixels,
+                                     uint16_t *width, uint16_t *height)
 {
     if (pixels == NULL || width == NULL || height == NULL)
     {
@@ -556,13 +568,31 @@ esp_err_t photo_codec_fit(const uint8_t *data, size_t size,
     }
     if (_photo_png_signature(data, size))
     {
-        return _photo_decode_png(data, size, max_width, max_height,
+        return _photo_decode_png(data, size, max_width, max_height, exact,
                                  pixels, width, height);
     }
     if (_photo_jpeg_signature(data, size))
     {
-        return _photo_decode_jpeg(data, size, max_width, max_height,
+        return _photo_decode_jpeg(data, size, max_width, max_height, exact,
                                   pixels, width, height);
     }
     return ESP_ERR_INVALID_RESPONSE;
+}
+
+esp_err_t photo_codec_fit(const uint8_t *data, size_t size,
+                          uint16_t max_width, uint16_t max_height,
+                          uint16_t **pixels, uint16_t *width,
+                          uint16_t *height)
+{
+    return _photo_codec_decode(data, size, max_width, max_height, false,
+                               pixels, width, height);
+}
+
+esp_err_t photo_codec_exact(const uint8_t *data, size_t size,
+                            uint16_t exact_width, uint16_t exact_height,
+                            uint16_t **pixels, uint16_t *width,
+                            uint16_t *height)
+{
+    return _photo_codec_decode(data, size, exact_width, exact_height, true,
+                               pixels, width, height);
 }
