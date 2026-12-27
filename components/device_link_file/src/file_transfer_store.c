@@ -140,6 +140,26 @@ transfer_error_t file_store_path(file_transfer_t *transfer, bool parent)
     return TRANSFER_OK;
 }
 
+transfer_error_t file_store_prepare_dcim(file_transfer_t *transfer)
+{
+    strcpy(transfer->path, "DCIM");
+    transfer_error_t err = file_store_path(transfer, false);
+    if (err == TRANSFER_NOT_FOUND)
+    {
+        /* Only this fixed top-level directory may be created by the peer. */
+        strcat(transfer->absolute, "/DCIM");
+        if (mkdir(transfer->absolute, 0755)) return file_store_error(errno);
+        if (sd_storage_service_note_content_change(&transfer->lease) != ESP_OK)
+            return TRANSFER_STALE;
+        transfer->revision = sd_storage_service_content_revision();
+    }
+    else if (err) return err;
+    struct stat info;
+    if (_store_stat(transfer->absolute, &info)) return file_store_error(errno);
+    if (!S_ISDIR(info.st_mode)) return TRANSFER_INVALID;
+    return file_store_check(transfer);
+}
+
 transfer_error_t file_store_digest(psa_hash_operation_t *hash, uint8_t *digest)
 {
     size_t length;
@@ -485,26 +505,34 @@ static transfer_error_t _store_destination(file_transfer_t *transfer)
     return _store_choose(transfer);
 }
 
-/* A durable rename intent and missing staging file can mean the reset landed
- * between rename and receipt. Only promote it after rechecking the destination. */
-static transfer_error_t _store_recover(file_transfer_t *transfer)
+transfer_error_t file_store_verify(file_transfer_t *transfer, uint64_t size, const uint8_t *expected)
 {
-    transfer_record_t *record = &transfer->record;
-    transfer_error_t err = _store_candidate(transfer);
-    if (err) return err;
     struct stat info;
     if (_store_stat(transfer->absolute, &info)) return file_store_error(errno);
-    if (!S_ISREG(info.st_mode) || (uint64_t)info.st_size != record->size) return TRANSFER_STALE;
+    if (!_store_regular(&info) || (uint64_t)info.st_size != size) return TRANSFER_STALE;
     transfer->fd = open(transfer->absolute, O_RDONLY);
     if (transfer->fd < 0) return file_store_error(errno);
     if (psa_hash_setup(&transfer->hash, PSA_ALG_SHA_256) != PSA_SUCCESS) return TRANSFER_IO;
     transfer->scan_tick = xTaskGetTickCount();
-    err = _store_scan(transfer, &transfer->hash, record->size);
+    transfer_error_t err = _store_scan(transfer, &transfer->hash, size);
+    if (close(transfer->fd) && !err) err = file_store_error(errno);
+    transfer->fd = -1;
     if (err) return err;
     uint8_t digest[TRANSFER_HASH];
     err = file_store_digest(&transfer->hash, digest);
     if (err) return err;
-    if (memcmp(digest, record->digest, TRANSFER_HASH)) return TRANSFER_INTEGRITY;
+    if (memcmp(digest, expected, TRANSFER_HASH)) return TRANSFER_INTEGRITY;
+    return file_store_check(transfer);
+}
+
+/* A durable rename intent and missing staging file can mean the reset landed
+ * between rename and receipt. Only promote it after rechecking the destination. */
+static transfer_error_t _store_recover(file_transfer_t *transfer)
+{
+    transfer_error_t err = _store_candidate(transfer);
+    if (err) return err;
+    err = file_store_verify(transfer, transfer->record.size, transfer->record.digest);
+    if (err) return err;
     transfer->complete = true;
     return _store_save(transfer, RECORD_COMMITTED);
 }

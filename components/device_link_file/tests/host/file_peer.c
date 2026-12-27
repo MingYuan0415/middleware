@@ -244,13 +244,45 @@ static void _peer_activity(bool active)
     ++s_activity_changes;
 }
 
+static esp_err_t _peer_wallpaper_info(device_link_wallpaper_info_t *info)
+{
+    info->width = 368;
+    info->height = 448;
+    info->active = true;
+    strcpy(info->filename, "测.jpg");
+    return ESP_OK;
+}
+
+static esp_err_t _peer_wallpaper_apply(const char *filename, uint32_t generation,
+                                       uint32_t revision)
+{
+    assert(filename && !strchr(filename, '/'));
+    if (filename[0])
+    {
+        assert(!strcmp(filename, "测.jpg"));
+        assert(generation == 2 && revision >= 5);
+    }
+    else
+    {
+        assert(!generation && !revision);
+    }
+    if (_peer_mode("busy")) return ESP_ERR_INVALID_STATE;
+    return ESP_OK;
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 3);
     s_mode = argv[2];
     const file_service_config_t files = {.mount_path = argv[1], .defer_mount = true};
     assert(file_service_init(&files) == ESP_OK);
-    assert(device_link_file_register_with_activity(_peer_activity) == ESP_OK && s_handler);
+    const device_link_file_config_t config =
+    {
+        .activity = _peer_activity,
+        .wallpaper_info = _peer_wallpaper_info,
+        .wallpaper_apply = _peer_wallpaper_apply,
+    };
+    assert(device_link_file_register(&config) == ESP_OK && s_handler);
     _peer_prepare_storage(argv[1]);
     if (_peer_mode("suspended")) assert(file_service_suspend(0) == ESP_OK);
     uint8_t binding[16] = {0};
@@ -278,7 +310,7 @@ int main(int argc, char **argv)
     sd_storage_service_snapshot_t storage;
     assert(sd_storage_service_get_snapshot(&storage) == ESP_OK);
     assert(!storage.access_users && !storage.session_users && !storage.maintenance);
-    assert(device_link_file_register(false) == ESP_OK && !s_handler);
+    assert(device_link_file_register(NULL) == ESP_OK && !s_handler);
     assert(file_service_deinit() == ESP_OK);
     assert(sd_storage_service_deinit() == ESP_OK);
     assert(!s_allocations);

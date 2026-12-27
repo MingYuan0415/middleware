@@ -9,16 +9,26 @@ File Transfer v1 通过经过身份验证的 Device Link 文件流访问 SD 卡�
 
 ## 公共接口
 
-在 `file_service_init` 成功后、BLE 启动前调用 `device_link_file_register(true)`。
-文件服务可通过 `defer_mount` 将首次挂载推迟到板级 SD 适配器注册完成后。请求需要
-已挂载的卷。注册成功返回 `ESP_OK`，主机已运行时返回 `ESP_ERR_INVALID_STATE`。
+在 `file_service_init` 成功后、BLE 启动前调用 `device_link_file_register` 传入配置。
+配置包含必填的 `wallpaper_info` 和 `wallpaper_apply` 回调，其中 `wallpaper_apply`
+接收裸文件名，空名称表示恢复内置图片，另有一个可选的 activity 回调。文件服务可通过
+`defer_mount` 将首次挂载推迟到板级 SD 适配器注册完成后。没有挂载 SD 卡时也能读取
+壁纸设置和恢复内置图片。注册
+成功返回 `ESP_OK`，缺少回调返回 `ESP_ERR_INVALID_ARG`，主机已运行时返回
+`ESP_ERR_INVALID_STATE`。
 
-文件流独占唯一的 CoC 时，运行时通过 `device_link_file_register_with_activity`
-注册非阻塞回调。文件请求获准和工作任务释放文件句柄与存储租约后分别通知一次，
-便于依赖手机网络的后台任务在传输结束后继续。
+文件流独占唯一的 CoC 时，可选的 activity 回调在请求获准和工作任务释放文件句柄与
+存储租约后分别收到一次非阻塞通知，便于依赖手机网络的后台任务在传输结束后继续。
 
-BLE 停止后，在释放文件服务前调用 `device_link_file_register(false)`。该调用最多
+BLE 停止后，在释放文件服务前调用 `device_link_file_register(NULL)`。该调用最多
 等待五秒，直到运行时允许移除处理器。遇到 `ESP_ERR_TIMEOUT` 时保留服务并重试。
+
+经过身份验证的文件流提供 `protocol.yaml` 中定义的壁纸能力，并对外声明
+`wallpaper:16` Stream 能力。`WALLPAPER_INFO`、`WALLPAPER_PREPARE`、
+`WALLPAPER_APPLY` 和 `WALLPAPER_RESET` 描述照片时钟的请求流程。
+`WALLPAPER_PREPARE` 返回供普通 PUT 使用的 generation 和 revision，
+`WALLPAPER_APPLY` 通过 `wallpaper_apply` 回调校验并选择已保存的图片，
+`WALLPAPER_RESET` 无需 SD 卡即可选择内置图片。壁纸错误沿用现有错误码。
 
 ## 配置与依赖
 
@@ -79,4 +89,6 @@ python3 tools/agent/mt.py test main
 
 主机测试使用已注册的处理器、实际服务工作任务和 POSIX 文件，配合模拟流、挂载适配器
 以及基于 OpenSSL 的 PSA 替身，覆盖协议向量、分页、访问边界、写入中断、响应丢失、
-续传、取消、重名和重启恢复。FatFs 掉电行为、SD 时序和 BLE 流控需要在硬件上验证。
+续传、取消、重名和重启恢复。壁纸路径的主机测试使用模拟的解码和应用回调，文件摘要
+和 DCIM 路径校验则针对真实 POSIX 文件执行。FatFs 掉电行为、SD 时序和 BLE 流控需要
+在硬件上验证。

@@ -89,6 +89,8 @@ transfer_error_t file_store_reason(file_service_error_reason_t reason);
 transfer_error_t file_store_error(int error);
 transfer_error_t file_store_check(file_transfer_t *transfer);
 transfer_error_t file_store_path(file_transfer_t *transfer, bool parent);
+transfer_error_t file_store_prepare_dcim(file_transfer_t *transfer);
+transfer_error_t file_store_verify(file_transfer_t *transfer, uint64_t size, const uint8_t *expected);
 transfer_error_t file_store_get(file_transfer_t *transfer);
 transfer_error_t file_store_put(file_transfer_t *transfer, bool cancel);
 transfer_error_t file_store_checkpoint(file_transfer_t *transfer);

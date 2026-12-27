@@ -351,7 +351,7 @@ esp_err_t ble_stream_network_control(uint16_t handle, uint32_t generation,
 
 uint8_t ble_stream_capabilities(void)
 {
-    uint8_t caps = s_handler ? BLE_STREAM_FILE : 0U;
+    uint8_t caps = s_handler ? BLE_STREAM_FILE | BLE_STREAM_WALLPAPER : 0U;
 #if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
     caps |= BLE_STREAM_DIAGNOSTICS;
 #endif

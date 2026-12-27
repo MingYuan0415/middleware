@@ -9,19 +9,30 @@ See the [middleware overview](../../README.md) for service ownership.
 
 ## Public API
 
-Call `device_link_file_register(true)` after `file_service_init` and before BLE
-startup. The file worker can use `defer_mount` until the board registers the SD
-adapter. Requests require a mounted volume. Registration returns `ESP_OK` or
-`ESP_ERR_INVALID_STATE` if the host is already running.
+Call `device_link_file_register` with a config after `file_service_init` and before
+BLE startup. The config carries mandatory `wallpaper_info` and `wallpaper_apply`
+callbacks, where `wallpaper_apply` receives a bare filename and an empty name resets
+to the built-in image, plus an optional activity hook. The file worker can use
+`defer_mount` until the board registers the SD adapter. Reading the wallpaper
+selection and restoring the built-in image also work without a mounted volume.
+Registration returns `ESP_OK`, `ESP_ERR_INVALID_ARG` for missing callbacks
+or `ESP_ERR_INVALID_STATE` when the host is already running.
 
-When a file stream occupies the only CoC, the runtime registers through
-`device_link_file_register_with_activity` to receive a nonblocking signal on
-admission and after the worker releases its handles and storage lease.
-This lets phone-backed background work resume after the transfer.
+When a file stream occupies the only CoC, the optional activity hook receives a
+nonblocking signal on admission and after the worker releases its handles and
+storage lease. This lets phone-backed background work resume after the transfer.
 
-After BLE shutdown, call `device_link_file_register(false)` before releasing the
+After BLE shutdown, call `device_link_file_register(NULL)` before releasing the
 file service. It waits up to five seconds for the runtime to allow removal.
 On `ESP_ERR_TIMEOUT`, retain the services and retry removal.
+
+The authenticated file stream provides the wallpaper capability defined in
+`protocol.yaml` and advertises the `wallpaper:16` Stream capability.
+`WALLPAPER_INFO`, `WALLPAPER_PREPARE`, `WALLPAPER_APPLY` and `WALLPAPER_RESET`
+cover the photo clock request flow. `WALLPAPER_PREPARE` returns the generation and
+revision for a regular PUT, `WALLPAPER_APPLY` validates and selects a saved image
+through the `wallpaper_apply` callback, and `WALLPAPER_RESET` selects the built-in
+image without a card. Wallpaper errors reuse the existing reasons.
 
 ## Configuration and Dependencies
 
@@ -95,5 +106,7 @@ python3 tools/agent/mt.py test main
 The host peer uses the registered handler, real service workers and POSIX files
 with synthetic streams, a mount adapter and an OpenSSL PSA shim. It checks the
 golden frames, pagination, access boundaries, interrupted writes, lost replies,
-resume, cancellation, collisions and restart recovery. FatFs power-loss
-behavior, SD timing and BLE flow control require hardware verification.
+resume, cancellation, collisions and restart recovery. For the wallpaper path, host
+tests use fake decode and application callbacks, while file digest and DCIM path
+checks run against real POSIX files. FatFs power-loss behavior, SD timing and BLE
+flow control require hardware verification.

@@ -13,7 +13,7 @@
 #define FILE_IDLE_MS 60000U
 #define FILE_HEAP (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
 
-static void (*s_activity)(bool active);
+static device_link_file_config_t s_config;
 
 typedef enum file_opcode
 {
@@ -28,6 +28,10 @@ typedef enum file_opcode
     FILE_COMPLETE,
     FILE_CANCEL,
     FILE_ERROR,
+    FILE_WALLPAPER_INFO,
+    FILE_WALLPAPER_PREPARE,
+    FILE_WALLPAPER_APPLY,
+    FILE_WALLPAPER_RESET,
 } file_opcode_t;
 
 static uint64_t _file_decode(const uint8_t *bytes, size_t count)
@@ -355,9 +359,113 @@ static transfer_error_t _file_transfer_fields(file_transfer_t *transfer, const u
     return TRANSFER_OK;
 }
 
+static transfer_error_t _file_acquire(file_transfer_t *transfer)
+{
+    esp_err_t acquired = sd_storage_service_usage_acquire(SD_STORAGE_SERVICE_USAGE_ACCESS,
+        &transfer->lease);
+    sd_storage_service_snapshot_t storage;
+    if (sd_storage_service_get_snapshot(&storage) != ESP_OK) return TRANSFER_UNAVAILABLE;
+    if (storage.faulted) return TRANSFER_IO;
+    if (!storage.mounted) return TRANSFER_UNAVAILABLE;
+    if (acquired != ESP_OK) return TRANSFER_BUSY;
+    if (transfer->lease.generation != storage.generation) return TRANSFER_STALE;
+    if (!transfer->browse && storage.session_users) return TRANSFER_BUSY;
+    transfer->mount = storage.mount_path;
+    transfer->revision = storage.revision;
+    return TRANSFER_OK;
+}
+
+static transfer_error_t _file_wallpaper_error(esp_err_t result)
+{
+    switch (result)
+    {
+    case ESP_OK:
+        return TRANSFER_OK;
+    case ESP_ERR_NO_MEM:
+        return TRANSFER_NO_MEMORY;
+    case ESP_ERR_INVALID_STATE:
+    case ESP_ERR_TIMEOUT:
+        return TRANSFER_BUSY;
+    case ESP_ERR_NOT_FOUND:
+        return TRANSFER_NOT_FOUND;
+    case ESP_ERR_INVALID_SIZE:
+    case ESP_ERR_INVALID_ARG:
+    case ESP_ERR_NOT_SUPPORTED:
+        return TRANSFER_INVALID;
+    default:
+        return TRANSFER_IO;
+    }
+}
+
+static transfer_error_t _file_wallpaper_info(file_transfer_t *transfer)
+{
+    device_link_wallpaper_info_t info = {0};
+    esp_err_t result = s_config.wallpaper_info(&info);
+    if (result != ESP_OK) return _file_wallpaper_error(result);
+    if (!info.width || !info.height) return TRANSFER_UNAVAILABLE;
+    sd_storage_service_snapshot_t storage;
+    uint8_t *payload = transfer->frame + 3;
+    _file_encode(payload, info.width, 2);
+    _file_encode(payload + 2, info.height, 2);
+    payload[4] = info.active;
+    payload[5] = sd_storage_service_get_snapshot(&storage) == ESP_OK &&
+                 storage.mounted && !storage.faulted;
+    return _file_send(transfer, FILE_WALLPAPER_INFO, 6 + _file_string(payload + 6, info.filename));
+}
+
+static transfer_error_t _file_wallpaper(file_transfer_t *transfer, file_opcode_t opcode, size_t size)
+{
+    if (opcode != FILE_WALLPAPER_APPLY && size) return TRANSFER_INVALID;
+    if (opcode == FILE_WALLPAPER_INFO) return _file_wallpaper_info(transfer);
+    if (opcode == FILE_WALLPAPER_RESET)
+    {
+        esp_err_t result = s_config.wallpaper_apply("", 0, 0);
+        if (result != ESP_OK) return _file_wallpaper_error(result);
+        return _file_send(transfer, opcode, 0);
+    }
+
+    uint8_t *payload = transfer->frame + 3;
+    transfer_error_t err = _file_acquire(transfer);
+    if (err) return err;
+    if (opcode == FILE_WALLPAPER_PREPARE)
+    {
+        err = file_store_prepare_dcim(transfer);
+        if (err) return err;
+        _file_encode(payload, transfer->lease.generation, 4);
+        _file_encode(payload + 4, transfer->revision, 4);
+        return _file_send(transfer, opcode, 8);
+    }
+
+    if (size < 2) return TRANSFER_INVALID;
+    const size_t length = _file_decode(payload, 2);
+    if (size != 2 + length + 8 + TRANSFER_HASH || length <= 5 || length > 5 + 255 ||
+            memcmp(payload + 2, "DCIM/", 5) || memchr(payload + 2, 0, length))
+        return TRANSFER_INVALID;
+    memcpy(transfer->path, payload + 2, length);
+    transfer->path[length] = 0;
+    const char *name = transfer->path + 5;
+    if (*name == '.' || strchr(name, '/') || file_service_check_relative(transfer->path) != ESP_OK)
+        return TRANSFER_INVALID;
+    transfer->size = _file_decode(payload + 2 + length, 8);
+    if (!transfer->size) return TRANSFER_INVALID;
+    if (transfer->size > 4U * 1024U * 1024U) return TRANSFER_TOO_LARGE;
+    memcpy(transfer->digest, payload + 2 + length + 8, TRANSFER_HASH);
+    err = file_store_path(transfer, false);
+    if (err) return err;
+    if (psa_crypto_init() != PSA_SUCCESS) return TRANSFER_IO;
+    err = file_store_verify(transfer, transfer->size, transfer->digest);
+    if (err) return err;
+    esp_err_t result = s_config.wallpaper_apply(name, transfer->lease.generation,
+        transfer->revision);
+    if (result != ESP_OK) return _file_wallpaper_error(result);
+    return _file_send(transfer, opcode, 0);
+}
+
 static transfer_error_t _file_request(file_transfer_t *transfer, size_t size)
 {
     const uint8_t opcode = transfer->frame[2];
+    if (opcode >= FILE_WALLPAPER_INFO && opcode <= FILE_WALLPAPER_RESET)
+        return _file_wallpaper(transfer, opcode, size);
     const bool browse = opcode == FILE_LIST || opcode == FILE_STAT;
     transfer->browse = browse;
     const bool cancel = opcode == FILE_CANCEL;
@@ -411,32 +519,23 @@ static transfer_error_t _file_request(file_transfer_t *transfer, size_t size)
         if (err) return err;
     }
 
-    esp_err_t acquired = sd_storage_service_usage_acquire(SD_STORAGE_SERVICE_USAGE_ACCESS,
-        &transfer->lease);
-    sd_storage_service_snapshot_t storage;
-    if (sd_storage_service_get_snapshot(&storage) != ESP_OK) return TRANSFER_UNAVAILABLE;
-    if (storage.faulted) return TRANSFER_IO;
-    if (!storage.mounted) return TRANSFER_UNAVAILABLE;
-    if (acquired != ESP_OK) return TRANSFER_BUSY;
-    if (transfer->lease.generation != storage.generation) return TRANSFER_STALE;
-    transfer->mount = storage.mount_path;
-    transfer->revision = storage.revision;
+    transfer_error_t err = _file_acquire(transfer);
+    if (err) return err;
     if (browse)
     {
-        if (cursor.valid && (cursor.generation != storage.generation ||
-                             cursor.revision != storage.revision)) return TRANSFER_STALE;
+        if (cursor.valid && (cursor.generation != transfer->lease.generation ||
+                             cursor.revision != transfer->revision)) return TRANSFER_STALE;
         return _file_browse(transfer, opcode == FILE_LIST ? &cursor : NULL);
     }
 
-    if (storage.session_users) return TRANSFER_BUSY;
     if (!cancel)
     {
-        transfer->epoch_matches = _file_decode(bytes, 4) == storage.generation &&
-                                  _file_decode(bytes + 4, 4) == storage.revision;
+        transfer->epoch_matches = _file_decode(bytes, 4) == transfer->lease.generation &&
+                                  _file_decode(bytes + 4, 4) == transfer->revision;
     }
     if (psa_crypto_init() != PSA_SUCCESS) return TRANSFER_IO;
     if (opcode == FILE_GET) return _file_download(transfer);
-    transfer_error_t err = file_store_put(transfer, cancel);
+    err = file_store_put(transfer, cancel);
     if (err) return err;
     if (!transfer->complete)
     {
@@ -454,7 +553,7 @@ static void _file_handler(device_stream_t *stream, const uint8_t binding_id[16],
     file_transfer_t *transfer = NULL;
     transfer_error_t err = TRANSFER_BUSY;
     if (!admitted) goto exit;
-    if (s_activity) s_activity(true);
+    if (s_config.activity) s_config.activity(true);
     transfer = heap_caps_malloc(sizeof(*transfer), FILE_HEAP);
     if (!transfer)
     {
@@ -498,20 +597,19 @@ exit:
     if (admitted)
     {
         file_service_transfer_end();
-        if (s_activity) s_activity(false);
+        if (s_config.activity) s_config.activity(false);
     }
 }
 
-esp_err_t device_link_file_register_with_activity(void (*activity)(bool active))
+esp_err_t device_link_file_register(const device_link_file_config_t *config)
 {
-    const esp_err_t err = device_stream_set_file_handler(_file_handler, NULL);
-    if (err == ESP_OK) s_activity = activity;
-    return err;
-}
-
-esp_err_t device_link_file_register(bool enabled)
-{
-    if (enabled) return device_link_file_register_with_activity(NULL);
+    if (config)
+    {
+        if (!config->wallpaper_info || !config->wallpaper_apply) return ESP_ERR_INVALID_ARG;
+        const esp_err_t err = device_stream_set_file_handler(_file_handler, NULL);
+        if (err == ESP_OK) s_config = *config;
+        return err;
+    }
 
     /* Host shutdown wakes stream I/O before the worker releases its SD
      * handles. Keep file_service alive through that last callback. */
@@ -522,6 +620,6 @@ esp_err_t device_link_file_register(bool enabled)
         if (xTaskGetTickCount() - start >= pdMS_TO_TICKS(5000U)) return ESP_ERR_TIMEOUT;
         vTaskDelay(1);
     }
-    if (err == ESP_OK) s_activity = NULL;
+    if (err == ESP_OK) memset(&s_config, 0, sizeof(s_config));
     return err;
 }

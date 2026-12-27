@@ -65,6 +65,16 @@ def cancel(name, identity=ID):
     return frame(10, identity + path(name))
 
 
+def wallpaper_info(sd_ready):
+    return frame(12, struct.pack("<HHBB", 368, 448, 1, sd_ready) + path("测.jpg"))
+
+
+def wallpaper_apply(name, content, size=None, checksum=None):
+    size = len(content) if size is None else size
+    checksum = digest(content) if checksum is None else checksum
+    return frame(14, path(name) + struct.pack("<Q", size) + checksum)
+
+
 def peer(root, message, mode=""):
     return subprocess.run([sys.argv[1], root, mode], input=message, stdout=subprocess.PIPE,
                           check=True, timeout=10).stdout
@@ -422,11 +432,70 @@ def test_paths(root):
     assert peer(root, frame(1, path("") + bytes(8) + first[11:20])) == V["error_stale"]
 
 
+def test_wallpaper_vectors(root):
+    (root / "DCIM").mkdir()
+    image = root / "DCIM" / "测.jpg"
+    image.write_bytes(b"abc")
+    kept = root / "DCIM" / "keep.txt"
+    kept.write_bytes(b"keep")
+    assert peer(root, V["wallpaper_info_request"]) == V["wallpaper_info_response"]
+    for _ in range(2):
+        assert peer(root, V["wallpaper_prepare_request"]) == V["wallpaper_prepare_response"]
+        assert peer(root, V["wallpaper_apply_request"]) == V["wallpaper_apply_response"]
+        assert peer(root, V["wallpaper_reset_request"]) == V["wallpaper_reset_response"]
+    assert image.read_bytes() == b"abc" and kept.read_bytes() == b"keep"
+
+
+def test_wallpaper_storage(root):
+    fresh = root / "fresh"
+    fresh.mkdir()
+    created = frame(13, struct.pack("<II", 2, 6))
+    assert peer(fresh, V["wallpaper_prepare_request"]) == created
+    assert (fresh / "DCIM").is_dir()
+    for mode in ("no_card", "before_mount"):
+        empty = root / mode
+        empty.mkdir()
+        assert peer(empty, V["wallpaper_info_request"], mode) == wallpaper_info(0), mode
+        assert peer(empty, V["wallpaper_reset_request"], mode) == V["wallpaper_reset_response"], mode
+        assert peer(empty, V["wallpaper_prepare_request"], mode) == error(2), mode
+        assert peer(empty, V["wallpaper_apply_request"], mode) == error(2), mode
+        assert not any(empty.iterdir()), mode
+
+
+def test_wallpaper_rejections(root):
+    (root / "DCIM").mkdir()
+    image = root / "DCIM" / "测.jpg"
+    image.write_bytes(b"abc")
+    valid = V["wallpaper_apply_request"]
+    for name in ("", "测.jpg", "DCIM", "DCIM/", "DCIM//测.jpg", "DCIM/sub/测.jpg",
+                 "DCIM/../测.jpg", "/DCIM/测.jpg", "dcim/测.jpg", "DCIM\\测.jpg",
+                 "DCIM/测.jpg ", "DCIM/测.jpg/"):
+        assert peer(root, wallpaper_apply(name, b"abc")) == error(1), name
+    payload = path("DCIM/测.jpg") + struct.pack("<Q", 3) + digest(b"abc")
+    assert peer(root, frame(14, payload + b"x")) == error(1)
+    assert peer(root, frame(14, payload[:-1])) == error(1)
+    for op in (12, 13, 15):
+        assert peer(root, frame(op, b"x")) == error(1)
+    assert peer(root, wallpaper_apply("DCIM/missing.jpg", b"abc")) == error(5)
+    assert peer(root, wallpaper_apply("DCIM/测.jpg", b"abc", 4)) == error(4)
+    assert peer(root, wallpaper_apply("DCIM/测.jpg", b"abc", 3, digest(b"xyz"))) == error(8)
+    big = root / "DCIM" / "big.jpg"
+    with big.open("wb") as stream:
+        stream.truncate(4 * 1024 * 1024 + 1)
+    huge = frame(14, path("DCIM/big.jpg") + struct.pack("<Q", 4 * 1024 * 1024 + 1)
+                 + digest(b"abc"))
+    assert peer(root, huge) == error(10)
+    assert peer(root, valid, "busy") == error(3)
+    assert peer(root, V["wallpaper_reset_request"], "busy") == error(3)
+    assert image.read_bytes() == b"abc"
+
+
 if __name__ == "__main__":
     cache = ROOT / ".cache"
     cache.mkdir(exist_ok=True)
     for test in (test_storage, test_vectors, test_resume, test_pause, test_preparation,
                  test_heartbeat_validation, test_commit, test_long_names, test_path_budget,
-                 test_retry, test_paths):
+                 test_retry, test_paths, test_wallpaper_vectors, test_wallpaper_storage,
+                 test_wallpaper_rejections):
         with tempfile.TemporaryDirectory(dir=cache) as directory:
             test(Path(directory))

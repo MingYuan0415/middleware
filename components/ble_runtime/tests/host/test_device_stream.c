@@ -1020,9 +1020,9 @@ static void test_retiring_session(void)
     const uint8_t *request = s_vectors.files;
 
     assert(device_stream_set_file_handler(_test_file, &s_channel) == ESP_OK);
-    assert(ble_stream_capabilities() == 3);
+    assert(ble_stream_capabilities() == (s_vectors.info[3] | BLE_STREAM_WALLPAPER));
     _test_open();
-    _test_info(s_vectors.info[3]);
+    _test_info(s_vectors.info[3] | BLE_STREAM_WALLPAPER);
     _test_feed(request, 2);
     _test_wait(&s_stalled);
     assert(!s_entered && !s_monitoring);
@@ -1367,9 +1367,9 @@ static void test_network_control(void)
     assert(ble_stream_capabilities() == 6);
     assert(device_stream_set_file_handler(_test_return_file, NULL) == ESP_OK);
 #if CONFIG_BT_NIMBLE_L2CAP_COC_MAX_NUM >= 2
-    const uint8_t capabilities = 15;
+    const uint8_t capabilities = 15 | BLE_STREAM_WALLPAPER;
 #else
-    const uint8_t capabilities = 7;
+    const uint8_t capabilities = 7 | BLE_STREAM_WALLPAPER;
 #endif
     assert(ble_stream_capabilities() == capabilities);
     _test_info(capabilities);
