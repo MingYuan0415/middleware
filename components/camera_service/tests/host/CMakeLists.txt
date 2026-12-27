@@ -29,7 +29,6 @@ set(PNG_SHARED OFF)
 set(PNG_STATIC ON)
 set(PNG_TESTS OFF)
 set(PNG_TOOLS OFF)
-set(PNG_EXECUTABLES OFF)
 set(PNG_HARDWARE_OPTIMIZATIONS OFF)
 add_subdirectory("${PROJECT_ROOT}/managed_components/espressif__libpng/libpng"
     "${CMAKE_CURRENT_BINARY_DIR}/libpng_build")
