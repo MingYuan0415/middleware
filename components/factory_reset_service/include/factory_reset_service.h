@@ -12,8 +12,8 @@ extern "C" {
 /**
  * @brief Restart callback invoked after the reset journal is durable.
  *
- * The callback must not re-enter factory_reset_service APIs. Production
- * callbacks normally do not return.
+ * The callback may enqueue an asynchronous restart. It must not re-enter
+ * factory_reset_service APIs.
  */
 typedef void (*factory_reset_service_restart_fn)(void *context);
 
@@ -39,11 +39,10 @@ esp_err_t factory_reset_service_init(
 esp_err_t factory_reset_service_deinit(void);
 
 /**
- * @brief Persist factory-reset intent and restart the device.
+ * @brief Persist factory-reset intent and request a restart.
  *
- * No reset-domain mutation happens before the journal write commits. The
- * callback normally does not return in production; host fakes may return.
- * Journal operations are serialized; a concurrent operation is rejected.
+ * The journal survives a deferred or refused restart until recovery on a
+ * subsequent boot. Concurrent journal operations are rejected.
  *
  * @return ESP_OK when the journal committed and restart was invoked;
  *         otherwise a lifecycle or storage error.

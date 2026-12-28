@@ -3,10 +3,11 @@
 # Factory Reset Service
 
 `factory_reset_service` owns the durable, versioned factory-reset journal. It
-does not erase product data itself. `request()` first commits the journal and
-only then invokes the injected restart callback; a storage failure never
-restarts the device. Journal operations are serialized through the restart
-callback; that callback must not re-enter this service.
+leaves data recovery to the runtime. `request()` invokes the restart callback
+only after committing the journal. The callback can request an asynchronous
+restart. If the device stays on, the journal remains pending for the next boot.
+The service serializes journal operations through the callback, which must
+avoid re-entering the service.
 
 ## Recovery contract
 

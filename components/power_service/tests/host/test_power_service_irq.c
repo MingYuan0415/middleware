@@ -369,6 +369,123 @@ static void _test_diagnostics_board(const power_service_config_t *config,
     assert(power_service_test_output(true) == ESP_ERR_INVALID_STATE);
 }
 
+static void _test_diagnostics_suspend_resume(void)
+{
+    _reset_diagnostics_observations(false);
+    const power_service_config_t config =
+    {
+        .poll_interval_ms = 1000U,
+        .irq_poll_interval_ms = 10U,
+        .task_priority = 4U,
+    };
+    const power_service_power_ops_t ops =
+    {
+        .is_available = _power_available,
+        .get_info = _power_get_info,
+        .diagnostics = _power_diagnostics,
+        .has_status_led = true,
+    };
+    assert(power_service_register_power_ops(&ops) == ESP_OK);
+    assert(power_service_init(&config) == ESP_OK);
+
+    power_service_diagnostics_t snapshot = {0};
+    assert(power_service_diagnostics_enable(true) == ESP_OK);
+    assert(_wait_for_count(&s_diag_active_calls, 2U));
+    assert(power_service_get_diagnostics(&snapshot) == ESP_OK);
+    assert(snapshot.valid[0] || snapshot.valid[1]);
+
+    assert(power_service_test_output(false) == ESP_OK);
+    assert(_wait_for_count(&s_diag_motor_calls, 1U));
+    assert(power_service_test_output(true) == ESP_OK);
+    assert(_wait_for_count(&s_diag_led_calls, 1U));
+
+    const unsigned inactive_before = atomic_load_explicit(
+                                         &s_diag_inactive_calls,
+                                         memory_order_acquire);
+    assert(power_service_suspend(500U) == ESP_OK);
+    assert(atomic_load_explicit(&s_diag_inactive_calls,
+                                memory_order_acquire) > inactive_before);
+    assert(power_service_get_diagnostics(&snapshot) == ESP_OK);
+    assert(!snapshot.valid[0] && !snapshot.valid[1]);
+
+    assert(power_service_test_output(false) == ESP_ERR_INVALID_STATE);
+    assert(power_service_test_output(true) == ESP_ERR_INVALID_STATE);
+    const unsigned diag_calls_paused = atomic_load_explicit(&s_diag_calls,
+        memory_order_acquire);
+    const unsigned active_paused = atomic_load_explicit(&s_diag_active_calls,
+        memory_order_acquire);
+    const unsigned motors_paused = atomic_load_explicit(&s_diag_motor_calls,
+        memory_order_acquire);
+    const unsigned leds_paused = atomic_load_explicit(&s_diag_led_calls,
+        memory_order_acquire);
+    _sleep_ms(50U);
+    assert(atomic_load_explicit(&s_diag_calls, memory_order_acquire) ==
+           diag_calls_paused);
+    assert(atomic_load_explicit(&s_diag_motor_calls, memory_order_acquire) ==
+           motors_paused);
+    assert(atomic_load_explicit(&s_diag_led_calls, memory_order_acquire) ==
+           leds_paused);
+
+    assert(power_service_resume(500U) == ESP_OK);
+    assert(_wait_for_count(&s_diag_active_calls, active_paused + 1U));
+    _sleep_ms(30U);
+    assert(atomic_load_explicit(&s_diag_motor_calls, memory_order_acquire) ==
+           motors_paused);
+    assert(atomic_load_explicit(&s_diag_led_calls, memory_order_acquire) ==
+           leds_paused);
+    assert(!atomic_load_explicit(&s_diag_output_when_inactive,
+                                 memory_order_acquire));
+    assert(!atomic_load_explicit(&s_diag_output_after_inactive,
+                                 memory_order_acquire));
+
+    assert(power_service_suspend(500U) == ESP_OK);
+    const unsigned active_before_disable = atomic_load_explicit(
+            &s_diag_active_calls,
+            memory_order_acquire);
+    assert(power_service_diagnostics_enable(false) == ESP_OK);
+    const unsigned calls_after_disable = atomic_load_explicit(&s_diag_calls,
+        memory_order_acquire);
+    assert(power_service_resume(500U) == ESP_OK);
+    _sleep_ms(50U);
+    assert(atomic_load_explicit(&s_diag_active_calls, memory_order_acquire) ==
+           active_before_disable);
+    assert(atomic_load_explicit(&s_diag_calls, memory_order_acquire) ==
+           calls_after_disable);
+
+    assert(power_service_deinit() == ESP_OK);
+    assert(host_freertos_wait_for_tasks(1000U));
+}
+
+static void _test_diagnostics_wakes_idle_worker(void)
+{
+    _reset_diagnostics_observations(false);
+    const power_service_config_t config =
+    {
+        .poll_interval_ms = 60000U,
+        .irq_poll_interval_ms = 1000U,
+        .task_priority = 4U,
+    };
+    const power_service_power_ops_t ops =
+    {
+        .is_available = _power_available,
+        .get_info = _power_get_info,
+        .diagnostics = _power_diagnostics,
+        .has_status_led = false,
+    };
+    assert(power_service_register_power_ops(&ops) == ESP_OK);
+    const unsigned samples = atomic_load(&s_sample_calls);
+    assert(power_service_init(&config) == ESP_OK);
+    assert(_wait_for_count(&s_sample_calls, samples + 1U));
+
+    const unsigned active_before = atomic_load_explicit(&s_diag_active_calls,
+        memory_order_acquire);
+    assert(power_service_diagnostics_enable(true) == ESP_OK);
+    assert(_wait_for_count(&s_diag_active_calls, active_before + 1U));
+
+    assert(power_service_deinit() == ESP_OK);
+    assert(host_freertos_wait_for_tasks(1000U));
+}
+
 int main(void)
 {
     const power_service_config_t config =
@@ -422,6 +539,8 @@ int main(void)
     _test_unsupported_diagnostics(&config);
     _test_diagnostics_board(&config, false, false);
     _test_diagnostics_board(&config, true, true);
+    _test_diagnostics_suspend_resume();
+    _test_diagnostics_wakes_idle_worker();
     puts("power service IRQ regression passed");
     return 0;
 }

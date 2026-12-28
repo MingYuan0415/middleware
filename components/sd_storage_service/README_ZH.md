@@ -29,6 +29,8 @@
 - 使用权：`sd_storage_service_usage_acquire/release/report_fault`，分为
   ACCESS（浏览/查询）、SESSION（录音、暂停、播放）与 MAINTENANCE
   （卸载/格式化）。
+- `sd_storage_service_shutdown_acquire()` 在所有使用者退出后为电源操作取得独占维护权。
+  卸载失败时底层卷可能仍需同步，因此空闲和错误状态也可申请。释放后保留原来的故障状态与代际。
 - `sd_storage_service_content_revision()` / `note_content_change(usage)`：
   由 SD 服务共享并原子更新内容版本，发布成功的文件/目录变更须持有效 lease。
 

@@ -43,6 +43,10 @@ Public header `include/sd_storage_service.h`:
   `sd_storage_service_usage_acquire/release/report_fault`, split into ACCESS
   (browsing/query), SESSION (recording, pause, playback), and MAINTENANCE
   (unmount/format).
+- `sd_storage_service_shutdown_acquire()` holds a maintenance lease for a
+  power action after all users have drained. It also covers idle and error
+  states, since a failed unmount may leave a live backend to sync. Releasing
+  the lease preserves the original fault and generation.
 - `sd_storage_service_content_revision()` / `note_content_change(usage)`:
   shared and atomically updated content version maintained by the SD service;
   a file/directory change that is published successfully must hold a valid

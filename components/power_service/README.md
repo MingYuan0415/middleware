@@ -36,8 +36,11 @@ initialization or when the callback is absent.
   the LED. An inactive session returns `ESP_ERR_INVALID_STATE`. An active
   session without an LED returns `ESP_ERR_NOT_SUPPORTED` for an LED request.
 
-The worker processes one-shot tests during active sampling and calls the
-backend to turn off outputs when diagnostics stop.
+With no IRQ source the worker sleeps until the next telemetry sample while
+diagnostics are idle. A diagnostics change wakes it. Suspension cancels queued
+tests, turns off the outputs and invalidates both readings before acknowledging
+the pause. Output requests are rejected while paused. Resume restarts sampling
+only if diagnostics are still enabled.
 
 ## Configuration and Dependencies
 

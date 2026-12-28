@@ -50,6 +50,8 @@ static esp_err_t _mount(void *context, const sd_storage_service_config_t *config
     assert(strcmp(config->mount_path, s_config.mount_path) == 0);
     assert(config->max_files == s_config.max_files);
     assert(config->allocation_unit_size == s_config.allocation_unit_size);
+    sd_storage_service_usage_t shutdown;
+    assert(sd_storage_service_shutdown_acquire(&shutdown) == ESP_ERR_INVALID_STATE);
     ++fake->mounts;
     fake->recover = mode == SD_STORAGE_SERVICE_MOUNT_RECOVER_FORMAT;
     assert(sd_storage_service_deinit() == ESP_ERR_INVALID_STATE);
@@ -260,6 +262,29 @@ static void _test_fault_streak_cleared_by_content_change(void)
     assert(sd_storage_service_deinit() == ESP_OK);
 }
 
+static void _check_shutdown_lease(void)
+{
+    sd_storage_service_snapshot_t before;
+    assert(sd_storage_service_get_snapshot(&before) == ESP_OK);
+    sd_storage_service_usage_t held;
+    sd_storage_service_usage_t other;
+    assert(sd_storage_service_shutdown_acquire(&held) == ESP_OK);
+    assert(held.token != 0U && held.generation == before.generation);
+    assert(sd_storage_service_shutdown_acquire(&other) == ESP_ERR_INVALID_STATE);
+    assert(sd_storage_service_usage_acquire(SD_STORAGE_SERVICE_USAGE_ACCESS, &other) == ESP_ERR_INVALID_STATE);
+    assert(sd_storage_service_init(&s_config) == ESP_ERR_INVALID_STATE);
+    assert(sd_storage_service_recover_and_mount(&s_config, before.generation) == ESP_ERR_INVALID_STATE);
+    assert(sd_storage_service_unmount(before.generation) == ESP_ERR_INVALID_STATE);
+    assert(sd_storage_service_format(NULL, before.generation) == ESP_ERR_INVALID_STATE);
+    assert(sd_storage_service_deinit() == ESP_ERR_INVALID_STATE);
+    sd_storage_service_snapshot_t snapshot;
+    assert(sd_storage_service_get_snapshot(&snapshot) == ESP_OK && snapshot.maintenance);
+    assert(sd_storage_service_usage_release(&held) == ESP_OK);
+    assert(sd_storage_service_get_snapshot(&snapshot) == ESP_OK && !snapshot.maintenance);
+    assert(snapshot.phase == before.phase && snapshot.faulted == before.faulted);
+    assert(snapshot.last_error == before.last_error && snapshot.generation == before.generation);
+}
+
 static void _test_fault_invalidates_and_remounts(void)
 {
     fake_sd_t fake = {0};
@@ -287,7 +312,10 @@ static void _test_fault_invalidates_and_remounts(void)
     uint64_t available = 1U;
     assert(sd_storage_service_get_space(&usage, &total, &available) == ESP_ERR_INVALID_STATE);
     assert(sd_storage_service_note_content_change(&usage) == ESP_ERR_INVALID_STATE);
+    sd_storage_service_usage_t shutdown;
+    assert(sd_storage_service_shutdown_acquire(&shutdown) == ESP_ERR_INVALID_STATE);
     assert(sd_storage_service_usage_release(&usage) == ESP_OK);
+    _check_shutdown_lease();
     assert(sd_storage_service_init(&s_config) == ESP_OK);
     assert(fake.unmounts == 1U && fake.mounts == 2U && !fake.recover);
     assert(sd_storage_service_unmount(generation) == ESP_ERR_INVALID_STATE);
@@ -301,14 +329,19 @@ static void _test_cleanup_retry_and_stale_actions(void)
 {
     fake_sd_t fake = {.cleanup_failures = 2U};
     _start(&fake);
+    _check_shutdown_lease();
     const uint32_t generation = _generation();
     assert(sd_storage_service_unmount(generation) == TEST_ERROR);
+    assert(fake.mounted);
+    _check_shutdown_lease();
     assert(!sd_storage_service_is_mounted() && _generation() != generation);
     const uint32_t cleanup_generation = _generation();
     assert(sd_storage_service_unmount(generation) == ESP_ERR_INVALID_STATE);
     assert(sd_storage_service_init(&s_config) == TEST_ERROR);
     assert(fake.mounts == 1U && fake.unmounts == 2U);
     assert(sd_storage_service_unmount(cleanup_generation) == ESP_OK);
+    assert(!fake.mounted);
+    _check_shutdown_lease();
     assert(fake.unmounts == 3U);
     assert(sd_storage_service_unmount(_generation()) == ESP_OK);
     assert(fake.unmounts == 3U);
@@ -436,6 +469,9 @@ static void _test_recovery_confirmation_epoch(void)
 
 int main(void)
 {
+    sd_storage_service_usage_t usage;
+    assert(sd_storage_service_shutdown_acquire(NULL) == ESP_ERR_INVALID_ARG);
+    assert(sd_storage_service_shutdown_acquire(&usage) == ESP_ERR_INVALID_STATE);
     _test_leased_capacity_and_revision();
     _test_single_fault_is_transient();
     _test_fault_streak_cleared_by_content_change();

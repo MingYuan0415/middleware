@@ -502,8 +502,8 @@ esp_err_t sd_storage_service_note_content_change(const sd_storage_service_usage_
     return valid ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
-esp_err_t sd_storage_service_usage_acquire(sd_storage_service_usage_kind_t kind,
-        sd_storage_service_usage_t *usage)
+static esp_err_t _usage_acquire(sd_storage_service_usage_kind_t kind,
+                                sd_storage_service_usage_t *usage, bool shutdown)
 {
     if (usage == NULL)
     {
@@ -516,7 +516,10 @@ esp_err_t sd_storage_service_usage_acquire(sd_storage_service_usage_kind_t kind,
         return ESP_ERR_NOT_SUPPORTED;
     }
     taskENTER_CRITICAL(&s_state_lock);
-    if (s_state != SD_STORAGE_SERVICE_STATE_MOUNTED || s_faulted ||
+    const bool available = shutdown ?
+                           s_state != SD_STORAGE_SERVICE_STATE_STOPPED && !_transition_locked() :
+                           s_state == SD_STORAGE_SERVICE_STATE_MOUNTED && !s_faulted;
+    if (!available ||
             (kind == SD_STORAGE_SERVICE_USAGE_MAINTENANCE ? !_lease_table_empty_locked() :
              _lease_count_locked(SD_STORAGE_SERVICE_USAGE_MAINTENANCE) != 0U))
     {
@@ -553,6 +556,19 @@ esp_err_t sd_storage_service_usage_acquire(sd_storage_service_usage_kind_t kind,
     }
     taskEXIT_CRITICAL(&s_state_lock);
     return ESP_ERR_NO_MEM;
+}
+
+esp_err_t sd_storage_service_usage_acquire(sd_storage_service_usage_kind_t kind,
+        sd_storage_service_usage_t *usage)
+{
+    return _usage_acquire(kind, usage, false);
+}
+
+esp_err_t sd_storage_service_shutdown_acquire(sd_storage_service_usage_t *usage)
+{
+    /* A failed unmount can leave the backend mounted. Keep all mount and
+     * cleanup operations excluded while the runtime checks and syncs it. */
+    return _usage_acquire(SD_STORAGE_SERVICE_USAGE_MAINTENANCE, usage, true);
 }
 
 esp_err_t sd_storage_service_usage_release(const sd_storage_service_usage_t *usage)

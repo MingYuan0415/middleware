@@ -211,6 +211,19 @@ esp_err_t sd_storage_service_usage_acquire(
     sd_storage_service_usage_t *usage);
 
 /**
+ * @brief Reserve exclusive backend access for a power action.
+ *
+ * Includes idle and error states so a retained mount can be synchronized.
+ * Leaves the media phase, fault, generation and file admission unchanged
+ * after release. Use sd_storage_service_usage_release() on rollback.
+ *
+ * @param usage Receives the maintenance lease on success.
+ * @return ESP_OK, ESP_ERR_INVALID_ARG for NULL, or ESP_ERR_INVALID_STATE
+ *         while stopped, transitioning or in use.
+ */
+esp_err_t sd_storage_service_shutdown_acquire(sd_storage_service_usage_t *usage);
+
+/**
  * @brief Release a volume usage lease.
  *
  * Original token+generation entries remain releasable after a fault invalidates
