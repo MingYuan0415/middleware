@@ -93,8 +93,9 @@ esp_err_t camera_service_stop(uint32_t session);
 /**
  * @brief Stop sensor DMA for a power action without revoking the UI's preview.
  * Call resume even on timeout when the power action is cancelled.
- * Interrupting an active flash exposure requires a fresh start, so rolling
- * back a shutdown never triggers a second pulse.
+ * An interrupted flash requires a fresh start, including after a timeout.
+ * Borrowed previews and completed flash captures survive a rollback. Ordinary
+ * queued previews are discarded when the stream is cancelled.
  */
 esp_err_t camera_service_suspend(uint32_t timeout_ms);
 

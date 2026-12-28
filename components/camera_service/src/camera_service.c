@@ -46,6 +46,9 @@ static uint32_t s_generation = 0U;
 static uint32_t s_session = 0U;
 static bool s_stop_requested = false;
 static bool s_suspend_requested;
+/* Resume reopens admission, but cannot undo cancellation of an exposure
+ * that was still inside a blocking camera or PPA call. */
+static bool s_stream_cancelled;
 static bool s_parked;
 static bool s_mirror;
 static bool s_flash_requested;
@@ -235,7 +238,7 @@ static esp_err_t _camera_stream(const struct bsp_camera_ops *ops)
     bool run = false;
 
     taskENTER_CRITICAL(&s_lock);
-    if (err == ESP_OK && !s_stop_requested)
+    if (err == ESP_OK && !s_stop_requested && !s_stream_cancelled)
     {
         s_status.state = CAMERA_SERVICE_STREAMING;
         run = true;
@@ -255,7 +258,7 @@ static esp_err_t _camera_stream(const struct bsp_camera_ops *ops)
     while (run)
     {
         taskENTER_CRITICAL(&s_lock);
-        bool cancel = s_stop_requested || s_suspend_requested;
+        bool cancel = s_stop_requested || s_stream_cancelled;
         bool flash = s_flash_requested;
         taskEXIT_CRITICAL(&s_lock);
         if (cancel)
@@ -275,14 +278,24 @@ static esp_err_t _camera_stream(const struct bsp_camera_ops *ops)
             /* Drain the queued and in-flight exposures before the shot. */
             skip = FLASH_SKIP_FRAMES;
         }
-        if (light && xTaskGetTickCount() - light_start >= pdMS_TO_TICKS(FLASH_TIMEOUT_MS))
+        uint32_t wait_ms = ACQUIRE_TIMEOUT_MS;
+        if (light)
         {
-            _set_error(ESP_ERR_TIMEOUT);
-            break;
+            const TickType_t elapsed = xTaskGetTickCount() - light_start;
+            if (elapsed >= pdMS_TO_TICKS(FLASH_TIMEOUT_MS))
+            {
+                _set_error(ESP_ERR_TIMEOUT);
+                break;
+            }
+            const uint32_t remaining = pdTICKS_TO_MS(pdMS_TO_TICKS(FLASH_TIMEOUT_MS) - elapsed);
+            if (remaining < wait_ms)
+            {
+                wait_ms = remaining;
+            }
         }
 
         bsp_camera_frame_t frame = {0};
-        err = ops->acquire_frame(&frame, ACQUIRE_TIMEOUT_MS);
+        err = ops->acquire_frame(&frame, wait_ms);
         if (err != ESP_OK)
         {
             if (err != ESP_ERR_TIMEOUT || ++bad_count >= MAX_BAD_FRAMES)
@@ -291,6 +304,15 @@ static esp_err_t _camera_stream(const struct bsp_camera_ops *ops)
                 break;
             }
             continue;
+        }
+        if (light && xTaskGetTickCount() - light_start >= pdMS_TO_TICKS(FLASH_TIMEOUT_MS))
+        {
+            /* A ready frame may have crossed the deadline while the task
+             * waited to run. Release it without publishing a late shot. */
+            light = ops->set_light(false) != ESP_OK;
+            err = ops->release_frame(&frame);
+            _set_error(err == ESP_OK ? ESP_ERR_TIMEOUT : err);
+            break;
         }
         if (!_valid_frame(&frame))
         {
@@ -333,7 +355,7 @@ static esp_err_t _camera_stream(const struct bsp_camera_ops *ops)
 
         taskENTER_CRITICAL(&s_lock);
         /* Hold the illuminated image until the UI has actually borrowed it. */
-        cancel = s_stop_requested || s_suspend_requested || s_flash_slot >= 0;
+        cancel = s_stop_requested || s_stream_cancelled || s_flash_slot >= 0;
         bool mirror = s_mirror;
         int slot = -1;
         for (int i = 0; i < PREVIEW_SLOTS; ++i)
@@ -376,8 +398,9 @@ static esp_err_t _camera_stream(const struct bsp_camera_ops *ops)
         if (!cancel && slot >= 0)
         {
             taskENTER_CRITICAL(&s_lock);
-            /* A mirror change may race a blocking SRM operation. */
-            if (!s_stop_requested && mirror == s_mirror && s_slot_state[slot] == SLOT_FREE)
+            /* A power action or mirror change can race conversion and release. */
+            if (!s_stop_requested && !s_stream_cancelled && mirror == s_mirror &&
+                    s_slot_state[slot] == SLOT_FREE)
             {
                 for (int i = 0; i < PREVIEW_SLOTS; ++i)
                 {
@@ -398,16 +421,16 @@ static esp_err_t _camera_stream(const struct bsp_camera_ops *ops)
         }
     }
 
+    if (light)
+    {
+        (void)ops->set_light(false);
+    }
 #ifdef ESP_PLATFORM
     if (scaler != NULL)
     {
         (void)ppa_unregister_client(scaler);
     }
 #endif
-    if (light)
-    {
-        (void)ops->set_light(false);
-    }
 #if MT_CAMERA_SQUARE
     /* A power action can interrupt an exposure. Never replay that shutter
      * request on rollback. The page offers Retry for an interrupted shot. */
@@ -448,6 +471,7 @@ static void _worker_main(void *arg)
          * Published RGB buffers remain valid while the driver is parked. */
         s_status.state = CAMERA_SERVICE_STARTING;
         s_parked = s_suspend_requested;
+        s_stream_cancelled = false;
         bool paused = s_parked;
         taskEXIT_CRITICAL(&s_lock);
         if (paused)
@@ -468,7 +492,20 @@ esp_err_t camera_service_suspend(uint32_t timeout_ms)
     for (;;)
     {
         taskENTER_CRITICAL(&s_lock);
-        s_suspend_requested = true;
+        if (!s_suspend_requested)
+        {
+            s_suspend_requested = true;
+            s_stream_cancelled = true;
+            /* Keep the displayed image and an already completed shutter.
+             * Normal queued previews belong to the old stream. */
+            for (int i = 0; i < PREVIEW_SLOTS; ++i)
+            {
+                if (s_slot_state[i] == SLOT_READY && i != s_flash_slot)
+                {
+                    s_slot_state[i] = SLOT_FREE;
+                }
+            }
+        }
         bool stopped = s_worker_exited || s_parked;
         esp_err_t result = s_bsp_stop_err;
         taskEXIT_CRITICAL(&s_lock);
@@ -495,7 +532,8 @@ void camera_service_resume(void)
 static bool _camera_can_control(uint32_t session)
 {
     return session != 0U && session == s_session && s_status.state == CAMERA_SERVICE_STREAMING &&
-           !s_stop_requested && !s_suspend_requested && !s_flash_requested && s_flash_slot < 0;
+           !s_stop_requested && !s_suspend_requested && !s_stream_cancelled &&
+           !s_flash_requested && s_flash_slot < 0;
 }
 
 esp_err_t camera_service_request_flash(uint32_t session)
