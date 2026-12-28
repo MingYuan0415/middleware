@@ -9,6 +9,7 @@
 #include "../../src/recorder_service.c"
 
 extern void fake_sd_set_mount_path(const char *path);
+extern void fake_sd_space(esp_err_t error, uint64_t bytes);
 extern unsigned fake_sd_leases(sd_storage_service_usage_kind_t kind);
 extern bool fake_audio_io_allowed(audio_service_lease_t lease, bool read);
 extern esp_err_t s_fake_audio_stop_error;
@@ -401,6 +402,10 @@ static void _maximum_duration(void)
 {
     const size_t owners = host_caps_task_owner_delete_count();
     _start_record();
+    /* Store one complete block before moving the clock across the limit.
+     * A block spanning a change of the start timestamp is discarded. */
+    _io_release();
+    _io_entered(2U);
     const int64_t expired_start = esp_timer_get_time() - 11000000LL;
     _recorder_lock();
     s_recorder.started_us = expired_start;
@@ -409,6 +414,7 @@ static void _maximum_duration(void)
     WAIT_UNTIL(!_running());
     _reaped(owners);
     assert(_snapshot().state == RECORDER_SERVICE_IDLE);
+    assert(_snapshot().limit_reached);
     (void)_wav();
 }
 
@@ -433,6 +439,50 @@ static size_t _part_files(void)
     }
     assert(closedir(directory) == 0);
     return parts;
+}
+
+static void _space_bounded_duration(void)
+{
+    const size_t owners = host_caps_task_owner_delete_count();
+    const uint32_t reserve = 65536U;
+    const uint64_t expected_bytes = 125ULL * RECORDER_PCM_BYTES;
+
+    _recorder_lock();
+    const uint32_t saved = s_recorder.config.capture_reserve_bytes;
+    s_recorder.config.capture_reserve_bytes = reserve;
+    _recorder_unlock();
+    fake_sd_space(ESP_OK, (uint64_t)reserve + expected_bytes +
+                  RECORDER_PCM_BYTES);
+
+    _start_record();
+    assert(_snapshot().max_duration_ms == 1000U);
+    for (unsigned i = 0U; i < 125U; ++i)
+    {
+        _io_release();
+    }
+    WAIT_UNTIL(!_running());
+    _reaped(owners);
+
+    const recorder_service_snapshot_t snapshot = _snapshot();
+    assert(snapshot.state == RECORDER_SERVICE_IDLE);
+    assert(snapshot.limit_reached);
+    assert(snapshot.max_duration_ms == 1000U);
+    assert(snapshot.bytes == expected_bytes);
+    assert(_part_files() == 0U);
+
+    (void)_wav();
+    FILE *file = fopen(snapshot.name, "rb");
+    assert(file != NULL);
+    recorder_wav_header_t header;
+    assert(fread(&header, 1U, sizeof(header), file) == sizeof(header));
+    assert(header.data_size == expected_bytes);
+    assert(header.file_size == expected_bytes + 36U);
+    assert(fclose(file) == 0);
+
+    _recorder_lock();
+    s_recorder.config.capture_reserve_bytes = saved;
+    _recorder_unlock();
+    fake_sd_space(ESP_OK, UINT64_MAX);
 }
 
 static void _failed_take_leaves_no_part(void)
@@ -462,6 +512,7 @@ static void _pause_discards_capture(void)
     }
     assert(_snapshot().state == RECORDER_SERVICE_PAUSED);
     const uint64_t paused_bytes = _snapshot().bytes;
+    assert(paused_bytes == 0U);
     assert(pthread_mutex_lock(&s_io_lock) == 0);
     const unsigned entered_before = s_entered;
     assert(pthread_mutex_unlock(&s_io_lock) == 0);
@@ -820,6 +871,7 @@ int main(void)
     _partial_write_keeps_playing(&target);
     target = _record_stop();
     _maximum_duration();
+    _space_bounded_duration();
     target = _record_stop();
     _play_eof(&target, true);
     _quick_restart(&target, true);

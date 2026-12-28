@@ -19,6 +19,7 @@ typedef struct power_info
     uint16_t battery_voltage_mv; /**< Battery voltage in millivolts. */
     int8_t battery_percent;      /**< Estimated battery percentage. */
     bool is_charging;            /**< Whether charging is active. */
+    bool is_discharging;         /**< Battery discharge confirmed by hardware. */
     bool is_vbus_connected;      /**< Whether an external VBUS is present. */
 } power_info_t;
 
@@ -55,7 +56,39 @@ typedef struct power_service_power_ops
     bool (*is_available)(void);                 /**< Optional availability probe. */
     esp_err_t (*get_info)(power_info_t *info);  /**< Required sample operation. */
     esp_err_t (*poll_irq)(uint32_t *status);    /**< Optional latched IRQ poll. */
+    /** Optional worker-only diagnostic sample and momentary output requests. */
+    void (*diagnostics)(bool active, bool motor, bool led, float field_ut[2][3], bool valid[2]);
+    bool has_status_led; /**< Whether a software-controlled status LED is fitted. */
 } power_service_power_ops_t;
+
+/** @brief Two independent magnetic field samples in microtesla. */
+typedef struct power_service_diagnostics
+{
+    float field_ut[2][3]; /**< Sensor, then X/Y/Z. */
+    bool valid[2];        /**< Whether this sensor returned a sample. */
+    bool has_status_led;  /**< Hardware supports the LED pulse. */
+} power_service_diagnostics_t;
+
+/**
+ * @brief Start or stop sampling while the diagnostic page is visible.
+ * @param active True on resume, false on pause or unmount.
+ * @return ESP_OK on success, ESP_ERR_NOT_SUPPORTED without diagnostic hardware.
+ */
+esp_err_t power_service_diagnostics_enable(bool active);
+
+/**
+ * @brief Copy cached diagnostic samples without touching the bus.
+ * @param snapshot Receives per-sensor validity and hardware features.
+ * @return ESP_OK on supported hardware, or an error if unavailable.
+ */
+esp_err_t power_service_get_diagnostics(power_service_diagnostics_t *snapshot);
+
+/**
+ * @brief Queue one bounded actuator self-test on the power worker.
+ * @param led True selects the optional status LED, false selects the motor.
+ * @return ESP_OK if queued, or an error if absent or not active.
+ */
+esp_err_t power_service_test_output(bool led);
 
 EVENT_BUS_DECLARE_ID(POWER_SERVICE_MSG);
 

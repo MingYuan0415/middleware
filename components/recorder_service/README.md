@@ -40,9 +40,10 @@ Public header `include/recorder_service.h`:
   treated as insufficient space. The current SD's `storage_generation` /
   `content_revision` are read outside the recorder lock; `index_generation` /
   `index_revision` / `index_valid` / `file_count` / `library_truncated` are
-  copied together with the index inside the lock; `max_duration_ms` comes from
-  the initialization configuration, and the UI uses it to show the limit and
-  the remaining recording time.
+  copied together with the index inside the lock. The UI uses `max_duration_ms`
+  for the available time when idle and the fixed limit during a take.
+  `limit_reached` identifies an automatic stop even if the next take has a
+  different limit.
 
 `recorder_service_snapshot_t.name`, `recorder_service_file_t.target.name`, and
 the playback/delete commands all store a full file path with a capacity of
@@ -74,6 +75,12 @@ entries themselves are rejected.
 - No Kconfig; at runtime `recorder_service_config_t` provides the directory, the
   maximum recording duration, the minimum free space, the capture digital gain
   (`input_gain_db`, 0/6/12/18 dB) and the start-up discard window (`warmup_ms`).
+- A nonzero `capture_reserve_bytes` sets aside space for file and directory
+  metadata. At start the worker checks the minimum free space and limits
+  capture to the smaller of the configured duration and the whole seconds
+  that fit at 64,000 PCM bytes per second after the reserve. If less than one
+  second fits, the worker rejects the start. This calculation does not reserve
+  space against concurrent writers. Zero keeps the configured time limit.
 
 ## State and Concurrency
 
@@ -132,7 +139,8 @@ entries themselves are rejected.
   A short transfer or `ESP_ERR_TIMEOUT` is partial progress, not a stream
   failure: capture keeps reading and playback retries the unsent bytes, so only
   a rejected lease or a driver error ends the session.
-- A failed recording (I/O error, duration limit, header write failure) deletes
+- The stream finalizes the WAV at its time or PCM limit. A read that spans
+  a pause is discarded. A failed recording (I/O or header write error) deletes
   its `.part` working file after closing; otherwise the library would never
   list those names and the user could not delete them either, so they would just
   slowly fill the storage card.
@@ -269,8 +277,8 @@ direction); keeping the index in PSRAM preserves that internal DMA headroom.
   getting different file names.
   `recorder_service_stream_test` defines `ESP_PLATFORM` separately and uses the
   real pthread-backed FreeRTOS stream task with condition variables to control
-  audio reads and writes. It covers WAV length/header, explicit stop, maximum
-  duration, playback EOF without a command, read/write errors, compensation when
+  audio reads and writes. It covers WAV length/header, explicit stop, the
+  duration and byte limits, pause during a read, playback EOF without a command, read/write errors, compensation when
   creation fails, completion before creation returns, immediate start/play,
   deinit of an active recording, and 20 repeated record/playback cycles, and
   verifies that the owner deletion leaves no accumulation of tasks/file

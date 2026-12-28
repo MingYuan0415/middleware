@@ -174,9 +174,11 @@ int main(void)
     fake_sd_space(ESP_OK, 0U);
     _command(recorder_service_start(), ESP_ERR_NO_MEM);
     assert(_settled().space_valid);
-    fake_sd_space(ESP_OK, UINT64_MAX);
-
+    /* A zero reserve preserves the time ceiling above the admission floor. */
+    fake_sd_space(ESP_OK, config.minimum_free_bytes);
     _command(recorder_service_start(), ESP_OK);
+    assert(_settled().max_duration_ms == 60000U);
+    fake_sd_space(ESP_OK, UINT64_MAX);
     assert(fake_sd_leases(SD_STORAGE_SERVICE_USAGE_SESSION) == 1U);
     _command(recorder_service_pause(), ESP_OK);
     assert(_settled().state == RECORDER_SERVICE_PAUSED);
@@ -366,6 +368,65 @@ int main(void)
     fake_sd_set_mount_path(NULL);
     assert(recorder_service_init(&config) == ESP_OK);
     assert(recorder_service_deinit() == ESP_OK);
+
+    /* Capture reserve limits whole-second duration; start always requeries. */
+    recorder_service_config_t reserve_config = config;
+    reserve_config.capture_reserve_bytes = 64000U;
+    fake_sd_set_mount_path(volume);
+    fake_sd_space(ESP_OK, UINT64_MAX);
+    assert(recorder_service_init(&reserve_config) == ESP_OK);
+    const unsigned starts = s_fake_audio_starts;
+    const uint64_t too_small[] =
+    {
+        0U,
+        (uint64_t)reserve_config.capture_reserve_bytes - 1U,
+        reserve_config.capture_reserve_bytes,
+        (uint64_t)reserve_config.capture_reserve_bytes + 63999U,
+    };
+    for (size_t i = 0U; i < sizeof(too_small) / sizeof(too_small[0]); ++i)
+    {
+        fake_sd_space(ESP_OK, too_small[i]);
+        _command(recorder_service_start(), ESP_ERR_NO_MEM);
+        assert(_settled().state == RECORDER_SERVICE_IDLE);
+        assert(s_fake_audio_starts == starts);
+        assert(fake_sd_leases(SD_STORAGE_SERVICE_USAGE_SESSION) == 0U);
+    }
+    const uint64_t partial =
+        (uint64_t)reserve_config.capture_reserve_bytes + 5U * 64000U + 12345U;
+    fake_sd_space(ESP_OK, partial);
+    _command(recorder_service_start(), ESP_OK);
+    snapshot = _settled();
+    assert(snapshot.state == RECORDER_SERVICE_RECORDING);
+    assert(snapshot.max_duration_ms == 5000U);
+    assert(fake_sd_leases(SD_STORAGE_SERVICE_USAGE_SESSION) == 1U);
+    fake_sd_space(ESP_OK, UINT64_MAX);
+    fake_sd_mutate(false);
+    assert(recorder_service_refresh() == ESP_OK);
+    _command(recorder_service_pause(), ESP_OK);
+    snapshot = _settled();
+    assert(snapshot.state == RECORDER_SERVICE_PAUSED);
+    assert(snapshot.max_duration_ms == 5000U);
+    assert(fake_sd_leases(SD_STORAGE_SERVICE_USAGE_SESSION) == 1U);
+    _command(recorder_service_resume(), ESP_OK);
+    assert(_settled().max_duration_ms == 5000U);
+    _command(recorder_service_stop(), ESP_OK);
+    snapshot = _settled();
+    assert(snapshot.state == RECORDER_SERVICE_IDLE);
+    assert(!snapshot.limit_reached);
+    assert(snapshot.max_duration_ms == 60000U);
+    assert(fake_sd_leases(SD_STORAGE_SERVICE_USAGE_SESSION) == 0U);
+    fake_sd_space(ESP_OK, UINT64_MAX);
+    _command(recorder_service_start(), ESP_OK);
+    snapshot = _settled();
+    assert(snapshot.state == RECORDER_SERVICE_RECORDING);
+    assert(snapshot.max_duration_ms == 60000U);
+    _command(recorder_service_stop(), ESP_OK);
+    snapshot = _settled();
+    assert(snapshot.state == RECORDER_SERVICE_IDLE);
+    assert(snapshot.max_duration_ms == 60000U);
+    assert(fake_sd_leases(SD_STORAGE_SERVICE_USAGE_SESSION) == 0U);
+    assert(recorder_service_deinit() == ESP_OK);
+
     char cleanup[512];
     assert(snprintf(cleanup, sizeof(cleanup), "rm -rf '%s' '%s'", volume, other) > 0);
     assert(system(cleanup) == 0);

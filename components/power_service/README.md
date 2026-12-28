@@ -2,9 +2,8 @@
 
 # power_service
 
-Periodically polls the on-board PMU (AXP2101) for battery and charging
-information and for interrupt state, maintains a cached snapshot, and
-publishes it over the event bus.
+Polls the registered power backend for battery and charging information and
+optional interrupts, caches a snapshot and publishes it over the event bus.
 
 ## Public API
 
@@ -21,6 +20,24 @@ Public header `include/power_service.h`:
 - `power_service_get_info()`: copies the most recent valid power information.
 - Publishes the SNAPSHOT_UPDATE, AVAILABILITY_CHANGED, and IRQ subtypes of
   `POWER_SERVICE_MSG`.
+
+## Optional Diagnostics Backend
+
+Boards can register a `diagnostics` callback and a `has_status_led` flag.
+Enabling and reading diagnostics return `ESP_ERR_NOT_SUPPORTED` before
+initialization or when the callback is absent.
+
+- `power_service_diagnostics_enable(active)` changes sampling state, invalidates
+  cached samples and cancels queued tests. The worker discards samples from
+  before the change.
+- `power_service_get_diagnostics()` copies two magnetic field vectors in µT,
+  their individual validity flags and the LED capability without bus access.
+- `power_service_test_output(false)` requests a motor pulse. Pass `true` for
+  the LED. An inactive session returns `ESP_ERR_INVALID_STATE`. An active
+  session without an LED returns `ESP_ERR_NOT_SUPPORTED` for an LED request.
+
+The worker processes one-shot tests during active sampling and calls the
+backend to turn off outputs when diagnostics stop.
 
 ## Configuration and Dependencies
 
@@ -39,6 +56,6 @@ Public header `include/power_service.h`:
 ## Test Boundary
 
 - `tests/host` exists and covers the snapshot cache, availability edges, and
-  the IRQ path.
+  the IRQ path, diagnostic sampling and output requests.
 - The host does not cover PMU I2C, the interrupt line, or the actual battery
   electrical characteristics.

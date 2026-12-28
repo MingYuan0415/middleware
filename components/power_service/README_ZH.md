@@ -2,7 +2,7 @@
 
 # power_service
 
-周期轮询板载 PMU（AXP2101）的电池与充电信息及中断状态，维护缓存快照并经事件总线发布。
+周期轮询板级后端的电池与充电信息及可选中断状态，维护缓存快照并经事件总线发布。
 
 ## 对外 API
 
@@ -14,6 +14,17 @@
 - `power_service_get_snapshot()`：复制缓存快照（含有效性）。
 - `power_service_get_info()`：复制最近一次有效电力信息。
 - 发布 `POWER_SERVICE_MSG` 的 SNAPSHOT_UPDATE、AVAILABILITY_CHANGED、IRQ 子类型。
+
+## 可选诊断后端
+
+注册的板级操作表可提供 `diagnostics` 回调和 `has_status_led` 标志。
+未初始化或未注册回调时，启用和读取诊断的接口返回 `ESP_ERR_NOT_SUPPORTED`。
+
+- `power_service_diagnostics_enable(active)` 切换采样状态，清除旧样本的有效标志和待处理的自检请求。切换前已开始的采样结果会被丢弃。
+- `power_service_get_diagnostics()` 从缓存复制两组磁场向量（µT）、各自的有效标志和状态灯能力，无需访问总线。
+- `power_service_test_output(false)` 请求振动，传入 `true` 请求状态灯。诊断未激活时返回 `ESP_ERR_INVALID_STATE`，激活后请求不存在的状态灯返回 `ESP_ERR_NOT_SUPPORTED`。
+
+采样线程在诊断激活时处理一次性自检请求。退出诊断时，线程调用后端关闭输出。
 
 ## 配置与依赖
 
@@ -29,5 +40,5 @@
 
 ## 测试边界
 
-- `tests/host` 存在，覆盖快照缓存、可用性边沿与 IRQ 路径。
+- `tests/host` 存在，覆盖快照缓存、可用性边沿、IRQ 路径、诊断采样与自检请求。
 - 宿主不覆盖 PMU I2C、中断线与电池实际电气特性。

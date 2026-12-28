@@ -401,6 +401,28 @@ static bool _recorder_header_valid(const recorder_wav_header_t *header,
            (uint64_t)header->data_size + sizeof(*header) <= file_size;
 }
 
+/* Use only complete seconds so the progress display, PCM byte budget and
+ * automatic stop all describe the same amount of audio. */
+static uint32_t _recorder_capture_limit_ms(const recorder_service_config_t *config,
+        uint64_t free_bytes)
+{
+    uint32_t seconds = config->max_duration_seconds;
+    const uint32_t reserve = config->capture_reserve_bytes;
+    if (reserve != 0U)
+    {
+        if (free_bytes < config->minimum_free_bytes || free_bytes <= reserve)
+        {
+            return 0U;
+        }
+        const uint64_t available = (free_bytes - reserve) / RECORDER_BYTES_PER_SECOND;
+        if (available < seconds)
+        {
+            seconds = (uint32_t)available;
+        }
+    }
+    return seconds > UINT32_MAX / 1000U ? UINT32_MAX : seconds * 1000U;
+}
+
 /**
  * @brief Refresh the cached capacity reading from the storage service.
  *
@@ -408,16 +430,16 @@ static bool _recorder_header_valid(const recorder_wav_header_t *header,
  * the resulting snapshot without touching the filesystem. A failed query is
  * cached as invalid instead of being published as "no space left".
  */
-static esp_err_t _recorder_space_refresh(const sd_storage_service_usage_t *usage)
+static esp_err_t _recorder_space_refresh(const sd_storage_service_usage_t *usage,
+        uint64_t *free_bytes)
 {
     uint64_t total_bytes = 0U;
-    uint64_t free_bytes = 0U;
     const esp_err_t result = sd_storage_service_get_space(usage, &total_bytes,
-        &free_bytes);
+        free_bytes);
     _recorder_lock();
     s_recorder.snapshot.space_valid = result == ESP_OK;
     s_recorder.snapshot.space_error = result;
-    s_recorder.snapshot.free_bytes = result == ESP_OK ? free_bytes : 0U;
+    s_recorder.snapshot.free_bytes = result == ESP_OK ? *free_bytes : 0U;
     s_recorder.space_generation = usage->generation;
     _recorder_unlock();
     return result;
@@ -1297,6 +1319,14 @@ static void _recorder_task(void *argument)
      * of it; a timed-out write resumes from the byte it stopped at. */
     size_t playback_pending = 0U;
     size_t playback_offset = 0U;
+    _recorder_lock();
+    const uint32_t limit_ms = s_recorder.snapshot.max_duration_ms;
+    const bool capacity_limited = s_recorder.config.capture_reserve_bytes != 0U;
+    _recorder_unlock();
+    /* Short reads or a fast device clock can put PCM ahead of wall time. */
+    uint64_t remaining_bytes = capacity_limited ?
+                               (uint64_t)(limit_ms / 1000U) * RECORDER_BYTES_PER_SECOND :
+                               UINT64_MAX;
     /* One stream at a time; the command owner reaps before reusing PCM. */
     for (;;)
     {
@@ -1304,6 +1334,7 @@ static void _recorder_task(void *argument)
         _recorder_lock();
         const bool stop = s_recorder.stop_requested;
         const bool paused = s_recorder.snapshot.state == RECORDER_SERVICE_PAUSED;
+        const int64_t capture_start = s_recorder.started_us;
         const bool playback = s_recorder.playback;
         FILE *file = s_recorder.file;
         const uint32_t duration = _recorder_duration_locked(now_us);
@@ -1343,9 +1374,11 @@ static void _recorder_task(void *argument)
             _recorder_warmup_consumed(s_recorder_pcm, discarded);
             continue;
         }
-        if (!playback && (uint64_t)duration >=
-                (uint64_t)s_recorder.config.max_duration_seconds * 1000U)
+        if (!playback && (duration >= limit_ms || remaining_bytes == 0U))
         {
+            _recorder_lock();
+            s_recorder.snapshot.limit_reached = true;
+            _recorder_unlock();
             _recorder_finish(false, ESP_OK, false);
             _recorder_task_park();
             return;
@@ -1427,6 +1460,21 @@ static void _recorder_task(void *argument)
             }
             else
             {
+                /* A pause can land during the blocking read. Discard that
+                 * block even if the user has already resumed the stream. */
+                _recorder_lock();
+                const bool interrupted = s_recorder.snapshot.state == RECORDER_SERVICE_PAUSED ||
+                                         s_recorder.started_us != capture_start;
+                _recorder_unlock();
+                if (interrupted)
+                {
+                    continue;
+                }
+                if (received > remaining_bytes)
+                {
+                    received = (size_t)remaining_bytes;
+                }
+                remaining_bytes -= received;
                 _recorder_apply_capture_shaping(s_recorder_pcm, received);
                 errno = 0;
                 if (fwrite(s_recorder_pcm, 1U, received, file) != received)
@@ -1559,9 +1607,6 @@ esp_err_t recorder_service_init(const recorder_service_config_t *config)
     s_recorder.snapshot.state = RECORDER_SERVICE_IDLE;
     s_recorder.snapshot.last_error = ESP_OK;
     s_recorder.snapshot.space_error = ESP_ERR_INVALID_STATE;
-    s_recorder.snapshot.max_duration_ms = config->max_duration_seconds >
-                                          UINT32_MAX / 1000U ? UINT32_MAX :
-                                          config->max_duration_seconds * 1000U;
     s_recorder.stopping = false;
     _recorder_biquad_design(&s_recorder_high_pass, true);
     _recorder_biquad_design(&s_recorder_low_pass, false);
@@ -1654,6 +1699,7 @@ esp_err_t recorder_service_get_snapshot(recorder_service_snapshot_t *snapshot)
     const int64_t now_us = esp_timer_get_time();
     _recorder_lock();
     *snapshot = s_recorder.snapshot;
+    const recorder_service_config_t config = s_recorder.config;
     snapshot->index_generation = s_recorder.index_generation;
     snapshot->index_revision = s_recorder.index_revision;
     snapshot->index_valid = s_recorder.index_valid;
@@ -1674,6 +1720,12 @@ esp_err_t recorder_service_get_snapshot(recorder_service_snapshot_t *snapshot)
         snapshot->space_valid = false;
         snapshot->space_error = ESP_ERR_INVALID_STATE;
         snapshot->free_bytes = 0U;
+    }
+    if (snapshot->state != RECORDER_SERVICE_RECORDING &&
+            snapshot->state != RECORDER_SERVICE_PAUSED)
+    {
+        snapshot->max_duration_ms = _recorder_capture_limit_ms(&config,
+            snapshot->space_valid ? snapshot->free_bytes : UINT64_MAX);
     }
     return ESP_OK;
 }
@@ -1876,17 +1928,17 @@ static esp_err_t _recorder_start_now(void)
         return setup_result;
     }
     errno = 0;
-    const esp_err_t space_result = _recorder_space_refresh(&s_recorder.usage);
+    uint64_t free_bytes = 0U;
+    const esp_err_t space_result = _recorder_space_refresh(&s_recorder.usage,
+        &free_bytes);
     if (space_result != ESP_OK)
     {
         /* A failed query is not "the card is full". */
         _recorder_usage_release(errno == EIO, space_result);
         return space_result;
     }
-    _recorder_lock();
-    const uint64_t free_bytes = s_recorder.snapshot.free_bytes;
-    _recorder_unlock();
-    if (free_bytes < s_recorder.config.minimum_free_bytes)
+    const uint32_t limit_ms = _recorder_capture_limit_ms(&s_recorder.config, free_bytes);
+    if (free_bytes < s_recorder.config.minimum_free_bytes || limit_ms == 0U)
     {
         _recorder_usage_release(false, ESP_OK);
         return ESP_ERR_NO_MEM;
@@ -1956,6 +2008,10 @@ static esp_err_t _recorder_start_now(void)
     s_recorder.accumulated_duration_ms = 0U;
     s_recorder.stop_requested = false;
     s_recorder.playback = false;
+    s_recorder.snapshot.max_duration_ms = limit_ms;
+    s_recorder.snapshot.limit_reached = false;
+    s_recorder.snapshot.duration_ms = 0U;
+    s_recorder.snapshot.bytes = 0U;
     s_recorder.snapshot.state = RECORDER_SERVICE_RECORDING;
     (void)snprintf(s_recorder.snapshot.name,
                    sizeof(s_recorder.snapshot.name), "%s", path);

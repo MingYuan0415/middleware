@@ -28,8 +28,9 @@
   `storage_ready`；容量查询失败不会被当作空间不足。当前 SD 的
   `storage_generation` / `content_revision` 在 recorder 锁外读取；
   `index_generation` / `index_revision` / `index_valid` / `file_count` /
-  `library_truncated` 在锁内与索引一同复制；`max_duration_ms` 来自初始化配置，
-  UI 用它显示上限与剩余录音时间。
+  `library_truncated` 在锁内与索引一同复制。`max_duration_ms` 在空闲时给出可录时长，
+  开录后固定为本次上限。即使下次可录时长发生变化，UI 也能通过 `limit_reached`
+  判断本次是否达到上限自动停止。
 
 `recorder_service_snapshot_t.name`、`recorder_service_file_t.target.name` 和播放/删除命令均保存
 完整文件路径，容量为 `RECORDER_SERVICE_PATH_BYTES` 字节（含结尾 NUL）；路径拼接超出该容量的
@@ -51,6 +52,9 @@
 - `idf_component.yml`：`idf: ">=5.0"`，本地依赖 `audio_service`、`sd_storage_service`、`mt_log`。
 - 无 Kconfig；运行时由 `recorder_service_config_t` 提供目录、最大录音时长、最小剩余空间、
   采集数字增益（`input_gain_db`，0/6/12/18 dB）与启动丢弃窗口（`warmup_ms`）。
+- `capture_reserve_bytes` 非零时，录音 worker 在开录时检查最小剩余空间，并扣除文件和目录
+  元数据的预留量，按每秒 64,000 字节 PCM 向下取整计算可录秒数，再与配置上限取较小值。
+  不足一秒时拒绝开录。此计算不会阻止其他写入者占用空间。预留量为零时沿用配置时长。
 
 ## 状态与并发
 
@@ -93,7 +97,8 @@
 - 单次音频 I/O 为 512 字节（128 帧 / 8 ms）、超时 50 ms。短传输与 `ESP_ERR_TIMEOUT`
   都是部分进度，不是流故障：录音侧继续读，播放侧从缓冲内未发送的字节重试；
   只有租约失效或驱动错误才结束会话。
-- 失败的录音（IO 错误、时长上限、写头失败）在关闭后删除 `.part` 工作文件；否则库永远
+- 到达时长或 PCM 字节上限时正常保存 WAV，跨越暂停的读取块会被丢弃。
+  失败的录音（I/O 错误或写头失败）在关闭后删除 `.part` 工作文件；否则库永远
   不列出这些名字，用户也无法删除，只会缓慢占满存储卡。
 - 音频流：录音取得 `AUDIO_SERVICE_SESSION_RECORD` 租约（读写），播放取得
   `AUDIO_SERVICE_SESSION_PLAYBACK` 租约（只写）；流任务用租约读写，收尾/错误路径
@@ -171,7 +176,8 @@
   `recorder_service_library_test` 覆盖上限截断标记、按修改时间倒序发布、
   删除至上限后清除截断标记，以及同一秒内两次录音仍取得不同文件名。
   `recorder_service_stream_test` 单独定义 `ESP_PLATFORM`，使用真实 pthread-backed
-  FreeRTOS 流任务与条件变量控制音频读写。覆盖 WAV 长度/头、显式停止、最大时长、
+  FreeRTOS 流任务与条件变量控制音频读写。覆盖 WAV 长度/头、显式停止、
+  时长与字节上限、读取中暂停、
   无命令的播放 EOF、读写错误、创建失败补偿、完成早于创建返回、立即 start/play、
   活跃录音 deinit 与 20 次重复录放，并核对 owner 删除和任务/文件句柄/SESSION 无累计。
   静态栈帧不含完整 libc/VFS/驱动调用链，不能替代真机栈高水位测量。

@@ -2,7 +2,7 @@
 
 # MicroTech Middleware
 
-本仓库提供 MicroTech 固件的通用 ESP-IDF 服务组件。组件以单例服务为主，覆盖日志、事件分发、NVS、时间/RTC alarm、Wi-Fi、天气、电源采样与 IRQ、IMU、音频、可移除 SD 存储和系统轻睡眠。各组件在 `idf_component.yml` 中声明自己的最低 ESP-IDF 版本；本项目使用 ESP-IDF 6.1.x 构建。
+本仓库提供 MicroTech 固件的通用 ESP-IDF 服务组件。组件以单例服务为主，覆盖日志、事件分发、NVS、时间/RTC alarm、Wi-Fi、天气、电源采样与 IRQ、IMU、音频、板级存储和系统轻睡眠。各组件在 `idf_component.yml` 中声明自己的最低 ESP-IDF 版本；本项目使用 ESP-IDF 6.1.x 构建。
 
 ## 组件
 
@@ -12,12 +12,12 @@
 | `event_bus` | 固定容量、线程安全的发布/订阅总线，支持发布者任务和 UI worker 两种分发上下文 | `mt_log`（私有） |
 | `nv_storage` | 管理默认 NVS 分区，提供标量 K-V API 和固定池 Blob 注册/校验/默认值回退 | `freertos`、`nvs_flash`、`mt_log`（私有） |
 | `app_storage` | 在注入根目录下提供按应用隔离的文件存储：严格名称校验、带 CRC 信封、`fsync`+`rename` 原子替换与临时文件恢复 | `freertos`、`vfs`（私有） |
-| `power_service` | 通过板级操作表采样 PMU，并以独立周期消费 latched IRQ；缓存快照并发布状态/IRQ 事件 | `event_bus`；`mt_log`、`esp_timer`（私有） |
+| `power_service` | 通过板级 ops 表采样电源后端，轮询可选中断，缓存快照并发布状态/IRQ 事件，并提供两路磁传感器、电机和 V1.0 LED 的可选诊断 | `event_bus`；`mt_log`、`esp_timer`（私有） |
 | `imu_service` | 周期采样 QMI8658C 适配器，缓存带 sequence 的三轴快照并发布状态/中断事件 | `event_bus`；`mt_log`、`esp_timer`（私有） |
 | `audio_service` | 以独占租约管理 BSP ES8311/NS4150B 全双工 PCM、音量、静音和 PA 生命周期 | `bsp`；`freertos`、`mt_log`（私有） |
 | `camera_service` | P4 的 320x480 RGB565 三缓冲预览 | `bsp`、`freertos`、`heap`、`esp_driver_ppa`（私有） |
 | `photo_service` | SD 卡照片索引、图像解码与 PNG 保存 | `freertos`、`heap`、`sd_storage_service`、`vfs`、`espressif__libpng`、`espressif__esp_new_jpeg`（私有） |
-| `sd_storage_service` | 通过板级 mount adapter 管理可移除存储生命周期，不绑定 SDSPI/SDMMC 实现；公开阶段/代际快照、容量查询、格式化，并以代际校验的 ACCESS/SESSION/MAINTENANCE 使用权协调消费者 | `freertos`、`mt_log`（私有） |
+| `sd_storage_service` | 通过板级适配器管理单个存储卷的生命周期，不绑定 SDSPI/SDMMC 实现。公开阶段/代际快照、容量查询、格式化，并以代际校验的 ACCESS/SESSION/MAINTENANCE 使用权协调消费者 | `freertos`、`mt_log`（私有） |
 | `file_service` | 专属 worker 执行异步存储控制与 UTF-8 文件浏览；4 个会话、16 项批次、初始化时 PSRAM 优先有界池、槽引用队列、复制结果、带代次/修订号的删除与维护确认 | `sd_storage_service`；`fatfs`、`freertos`、`heap`、`mt_log`（私有） |
 | `timer_service` | 以单调时间维护倒计时、秒表和专注阶段，提供线程安全 snapshot、完成回调与命令状态机 | `esp_common`、`freertos` |
 | `recorder_service` | 独占录音音频会话和 SD WAV 文件；专属 worker 执行录音、播放、删除和 finalize；扫描持 ACCESS，录音/播放持 SESSION，容量、代次及内容修订均来自 SD owner，UI 只读缓存 | `audio_service`、`sd_storage_service`；`esp_timer`、`mt_log`（私有） |
@@ -63,9 +63,16 @@ idf_component_register(SRCS "app.c" REQUIRES connectivity_manager event_bus)
 
 - `imu_service` 的板级表要求 `read`，并可提供 `is_available`、`configure`、`set_enabled` 和 `poll_interrupt`。初始化会把运行时 `sample_rate_hz` 同时用于硬件 ODR 和 worker 周期。公共 API 支持 init/start、stop/deinit、suspend/resume、缓存 `get_snapshot` 和同步 `read`。
 - `audio_service_init_config_t` 同时提供 PCM、初始音量、mute 和 PA；`audio_service_get_config()` 返回当前有效 PCM 格式。消费者先 `audio_service_acquire()` 取得 RECORD/PLAYBACK/MAINTENANCE 租约，再用带租约的 read/write；释放只接受当前 token，失配不会停止 DMA。租约跨 suspend 保留，存在租约时 deinit 返回 `ESP_ERR_INVALID_STATE`。服务不发布 event bus 消息。
-- `sd_storage_service` 的 adapter 提供 mount/unmount/is_mounted；普通 `init/start(config)` 从不格式化。破坏性恢复只能由显式 `sd_storage_service_recover_and_mount(config)` 发起。
+- `sd_storage_service` 为 `file_service` 管理单个存储卷。Waveshare S3/P4 在 `/sdcard` 挂载可移除 SD 卡，
+  Mosaico 在 `/media` 挂载独立的 MicroTech NAND 卷。应用数据分区 `/data` 单独管理。
+  存储适配器提供 mount/unmount/is_mounted。普通 `init/start(config)` 从不格式化。
+  破坏性恢复只能由显式 `sd_storage_service_recover_and_mount(config, expected_generation)` 发起。
 - 介质故障按「确认」处理，而非一次失败即卸载：`sd_storage_service_usage_report_fault()` 先累计计数，只有连续两次上报之间没有任何成功的介质访问（容量查询、内容变更、格式化、重新挂载）才置 `faulted` 并推进代际。单次瞬时超时（抢占、接触不良、时钟变化）因此不会升级成「存储卡未挂载」，用户无需手动重新挂载。
-- `power_service` 的 `poll_irq` 返回已消费的 AXP2101 latched status。非零状态以 `POWER_SERVICE_MSG_SUB_TYPE_IRQ` 和 `power_service_irq_event_t` 发布；该边沿事件使用 flags `0`，不会被 `EVENT_BUS_PUBLISH_FLAG_UI_LATEST` 覆盖。遥测快照仍按独立周期更新。
+- `power_service` 的板级 ops 要求 `get_info`，并可提供 availability、IRQ 轮询和诊断。提供 IRQ 轮询时，
+  `poll_irq` 返回已消费的 latched status。非零状态以 `POWER_SERVICE_MSG_SUB_TYPE_IRQ` 和
+  `power_service_irq_event_t` 发布。该边沿事件使用 flags `0`，不会被 `EVENT_BUS_PUBLISH_FLAG_UI_LATEST` 覆盖。
+  遥测快照仍按独立周期更新。AXP2101 使用该 IRQ 路径，ESP-Mosaico 使用 BQ27220，没有 AXP IRQ。
+  可选诊断覆盖两路磁传感器、电机和 V1.0 LED。详见 [power_service](components/power_service/README_ZH.md)。
 - `time_service` 的 RTC 表要求 alarm 功能要么全部不提供，要么完整提供 configure/disable/get_status/clear/poll_interrupt。`time_service_alarm_*` 管理重复 UTC 日历 alarm；worker 以固定 100 ms 周期轮询低有效 RTC_INT，并用 flags `0` 发布 `TIME_SERVICE_MSG_SUB_TYPE_RTC_ALARM` sequence 事件。
 - `connectivity_manager` 管理 Wi-Fi 档案与扫描优先的有界连接周期。无线电按需启动。Device Link 通过 `request_save_profile()` 保存网络，CONNECT 单独发起连接。
 - `device_link_service` worker 是 ACL、Numeric Comparison 确认、`command_rx`/`server_tx` 投递和清理义务的逻辑 owner。生产队列和 TX completion 通过 task notification 唤醒；worker 按最近绝对 deadline 等待并在每个循环出口 sweep。所有迟到事件以 `{generation, flow_id, token, kind, conn_handle}` 过滤。本地撤销入队不代表完成；worker 在 revoke journal 消失前保持广告暂停并按 100 ms 周期继续推进。
@@ -114,7 +121,7 @@ Manager 偏好和内置 App 状态，data 挂载后由 `fs_storage_wipe_data()` 
 - `nv_storage` 成功初始化后独占默认 NVS 分区生命周期。键最长 15 字节，Blob 注册池为 16 项；注册数据缓冲和回调必须存活到成功反初始化。Blob 加载会冻结注册表，但回调执行时不持锁。
 - Connectivity 公共请求是非阻塞接纳操作，扫描快照最多保存 5 条记录；SSID 上限 32 字节；个人网络密码上限 64 字节（契约边界，1..64 均接受，物理关联失败留作操作结果）。`wifi_service` 公共接口仅保留给 manager 和底层测试。Connectivity、Wi-Fi、天气、时间、电源、IMU、音频、SD、Chore 和系统 PM 的挂起、等待、I/O 或反初始化接口可能阻塞，生命周期调用必须由上层串行化。`chore_service` 的 job 回调本身运行在 worker 上，可在其中调用其他服务 API，但必须短时返回并遵守各服务的上下文限制。
 - `system_pm` 接受 1 至 4 个唯一 RTC GPIO 唤醒源，且有效电平必须一致。唤醒回调应只通知其他 worker；外设准备和恢复钩子运行在 PM worker 中，可以阻塞但必须遵守配置超时。
-- Light sleep 停止 APB/SPI 时钟，板级 SD 走 SPI 且不持有 PM lock，因此在途的卡传输会超时为 `0x107`，并被存储层判为介质故障而卸载。`recorder_service` 的录音/播放会话持有 SESSION 使用权，宿主 app 的 standby 准入必须在 prepare 之前和最后一次 commit 之前都用 `recorder_service_is_busy()` 拒绝，不能只在 PM tick 的 admission 检查一次。
+- Light sleep 停止 APB/SPI 时钟，ESP32-S3 板级 SD 走 SPI 且不持有 PM lock，因此在途的卡传输会超时为 `0x107`，并被存储层判为介质故障而卸载。`recorder_service` 的录音/播放会话持有 SESSION 使用权，宿主 app 的 standby 准入必须在 prepare 之前和最后一次 commit 之前都用 `recorder_service_is_busy()` 拒绝，不能只在 PM tick 的 admission 检查一次。
 - `SYSTEM_PM_DEVELOPMENT_MODE=y` 不是让 USB Serial/JTAG 在 light sleep 中继续工作；ESP32-S3 硬件不支持这一点。该模式在 USB 主机连接时跳过 app standby（显示仍可熄灭），并启用 IDF 的自动睡眠连接保护；拔出 USB 后恢复正常 light sleep。
 - ESP32-S3 板级的 EXIO3/5/6 经过 TCA9554，只能由 time/power/IMU worker 轮询，不能成为 RTC GPIO 唤醒源。触摸唤醒尚未实现，GPIO21 未注册；实际 wake descriptor 仍只有 GPIO0 低电平。
 

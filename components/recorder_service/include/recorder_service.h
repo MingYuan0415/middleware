@@ -59,6 +59,13 @@ typedef struct recorder_service_config
      * tests use.
      */
     uint32_t warmup_ms;
+    /**
+     * @brief Space excluded from the PCM budget for headers and allocation.
+     *
+     * A nonzero reserve limits a take to the whole seconds that fit at
+     * start time. Zero keeps the configured duration and admission floor.
+     */
+    uint32_t capture_reserve_bytes;
 } recorder_service_config_t;
 
 /** @brief Exact storage epoch and full backend path selected from the index. */
@@ -89,7 +96,8 @@ typedef struct recorder_service_snapshot
     bool index_valid; /**< Whether a complete index has been published. */
     size_t file_count; /**< Recordings published in the current index. */
     bool library_truncated; /**< The medium holds more recordings than the index. */
-    uint32_t max_duration_ms; /**< Configured recording limit. */
+    uint32_t max_duration_ms; /**< Current take limit or idle capacity estimate. */
+    bool limit_reached; /**< The stream stopped at its duration or PCM budget. */
     char name[RECORDER_SERVICE_PATH_BYTES]; /**< Full backend path of the file. */
     esp_err_t last_error;
 } recorder_service_snapshot_t;

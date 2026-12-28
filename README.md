@@ -5,7 +5,7 @@
 This repository provides the general-purpose ESP-IDF service components of the
 MicroTech firmware. The components are mostly singleton services and cover
 logging, event dispatch, NVS, time/RTC alarm, Wi-Fi, weather, power sampling and
-IRQ, IMU, audio, removable SD storage, and system light sleep. Each component
+IRQ, IMU, audio, board storage, and system light sleep. Each component
 declares its own minimum ESP-IDF version in `idf_component.yml`; this project
 builds with ESP-IDF 6.1.x.
 
@@ -17,15 +17,15 @@ builds with ESP-IDF 6.1.x.
 | `event_bus` | Fixed-capacity, thread-safe publish/subscribe bus supporting two dispatch contexts, publisher task and UI worker | `mt_log` (private) |
 | `nv_storage` | Manages the default NVS partition, provides a scalar K-V API and fixed-pool Blob registration/validation/default fallback | `freertos`, `nvs_flash`, `mt_log` (private) |
 | `app_storage` | Per-application file storage under an injected root: strict names, CRC-protected envelopes, `fsync` + `rename` replacement and interrupted-temp recovery | `freertos`, `vfs` (private) |
-| `power_service` | Samples the PMU through the board-level ops table and consumes latched IRQs on an independent period; caches snapshots and publishes state/IRQ events | `event_bus`; `mt_log`, `esp_timer` (private) |
+| `power_service` | Samples the board power backend through the ops table, polls optional interrupts, caches snapshots, publishes state/IRQ events, and exposes optional diagnostics for two magnetic sensors, a motor, and the V1.0 LED | `event_bus`; `mt_log`, `esp_timer` (private) |
 | `imu_service` | Periodically samples the QMI8658C adapter, caches a three-axis snapshot with sequence, and publishes state/interrupt events | `event_bus`; `mt_log`, `esp_timer` (private) |
 | `audio_service` | Manages BSP ES8311/NS4150B full-duplex PCM, volume, mute, and PA lifecycle under an exclusive lease | `bsp`; `freertos`, `mt_log` (private) |
 | `camera_service` | Triple-buffered 320x480 RGB565 preview on P4 | `bsp`, `freertos`, `heap`, `esp_driver_ppa` (private) |
-| `photo_service` | SD photo indexing, image decoding and PNG saves | `freertos`, `heap`, `sd_storage_service`, `vfs`, `espressif__libpng`, `espressif__esp_new_jpeg` (private) |
-| `sd_storage_service` | Manages the removable storage lifecycle through board-level mount adapters without binding to SDSPI/SDMMC implementations; exposes phase/generation snapshots, capacity queries, and formatting, and coordinates consumers with generation-validated ACCESS/SESSION/MAINTENANCE usage rights | `freertos`, `mt_log` (private) |
+| `photo_service` | Photo indexing, image decoding and PNG saves | `freertos`, `heap`, `sd_storage_service`, `vfs`, `espressif__libpng`, `espressif__esp_new_jpeg` (private) |
+| `sd_storage_service` | Board-neutral mount owner for one storage volume through board-level mount adapters, without binding to SDSPI/SDMMC implementations. Exposes phase/generation snapshots, capacity queries, and formatting, and coordinates consumers with generation-validated ACCESS/SESSION/MAINTENANCE usage rights | `freertos`, `mt_log` (private) |
 | `file_service` | Dedicated worker executes asynchronous storage control and UTF-8 file browsing; 4 sessions, 16-entry batches, PSRAM-first bounded pool at init, slot reference queue, copied results, deletion with generation/revision and maintenance confirmation | `sd_storage_service`; `fatfs`, `freertos`, `heap`, `mt_log` (private) |
 | `timer_service` | Maintains countdown, stopwatch, and focus phases on monotonic time; provides a thread-safe snapshot, completion callbacks, and a command state machine | `esp_common`, `freertos` |
-| `recorder_service` | Exclusive recording audio session and SD WAV files; dedicated worker performs recording, playback, deletion, and finalize; scanning holds ACCESS, recording/playback hold SESSION, capacity, generation, and content revision all come from the SD owner, and the UI only reads the cache | `audio_service`, `sd_storage_service`; `esp_timer`, `mt_log` (private) |
+| `recorder_service` | Exclusive recording audio session and WAV files on the mounted volume; dedicated worker performs recording, playback, deletion, and finalize; scanning holds ACCESS, recording/playback hold SESSION, capacity, generation, and content revision all come from the storage service, and the UI only reads the cache | `audio_service`, `sd_storage_service`; `esp_timer`, `mt_log` (private) |
 | `system_pm` | Serially executes peripheral sleep hooks, ESP32 light sleep, and wake resume, and manages the CPU maximum frequency lock | `mt_log` and ESP-IDF PM/GPIO/hardware support components (private) |
 | `time_service` | Maintains the configured local time zone (product default `CST-8`), RTC/calendar alarm bridging, clock trustworthiness, and system-level asynchronous SNTP sync | `event_bus`, `nv_storage`, network stack, etc. (private) |
 | `connectivity_manager` | Owns Wi-Fi policy, saved profiles, bounded automatic recovery, single-target manual connections, foreground preemption and standby. The radio starts lazily. Idle and recovery windows limit unconnected radio time. | `event_bus`; `nv_storage`, `wifi_service` (private) |
@@ -99,9 +99,12 @@ and the UI dispatcher have stopped.
   only accepts the current token, and a mismatch does not stop DMA. Leases
   survive suspend, and deinit returns `ESP_ERR_INVALID_STATE` while any lease
   exists. The service publishes no event bus messages.
-- `sd_storage_service`'s adapter provides mount/unmount/is_mounted; ordinary
-  `init/start(config)` never formats. Destructive recovery can only be initiated
-  by an explicit `sd_storage_service_recover_and_mount(config)`.
+- `sd_storage_service` manages one volume for `file_service`. Waveshare S3 and
+  P4 use removable SD at `/sdcard`. Mosaico uses the independent MicroTech
+  NAND volume at `/media`. The application data partition at `/data` is separate.
+  The storage adapter provides mount/unmount/is_mounted. Ordinary
+  `init/start(config)` never formats. Destructive recovery requires an explicit
+  `sd_storage_service_recover_and_mount(config, expected_generation)`.
 - Media faults are treated as "confirmation" rather than unmounting on a single
   failure: `sd_storage_service_usage_report_fault()` accumulates a count first,
   and only when no media access succeeded between two consecutive reports
@@ -109,11 +112,11 @@ and the UI dispatcher have stopped.
   and advance the generation. A single transient timeout (preemption, poor
   contact, clock change) therefore does not escalate into "storage card not
   mounted", and the user does not need to remount manually.
-- `power_service`'s `poll_irq` returns the consumed AXP2101 latched status. A
-  non-zero status is published with `POWER_SERVICE_MSG_SUB_TYPE_IRQ` and
-  `power_service_irq_event_t`; this edge event uses flags `0` and is not
-  overwritten by `EVENT_BUS_PUBLISH_FLAG_UI_LATEST`. Telemetry snapshots still
-  update on their own period.
+- `power_service`'s board ops require `get_info` and may provide availability, IRQ polling, and diagnostics. Where provided,
+  `poll_irq` returns the consumed latched status. A non-zero status is published with `POWER_SERVICE_MSG_SUB_TYPE_IRQ` and
+  `power_service_irq_event_t`. This edge event uses flags `0` and is not overwritten by `EVENT_BUS_PUBLISH_FLAG_UI_LATEST`.
+  Telemetry snapshots still update on their own period. AXP2101 uses this IRQ path, while ESP-Mosaico uses BQ27220 without
+  AXP IRQ. Optional diagnostics cover two magnetic sensors, a motor, and the V1.0 LED. See [power_service](components/power_service/README.md).
 - `time_service`'s RTC table requires the alarm capability to be either
   entirely absent or fully provided as configure/disable/get_status/clear/
   poll_interrupt. `time_service_alarm_*` manages repeating UTC calendar alarms;
@@ -285,7 +288,7 @@ changing Kconfig run
   levels must be identical. Wake callbacks should only notify other workers;
   peripheral preparation and resume hooks run in the PM worker, may block, but
   must respect the configured timeouts.
-- Light sleep stops the APB/SPI clocks, and the board SD runs over SPI without
+- Light sleep stops the APB/SPI clocks, and the ESP32-S3 SD runs over SPI without
   holding a PM lock, so an in-flight card transfer times out with `0x107` and is
   judged a media fault and unmounted by the storage layer. `recorder_service`
   recording/playback sessions hold SESSION usage rights, so the host app's

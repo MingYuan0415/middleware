@@ -42,6 +42,11 @@ typedef enum
 
 static power_service_power_ops_t s_power_ops;
 static power_service_config_t s_config;
+static power_service_diagnostics_t s_diagnostics;
+static bool s_diagnostics_active;
+static bool s_test_motor;
+static bool s_test_led;
+static uint32_t s_diagnostics_epoch;
 static bool s_power_ops_registered;
 static bool s_initialized;
 static TaskHandle_t s_worker;
@@ -302,7 +307,7 @@ static uint32_t _worker_wait_ms(int64_t next_sample_at_ms)
     const int64_t until_sample_ms = next_sample_at_ms - now_ms;
     /* Without a PMU interrupt source there is nothing to poll; wake at the
      * telemetry period instead of spinning at the IRQ polling period. */
-    uint32_t wait_ms = s_power_ops.poll_irq != NULL ?
+    uint32_t wait_ms = (s_power_ops.poll_irq || s_power_ops.diagnostics) ?
                        s_config.irq_poll_interval_ms : s_config.poll_interval_ms;
     if (until_sample_ms < (int64_t)wait_ms)
     {
@@ -311,11 +316,97 @@ static uint32_t _worker_wait_ms(int64_t next_sample_at_ms)
     return wait_ms == 0U ? 1U : wait_ms;
 }
 
+esp_err_t power_service_diagnostics_enable(bool active)
+{
+    esp_err_t result = ESP_ERR_NOT_SUPPORTED;
+    taskENTER_CRITICAL(&s_state_lock);
+    if (s_initialized && s_power_ops.diagnostics != NULL)
+    {
+        s_diagnostics_active = active;
+        ++s_diagnostics_epoch;
+        s_test_led = false;
+        s_test_motor = false;
+        memset(s_diagnostics.valid, 0, sizeof(s_diagnostics.valid));
+        result = ESP_OK;
+    }
+    taskEXIT_CRITICAL(&s_state_lock);
+    return result;
+}
+
+esp_err_t power_service_get_diagnostics(power_service_diagnostics_t *snapshot)
+{
+    if (snapshot == NULL)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t result = ESP_ERR_NOT_SUPPORTED;
+    taskENTER_CRITICAL(&s_state_lock);
+    if (s_initialized && s_power_ops.diagnostics != NULL)
+    {
+        *snapshot = s_diagnostics;
+        snapshot->has_status_led = s_power_ops.has_status_led;
+        result = ESP_OK;
+    }
+    taskEXIT_CRITICAL(&s_state_lock);
+    return result;
+}
+
+esp_err_t power_service_test_output(bool led)
+{
+    esp_err_t result = ESP_ERR_INVALID_STATE;
+    taskENTER_CRITICAL(&s_state_lock);
+    if (s_initialized && s_diagnostics_active && s_power_ops.diagnostics != NULL)
+    {
+        if (led && !s_power_ops.has_status_led)
+        {
+            result = ESP_ERR_NOT_SUPPORTED;
+        }
+        else
+        {
+            s_test_led |= led;
+            s_test_motor |= !led;
+            result = ESP_OK;
+        }
+    }
+    taskEXIT_CRITICAL(&s_state_lock);
+    return result;
+}
+
+static void _worker_diagnostics(bool *was_active, bool stop)
+{
+    if (!s_power_ops.diagnostics)
+    {
+        return;
+    }
+    taskENTER_CRITICAL(&s_state_lock);
+    const bool active = !stop && s_diagnostics_active;
+    const uint32_t epoch = s_diagnostics_epoch;
+    const bool motor = s_test_motor;
+    const bool led = s_test_led;
+    s_test_motor = false;
+    s_test_led = false;
+    taskEXIT_CRITICAL(&s_state_lock);
+    if (active || *was_active)
+    {
+        power_service_diagnostics_t sample = {0};
+        s_power_ops.diagnostics(active, active && motor, active && led,
+                                sample.field_ut, sample.valid);
+        taskENTER_CRITICAL(&s_state_lock);
+        if (epoch == s_diagnostics_epoch)
+        {
+            s_diagnostics = sample;
+        }
+        taskEXIT_CRITICAL(&s_state_lock);
+    }
+    *was_active = active;
+}
+
 static void _power_worker(void *context)
 {
     (void)context;
     uint32_t commands = 0;
     xTaskNotifyWait(0, UINT32_MAX, &commands, portMAX_DELAY);
+    bool diagnostics_active = false;
     bool stop = (commands & POWER_SERVICE_CMD_STOP) != 0;
     if (!stop)
     {
@@ -336,6 +427,7 @@ static void _power_worker(void *context)
                                     s_config.poll_interval_ms;
             }
             _worker_poll_irq(&consecutive_irq_failures);
+            _worker_diagnostics(&diagnostics_active, false);
 
             commands = 0;
             xTaskNotifyWait(0, UINT32_MAX, &commands,
@@ -348,6 +440,7 @@ static void _power_worker(void *context)
         }
     }
 
+    _worker_diagnostics(&diagnostics_active, true);
     taskENTER_CRITICAL(&s_state_lock);
     s_state = POWER_SERVICE_STATE_STOPPED;
     s_worker = NULL;
@@ -373,6 +466,13 @@ esp_err_t power_service_register_power_ops(const power_service_power_ops_t *ops)
     }
     else
     {
+        s_diagnostics = (power_service_diagnostics_t)
+        {
+            0
+        };
+        s_diagnostics_active = false;
+        s_test_led = false;
+        s_test_motor = false;
         s_power_ops = *ops;
         s_power_ops_registered = true;
     }
