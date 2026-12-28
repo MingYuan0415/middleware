@@ -207,31 +207,38 @@ esp_err_t device_link_service_revoke_binding(void);
 bool device_link_service_pending_confirmation(void);
 
 /**
- * @brief Close the binding window and suspend the service before standby.
+ * @brief Stop the BLE host and controller before manual light sleep.
  *
- * The suspend command joins the worker FIFO, so an open that raced into the
- * queue first is closed by the suspend itself; the service then has no
- * window and the suspended flag is set. The call waits (bounded by
- * timeout_ms, or forever with DEVICE_LINK_SERVICE_WAIT_FOREVER) until the
- * worker applied the state, so standby preparation can rely on it. On
- * timeout the command may still be applied later (it only ever closes the
- * window); the caller must treat the result as unknown and re-check.
+ * The worker rechecks standby admission in FIFO order. An active link,
+ * pairing window or reconnect requirement vetoes standby. A temporary
+ * stop preserves the saved Bluetooth policy and peer store. Follow success
+ * or timeout with resume on wake or rollback, as the command may run late.
  *
  * @param[in] timeout_ms Maximum wait for the state to be applied.
- * @return ESP_OK when applied, ESP_ERR_TIMEOUT, or a queue error.
+ * @return ESP_OK when the radio is off, ESP_ERR_INVALID_STATE on rejection,
+ *         ESP_ERR_TIMEOUT, or a queue error.
  */
 esp_err_t device_link_service_suspend(uint32_t timeout_ms);
 
 /**
- * @brief Restore the idle state after suspend.
+ * @brief Close pairing admission before explicit shutdown or restart.
  *
- * Resume clears the suspended flag only; it never opens a pairing window.
- * A window is opened exclusively by an explicit
- * device_link_service_open_window() call from user action, so a wake or
- * standby rollback cannot create binding material silently.
+ * Bound and connected peers may remain until power-off. Use resume if
+ * shutdown is cancelled or preparation times out.
  *
- * @param[in] timeout_ms Reserved for lifecycle symmetry.
- * @return ESP_OK when admitted; otherwise a lifecycle error.
+ * @param[in] timeout_ms Maximum wait for the pairing window to close.
+ * @return ESP_OK when applied, ESP_ERR_TIMEOUT, or a lifecycle or queue error.
+ */
+esp_err_t device_link_service_prepare_shutdown(uint32_t timeout_ms);
+
+/**
+ * @brief Queue recovery after wake or rollback.
+ *
+ * The worker restores the runtime and slow advertising when enabled,
+ * respecting any newer settings request. No pairing window opens.
+ *
+ * @param[in] timeout_ms Maximum wait for space in the worker queue.
+ * @return ESP_OK when admitted, otherwise a timeout, lifecycle or queue error.
  */
 esp_err_t device_link_service_resume(uint32_t timeout_ms);
 
@@ -252,11 +259,11 @@ bool device_link_service_is_active(void);
 /**
  * @brief Report whether the service blocks standby.
  *
- * The current conservative product policy treats an open or deferred binding
- * window and every connected ACL as busy, so standby never suspends a live
- * BLE transport.
+ * An open or deferred binding window, a connected ACL and Bluetooth power
+ * transitions or cleanup block standby. With Bluetooth enabled, a bound or
+ * unverified peer store also blocks standby to preserve reconnect advertising.
  *
- * @return true while a window is open/deferred or a client is connected.
+ * @return true while the service requires the system to stay awake.
  */
 bool device_link_service_is_busy(void);
 

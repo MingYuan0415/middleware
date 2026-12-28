@@ -32,8 +32,20 @@ Public header `include/device_link_service.h`:
   desired/effective/policy_error.
 - `release_startup_gate()`: the `FACTORY_RESET_GATED` start-up mode commits
   visibility after the reset domain has been cleared.
-- `suspend()` / `resume()` / `get_status()` / `is_active()` / `is_busy()`:
-  standby and status queries.
+- `get_status()`, `is_active()` and `is_busy()` expose service status, the
+  pairing window and standby eligibility. Open or deferred windows, active
+  connections, radio transitions, cleanup and recovery block manual standby.
+  With Bluetooth enabled, a verified bond, a pending revoke or an unknown
+  binding state also blocks standby. The screen can turn off while slow
+  advertising allows a bound phone to reconnect. Disabling Bluetooth releases
+  this requirement even if the bond persists.
+- `suspend()` rechecks eligibility in the worker and confirms manual standby
+  only after the host and controller have stopped. The saved Bluetooth policy
+  and peer store survive the temporary stop. `prepare_shutdown()` closes the
+  pairing window for explicit shutdown or restart even with a bound phone.
+  After either call succeeds or times out, queue `resume()` on wake or
+  rollback. The worker restores slow advertising when enabled and honors
+  newer settings requests without opening a pairing window.
 - `include/device_link_wifi_adapter.h` provides the GET_INFO firmware triple,
   the submission adapter from Device Link operations to `connectivity_manager`,
   and the bridge lifecycle.
@@ -54,14 +66,18 @@ Public header `include/device_link_service.h`:
   monotonic `generation` across service restarts in the same boot.
 - GATT/SMP facts are retained by NimBLE callbacks, which wake this owner; the
   callbacks never update LVGL or publish application events directly.
-- Bluetooth disable and a full deinit share the shutdown phase: stop advertising
-  and the window, close the connection entry through a host barrier, clear the
-  logical session, wait for disconnection plus revoke cleanup, and release the
+- Bluetooth disable, manual standby and a full deinit share the shutdown phase.
+  The worker stops advertising, closes the pairing window, blocks new
+  connections through a host barrier, clears the
+  logical session, waits for disconnection and revoke cleanup, and releases the
   runtime after a second barrier confirms. Normal cleanup waits do not consume
-  failure attempts; a timeout retains the phase and resources, and a later
-  request or deinit can continue. Enabling again first completes this round of
-  release; after success there is no fixed cooldown.
-- A latched peer-store failure that blocks cleanup returns an error with the
+  failure attempts. A failed standby preparation restores the previous policy.
+- After a Bluetooth policy timeout or exhausted retries, the worker retains
+  unfinished cleanup. Cleanup and wake recovery retry after one second with
+  exponential backoff capped at 30 seconds. These retries leave the stored
+  policy untouched. A new settings request takes priority and completes any
+  outstanding release before restarting the host.
+- During deinit, a latched peer-store failure returns an error with the
   host and its obligations retained. Three explicit cleanup errors pause the
   worker and return the error; another deinit resumes cleanup. Pending work
   does not consume that limit. The worker stops and releases the BLE runtime.
@@ -100,6 +116,7 @@ Public header `include/device_link_service.h`:
 ## Test Boundary
 
 - `tests/host` exists; it uses fake `connectivity_manager`, `event_bus`, and
-  `nv_storage` to cover the window, confirmation, revoke, and Wi-Fi adapter.
+  `nv_storage` to cover the window, confirmation, revoke, Wi-Fi adapter,
+  standby, wake, policy changes and recovery after cleanup timeouts.
 - The host does not cover NimBLE callback timing, NVS persistence, RF, or
   Android interoperability.

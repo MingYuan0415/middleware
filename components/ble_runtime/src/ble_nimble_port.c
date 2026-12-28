@@ -4870,6 +4870,27 @@ static void _ble_nimble_port_link_diag_finish(
 }
 #endif
 
+static void _ble_nimble_port_log_params(const char *event, const ble_gap_manager_snapshot_t *link,
+                                        int status, int lookup, const struct ble_gap_conn_desc *desc)
+{
+    if (lookup != 0)
+    {
+        LOG_W("%s gen=%" PRIu32 " handle=%u status=%d lookup=%d",
+              event, link->generation, link->conn_handle, status, lookup);
+        return;
+    }
+    LOG_I("%s gen=%" PRIu32 " handle=%u interval_us=%u latency=%u timeout_ms=%u status=%d",
+          event, link->generation, link->conn_handle, desc->conn_itvl * 1250U,
+          desc->conn_latency, desc->supervision_timeout * 10U, status);
+#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
+    if (s_link_diag.active && s_link_diag.generation == link->generation)
+    {
+        s_link_diag.interval_us = desc->conn_itvl * 1250U;
+        s_link_diag.interval_latency = desc->conn_latency;
+    }
+#endif
+}
+
 static int _ble_nimble_port_gap_event(
     struct ble_gap_event *event, void *arg)
 {
@@ -4953,7 +4974,8 @@ static int _ble_nimble_port_gap_event(
             bool found = false;
             uint32_t replay_actions = BLE_LINK_SEC_ACTION_NONE;
 
-            if (ble_gap_conn_find(event->connect.conn_handle, &desc) == 0)
+            const int lookup = ble_gap_conn_find(event->connect.conn_handle, &desc);
+            if (lookup == 0)
             {
                 found = true;
                 /* Controller privacy reports the normalized identity in
@@ -5003,6 +5025,7 @@ static int _ble_nimble_port_gap_event(
                 _ble_nimble_port_link_diag_reset(
                     event->connect.conn_handle, snapshot.generation);
 #endif
+                _ble_nimble_port_log_params("link", &snapshot, 0, lookup, &desc);
                 /* Install the exact candidate before replay publishes verified
                  * bond actions. ENC_CHANGE can precede a delayed CONNECT, and
                  * the publication must be able to mark this ACL provisional. */
@@ -5096,28 +5119,29 @@ static int _ble_nimble_port_gap_event(
             _ble_nimble_port_link_diag_maybe_log(now_ms);
         }
         return 0;
+#endif
     case BLE_GAP_EVENT_CONN_UPDATE:
     {
-        if (s_link_diag.active &&
-                s_link_diag.conn_handle == event->conn_update.conn_handle)
+        ble_gap_manager_snapshot_t snapshot;
+        if (_ble_nimble_port_gap_snapshot(&snapshot) != ESP_OK || !snapshot.connected ||
+                snapshot.conn_handle != event->conn_update.conn_handle)
         {
-            const uint32_t now_ms =
-                (uint32_t)(esp_timer_get_time() / 1000U);
-            struct ble_gap_conn_desc desc;
-
+            return 0;
+        }
+        struct ble_gap_conn_desc desc;
+        const int lookup = ble_gap_conn_find(snapshot.conn_handle, &desc);
+        _ble_nimble_port_log_params("update", &snapshot, event->conn_update.status, lookup, &desc);
+#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
+        if (s_link_diag.active && s_link_diag.generation == snapshot.generation)
+        {
             s_link_diag.interval_count++;
             s_link_diag.interval_status = event->conn_update.status;
-            if (ble_gap_conn_find(event->conn_update.conn_handle,
-                                  &desc) == 0)
-            {
-                s_link_diag.interval_us = desc.conn_itvl * 1250U;
-                s_link_diag.interval_latency = desc.conn_latency;
-            }
-            _ble_nimble_port_link_diag_maybe_log(now_ms);
+            _ble_nimble_port_link_diag_maybe_log(
+                (uint32_t)(esp_timer_get_time() / 1000U));
         }
+#endif
         return 0;
     }
-#endif
     case BLE_GAP_EVENT_MTU:
         if (event->mtu.channel_id != BLE_L2CAP_CID_ATT)
         {

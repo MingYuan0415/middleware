@@ -121,6 +121,7 @@ static void test_reverse_while_starting_and_stopping(void)
     _barrier_create(&fake_start_entered, &fake_start_release);
     assert(device_link_service_set_enabled(true, 0U) == ESP_OK);
     assert(xSemaphoreTake(fake_start_entered, 1000U) == pdTRUE);
+    assert(device_link_service_is_busy());
     const unsigned starts = atomic_load(&fake_start_calls);
     assert(device_link_service_set_enabled(false, 5U) == ESP_ERR_TIMEOUT);
     assert(_status().transitioning);
@@ -129,6 +130,7 @@ static void test_reverse_while_starting_and_stopping(void)
     xSemaphoreGive(fake_start_release);
     _wait_settled();
     assert(!_status().enabled && !_status().desired_enabled);
+    assert(!device_link_service_is_busy());
     assert(atomic_load(&fake_start_calls) == starts);
     _barrier_delete(&fake_start_entered, &fake_start_release);
 
@@ -136,11 +138,13 @@ static void test_reverse_while_starting_and_stopping(void)
     _barrier_create(&fake_stop_entered, &fake_stop_release);
     assert(device_link_service_set_enabled(false, 0U) == ESP_OK);
     assert(xSemaphoreTake(fake_stop_entered, 1000U) == pdTRUE);
+    assert(device_link_service_is_busy());
     assert(device_link_service_set_enabled(true, 5U) == ESP_ERR_TIMEOUT);
     assert(_status().transitioning);
     xSemaphoreGive(fake_stop_release);
     assert(device_link_service_set_enabled(true, 1000U) == ESP_OK);
     _barrier_delete(&fake_stop_entered, &fake_stop_release);
+    assert(!device_link_service_is_busy());
     _deinit();
 }
 
@@ -166,6 +170,33 @@ static void test_failed_start_keeps_cleanup_ownership(void)
     assert(device_link_service_set_enabled(false, 1000U) == ESP_OK);
     assert(ble_runtime_get_state() == BLE_RUNTIME_STATE_STOPPED);
     assert(device_link_service_set_enabled(true, 1000U) == ESP_OK);
+    _deinit();
+}
+
+static void test_partial_start_cleanup_preserves_retry_budget(void)
+{
+    _init();
+    assert(device_link_service_set_enabled(false, 1000U) == ESP_OK);
+    const unsigned starts = atomic_load(&fake_start_calls);
+    const unsigned writes = host_nv_storage_set_count();
+    atomic_store(&fake_start_result, ESP_FAIL);
+    atomic_store(&fake_deinit_result, ESP_FAIL);
+    assert(device_link_service_set_enabled(true, 0U) == ESP_OK);
+    for (unsigned i = 0U; i < 1000U && _status().policy_error == ESP_OK; ++i)
+    {
+        vTaskDelay(1U);
+    }
+    assert(_status().policy_error == ESP_FAIL);
+    assert(atomic_load(&fake_work_registered));
+    /* Only cleanup recovers. Its success must not give the same ON
+     * request another full set of start attempts. */
+    atomic_store(&fake_deinit_result, ESP_OK);
+    _wait_settled();
+    assert(_status().policy_error == ESP_FAIL);
+    assert(!_status().enabled && !_status().desired_enabled);
+    assert(atomic_load(&fake_start_calls) == starts + 3U);
+    assert(host_nv_storage_set_count() == writes + 2U);
+    assert(!device_link_service_is_busy());
     _deinit();
 }
 
@@ -365,6 +396,46 @@ static void test_cleanup_timeout_preserves_resources_for_deinit(void)
     _deinit();
 }
 
+static void test_cleanup_timeout_recovers_without_another_request(void)
+{
+    _init();
+    atomic_store(&fake_cleanup_pending, true);
+    assert(device_link_service_set_enabled(false, 0U) == ESP_OK);
+    _wait_count(&fake_cleanup_checks, 1U);
+    host_freertos_advance_ticks(5001U);
+    _wait_settled();
+    assert(_status().policy_error == ESP_ERR_TIMEOUT);
+    assert(device_link_service_is_busy());
+    assert(atomic_load(&fake_work_registered));
+    const unsigned checks = atomic_load(&fake_cleanup_checks);
+    const unsigned writes = host_nv_storage_set_count();
+    assert(writes == 1U);
+
+    /* Unrelated notifications must not start another rapid retry loop. */
+    host_freertos_advance_ticks(500U);
+    fake_lifecycle_adv_complete(BLE_ADV_MANAGER_STATE_STOPPED);
+    vTaskDelay(10U);
+    assert(atomic_load(&fake_cleanup_checks) == checks);
+    host_freertos_advance_ticks(501U);
+    _wait_count(&fake_cleanup_checks, checks + 1U);
+    assert(device_link_service_is_busy());
+    assert(atomic_load(&fake_stop_calls) == 0U);
+    atomic_store(&fake_cleanup_pending, false);
+    /* The worker's own deadline must finish cleanup with no API request. */
+    for (unsigned i = 0U; i < 3000U && device_link_service_is_busy(); ++i)
+    {
+        vTaskDelay(1U);
+    }
+    assert(!device_link_service_is_busy());
+    assert(_status().state == DEVICE_LINK_SERVICE_STATE_DISABLED);
+    assert(_status().policy_error == ESP_OK);
+    assert(atomic_load(&fake_stop_calls) == 1U);
+    assert(atomic_load(&fake_deinit_calls) == 1U);
+    assert(!atomic_load(&fake_work_registered));
+    assert(host_nv_storage_set_count() == writes);
+    _deinit();
+}
+
 static void test_barrier_timeout_keeps_stop_phase(void)
 {
     _init();
@@ -409,13 +480,250 @@ static void test_link_event_coalesced_with_startup(void)
     atomic_store(&s_pause_startup_wait, true);
     _init();
     assert(!_status().bound);
+    assert(!device_link_service_is_busy());
+    fake_lifecycle_event(BLE_PORT_EVENT_CONNECT);
     atomic_store(&fake_flags, BLE_LINK_STATE_FLAG_BOUND);
+    fake_lifecycle_event(BLE_PORT_EVENT_DISCONNECT);
+    /* The worker is still paused. The new bond must protect advertising
+     * even before the first post-disconnect status publication. */
+    assert(!_status().bound);
+    assert(device_link_service_is_busy());
     fake_lifecycle_event(BLE_PORT_EVENT_RESET);
     xSemaphoreGive(s_startup_release);
     _wait_bound();
+    assert(device_link_service_is_busy());
     vSemaphoreDelete(s_startup_release);
     s_startup_release = NULL;
     _barrier_delete(&fake_start_entered, &fake_start_release);
+    _deinit();
+}
+
+static void test_bound_reconnect_blocks_standby_until_disabled(void)
+{
+    _init();
+    _bind_phone();
+    fake_lifecycle_event(BLE_PORT_EVENT_CONNECT);
+    fake_lifecycle_event(BLE_PORT_EVENT_DISCONNECT);
+    assert(device_link_service_is_busy());
+    assert(device_link_service_suspend(1000U) == ESP_ERR_INVALID_STATE);
+    assert(device_link_service_prepare_shutdown(1000U) == ESP_OK);
+    assert(atomic_load(&fake_stop_calls) == 0U);
+    assert(_status().bound);
+    assert(device_link_service_resume(1000U) == ESP_OK);
+    assert(device_link_service_set_enabled(false, 2000U) == ESP_OK);
+    assert(_status().bound && !_status().enabled);
+    assert(!device_link_service_is_busy());
+    const unsigned starts = atomic_load(&fake_start_calls);
+    const unsigned writes = host_nv_storage_set_count();
+    assert(device_link_service_suspend(1000U) == ESP_OK);
+    assert(device_link_service_resume(1000U) == ESP_OK);
+    _deinit();
+    assert(atomic_load(&fake_start_calls) == starts);
+    assert(host_nv_storage_set_count() == writes);
+
+    assert(device_link_service_init(&s_config) == ESP_OK);
+    assert(_status().binding_unknown && !_status().enabled);
+    assert(!device_link_service_is_busy());
+    _deinit();
+}
+
+static void _wait_advertising(void)
+{
+    for (unsigned i = 0U; i < 2000U; ++i)
+    {
+        const device_link_service_status_t status = _status();
+        if (status.state == DEVICE_LINK_SERVICE_STATE_ADVERTISING && status.public_discovery)
+        {
+            assert(status.enabled && status.desired_enabled && !status.transitioning);
+            assert(!status.active && !status.bound && !status.binding_unknown);
+            assert(atomic_load(&fake_adv_state) == BLE_ADV_MANAGER_STATE_SLOW);
+            assert(atomic_load(&fake_work_registered));
+            return;
+        }
+        vTaskDelay(1U);
+    }
+    assert(!"slow advertising did not resume");
+}
+
+static void test_standby_releases_radio_without_changing_policy(void)
+{
+    _init();
+    const unsigned writes = host_nv_storage_set_count();
+    for (unsigned cycle = 1U; cycle <= 10U; ++cycle)
+    {
+        _wait_advertising();
+        assert(!device_link_service_is_busy());
+        assert(device_link_service_suspend(1000U) == ESP_OK);
+        assert(device_link_service_suspend(1000U) == ESP_OK);
+        const device_link_service_status_t status = _status();
+        assert(status.state == DEVICE_LINK_SERVICE_STATE_SUSPENDED);
+        assert(status.enabled && status.desired_enabled && !status.transitioning);
+        assert(!status.public_discovery && !status.active && !status.binding_unknown);
+        assert(!device_link_service_is_busy());
+        assert(atomic_load(&fake_drain_calls) == cycle * 2U);
+        assert(atomic_load(&fake_stop_calls) == cycle);
+        assert(atomic_load(&fake_deinit_calls) == cycle);
+        assert(!atomic_load(&fake_work_registered));
+        assert(ble_runtime_get_state() == BLE_RUNTIME_STATE_STOPPED);
+        assert(device_link_service_resume(1000U) == ESP_OK);
+        _wait_advertising();
+        assert(atomic_load(&fake_start_calls) == cycle + 1U);
+        assert(host_nv_storage_set_count() == writes);
+    }
+    _deinit();
+}
+
+static void test_standby_rechecks_pairing_window_and_link(void)
+{
+    _init();
+    fake_lifecycle_event(BLE_PORT_EVENT_CONNECT);
+    assert(device_link_service_suspend(1000U) == ESP_ERR_INVALID_STATE);
+    assert(_status().client_connected);
+    fake_lifecycle_event(BLE_PORT_EVENT_DISCONNECT);
+    /* The FIFO may have admitted an OPEN after the PM admission check. */
+    assert(device_link_service_open_window() == ESP_OK);
+    assert(device_link_service_suspend(1000U) == ESP_ERR_INVALID_STATE);
+    assert(_status().active);
+    assert(device_link_service_prepare_shutdown(1000U) == ESP_OK);
+    assert(!_status().active);
+    assert(atomic_load(&fake_stop_calls) == 0U);
+    assert(device_link_service_resume(1000U) == ESP_OK);
+    _wait_advertising();
+    _deinit();
+}
+
+static void test_standby_timeout_and_late_resume(void)
+{
+    _init();
+    _barrier_create(&fake_stop_entered, &fake_stop_release);
+    assert(device_link_service_suspend(30U) == ESP_ERR_TIMEOUT);
+    assert(xSemaphoreTake(fake_stop_entered, 1000U) == pdTRUE);
+    assert(device_link_service_is_busy());
+    assert(device_link_service_resume(1000U) == ESP_OK);
+    xSemaphoreGive(fake_stop_release);
+    _wait_count(&fake_start_calls, 2U);
+    _wait_advertising();
+    assert(!device_link_service_is_busy());
+    assert(host_nv_storage_set_count() == 0U);
+    _barrier_delete(&fake_stop_entered, &fake_stop_release);
+    _deinit();
+}
+
+static void test_rejected_standby_and_wake_retry(void)
+{
+    _init();
+    atomic_store(&fake_drain_result, ESP_ERR_TIMEOUT);
+    assert(device_link_service_suspend(1000U) == ESP_ERR_INVALID_STATE);
+    assert(device_link_service_is_busy());
+    assert(atomic_load(&fake_stop_calls) == 0U);
+    _wait_count(&fake_drain_calls, 2U);
+    atomic_store(&fake_drain_result, ESP_OK);
+    host_freertos_advance_ticks(1001U);
+    _wait_advertising();
+    assert(!device_link_service_is_busy());
+    assert(atomic_load(&fake_start_calls) == 2U);
+
+    assert(device_link_service_suspend(1000U) == ESP_OK);
+    atomic_store(&fake_start_result, ESP_FAIL);
+    assert(device_link_service_resume(1000U) == ESP_OK);
+    _wait_count(&fake_start_calls, 3U);
+    _wait_settled();
+    assert(device_link_service_is_busy());
+    assert(_status().enabled && !_status().public_discovery);
+    assert(_status().policy_error == ESP_FAIL);
+    atomic_store(&fake_start_result, ESP_OK);
+    host_freertos_advance_ticks(1001U);
+    _wait_advertising();
+    assert(!device_link_service_is_busy());
+    assert(_status().policy_error == ESP_OK);
+    assert(host_nv_storage_set_count() == 0U);
+    _deinit();
+}
+
+static void test_policy_changes_during_standby(void)
+{
+    _init();
+    assert(device_link_service_suspend(1000U) == ESP_OK);
+    assert(device_link_service_set_enabled(false, 5U) == ESP_ERR_TIMEOUT);
+    assert(device_link_service_is_busy());
+    assert(device_link_service_resume(1000U) == ESP_OK);
+    _wait_settled();
+    assert(!_status().enabled);
+    assert(atomic_load(&fake_start_calls) == 1U);
+
+    assert(device_link_service_suspend(1000U) == ESP_OK);
+    assert(device_link_service_set_enabled(true, 5U) == ESP_ERR_TIMEOUT);
+    assert(device_link_service_is_busy());
+    assert(atomic_load(&fake_start_calls) == 1U);
+    assert(device_link_service_resume(1000U) == ESP_OK);
+    _wait_advertising();
+    assert(atomic_load(&fake_start_calls) == 2U);
+    assert(host_nv_storage_set_count() == 2U);
+    _deinit();
+}
+
+static void test_disable_during_standby_rollback_cleanup(void)
+{
+    _init();
+    atomic_store(&fake_cleanup_pending, true);
+    assert(device_link_service_suspend(1000U) == ESP_ERR_INVALID_STATE);
+    _wait_count(&fake_cleanup_checks, 2U);
+    assert(device_link_service_is_busy());
+    _barrier_create(&fake_stop_entered, &fake_stop_release);
+    atomic_store(&fake_cleanup_pending, false);
+    host_freertos_advance_ticks(1001U);
+    assert(xSemaphoreTake(fake_stop_entered, 2000U) == pdTRUE);
+    /* Supersede the restore while cleanup is finishing on the host. */
+    assert(device_link_service_set_enabled(false, 0U) == ESP_OK);
+    xSemaphoreGive(fake_stop_release);
+    _wait_count(&fake_deinit_calls, 1U);
+    assert(device_link_service_set_enabled(false, 1000U) == ESP_OK);
+    assert(!device_link_service_is_busy());
+    assert(!atomic_load(&fake_work_registered));
+    assert(atomic_load(&fake_start_calls) == 1U);
+    assert(host_nv_storage_set_count() == 1U);
+    _barrier_delete(&fake_stop_entered, &fake_stop_release);
+    _deinit();
+}
+
+static void test_standby_rolls_back_a_late_connection(void)
+{
+    _init();
+    atomic_store(&fake_drain_event, BLE_PORT_EVENT_CONNECT);
+    assert(device_link_service_suspend(1000U) == ESP_ERR_INVALID_STATE);
+    assert(device_link_service_is_busy());
+    assert(atomic_load(&fake_stop_calls) == 0U);
+    assert(atomic_load(&fake_cleanup_pending));
+    fake_lifecycle_event(BLE_PORT_EVENT_DISCONNECT);
+    atomic_store(&fake_cleanup_pending, false);
+    host_freertos_advance_ticks(1001U);
+    _wait_advertising();
+    assert(!device_link_service_is_busy());
+    assert(atomic_load(&fake_start_calls) == 2U);
+    assert(host_nv_storage_set_count() == 0U);
+    _deinit();
+}
+
+static void test_failed_disable_write_on_wake_keeps_previous_policy(void)
+{
+    _init();
+    assert(device_link_service_suspend(1000U) == ESP_OK);
+    host_nv_storage_fail_next_set(ESP_FAIL);
+    assert(device_link_service_set_enabled(false, 0U) == ESP_OK);
+    assert(device_link_service_resume(1000U) == ESP_OK);
+    _wait_settled();
+    assert(_status().policy_error == ESP_FAIL);
+    assert(_status().enabled && _status().desired_enabled);
+    host_freertos_advance_ticks(1001U);
+    for (unsigned i = 0U; i < 2000U && !_status().public_discovery; ++i)
+    {
+        vTaskDelay(1U);
+    }
+    assert(_status().public_discovery && _status().policy_error == ESP_FAIL);
+    assert(atomic_load(&fake_start_calls) == 2U);
+    assert(host_nv_storage_set_count() == 0U);
+    assert(device_link_service_set_enabled(false, 1000U) == ESP_OK);
+    assert(!_status().enabled && _status().policy_error == ESP_OK);
     _deinit();
 }
 
@@ -436,16 +744,19 @@ static void test_revoke_failure_preserves_binding_and_retry(void)
     assert(device_link_service_revoke_binding() == ESP_OK);
     _wait_revoke_complete();
     assert(_status().bound && _status().revoke_error == ESP_FAIL);
+    assert(device_link_service_is_busy());
     assert(!atomic_load(&fake_revoke_pending));
     assert(atomic_load(&fake_location_clears) == 0U);
     atomic_store(&fake_journal_failures, 1U);
     assert(device_link_service_revoke_binding() == ESP_OK);
     _wait_count(&fake_location_clears, 1U);
     assert(_status().bound && _status().revoke_pending);
+    assert(device_link_service_is_busy());
     assert(atomic_load(&fake_journal_calls) == 5U);
     atomic_store(&fake_revoke_pending, false);
     _wait_revoke_complete();
     assert(!_status().bound && _status().revoke_error == ESP_OK);
+    assert(!device_link_service_is_busy());
     _deinit();
 }
 
@@ -708,10 +1019,20 @@ static void test_sticky_store_error_stops_drain(void)
 int main(void)
 {
     test_link_event_coalesced_with_startup();
+    test_bound_reconnect_blocks_standby_until_disabled();
+    test_standby_releases_radio_without_changing_policy();
+    test_standby_rechecks_pairing_window_and_link();
+    test_standby_timeout_and_late_resume();
+    test_rejected_standby_and_wake_retry();
+    test_policy_changes_during_standby();
+    test_disable_during_standby_rollback_cleanup();
+    test_standby_rolls_back_a_late_connection();
+    test_failed_disable_write_on_wake_keeps_previous_policy();
     test_second_barrier_retains_late_disconnect_cleanup();
     test_unsynchronized_start_uses_partial_rollback();
     test_shutdown_retains_cleanup_and_latest_target();
     test_cleanup_timeout_preserves_resources_for_deinit();
+    test_cleanup_timeout_recovers_without_another_request();
     test_barrier_timeout_keeps_stop_phase();
     test_revoke_retries_location_clear_without_radio();
     test_revoke_failure_preserves_binding_and_retry();
@@ -720,6 +1041,7 @@ int main(void)
     test_immediate_reversals_and_idempotence();
     test_reverse_while_starting_and_stopping();
     test_failed_start_keeps_cleanup_ownership();
+    test_partial_start_cleanup_preserves_retry_budget();
     test_failed_policy_rollback_retries_same_target();
     test_init_rollback_failure_retains_dependencies();
     test_same_target_retry_during_policy_rollback();

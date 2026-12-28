@@ -49,6 +49,7 @@
 #define DEVICE_LINK_SERVICE_BLUETOOTH_RETRY_MAX_MS 1000U
 #define DEVICE_LINK_SERVICE_BLUETOOTH_RETRY_MAX_ATTEMPTS 2U
 #define DEVICE_LINK_SERVICE_BLUETOOTH_TRANSITION_TIMEOUT_MS 5000U
+#define DEVICE_LINK_SERVICE_BLUETOOTH_RECOVERY_MAX_MS 30000U
 #define DEVICE_LINK_SERVICE_BLE_HOST_SYNC_TIMEOUT_MS 2000U
 
 typedef struct device_link_service_bluetooth_policy
@@ -74,6 +75,7 @@ typedef enum
     DEVICE_LINK_SERVICE_COMMAND_CLOSE,
     DEVICE_LINK_SERVICE_COMMAND_CONFIRM_BINDING,
     DEVICE_LINK_SERVICE_COMMAND_SUSPEND,
+    DEVICE_LINK_SERVICE_COMMAND_PREPARE_SHUTDOWN,
     DEVICE_LINK_SERVICE_COMMAND_RESUME,
     DEVICE_LINK_SERVICE_COMMAND_PROCESS_LINK,
     DEVICE_LINK_SERVICE_COMMAND_REVOKE,
@@ -129,6 +131,8 @@ typedef struct device_link_service
     bool bluetooth_transitioning;
     bool bluetooth_operation_in_flight;
     bool bluetooth_cleanup_pending;
+    bool bluetooth_restore_pending;
+    bool radio_suspended; /**< Standby holds the radio off without changing the saved policy. */
     bool bluetooth_policy_dirty;
     uint32_t bluetooth_request_revision;
     uint8_t bluetooth_retry_attempt;
@@ -179,6 +183,7 @@ static atomic_flag s_deinit_guard = ATOMIC_FLAG_INIT;
 #define DEVICE_LINK_SERVICE_SUSPEND_RESULT_SLOTS 8U
 #define DEVICE_LINK_SERVICE_SUSPEND_APPLIED 1U
 #define DEVICE_LINK_SERVICE_SUSPEND_CANCELLED 2U
+#define DEVICE_LINK_SERVICE_SUSPEND_REJECTED 3U
 
 /* Per-sequence suspend outcomes: a waiter polls its own slot and can
  * distinguish "applied" from "cancelled by RESUME" even when later
@@ -195,10 +200,9 @@ typedef struct device_link_service_suspend_result
 } device_link_service_suspend_result_t;
 
 static uint32_t s_suspend_next; /**< Caller-assigned, under the mutex. */
-/* Suspend sequences whose window close failed: they are confirmed (or
- * cancelled by a RESUME) only when the close retried by the worker tick
- * succeeds, so standby preparation can rely on the window being gone.
- * One close obligation serves every pending suspend. */
+/* Shutdown only needs a closed pairing window. One retried close can
+ * satisfy several shutdown callers. Standby also requires a stopped radio
+ * and is never acknowledged by the window-close path. */
 static uint32_t s_suspend_pending[DEVICE_LINK_SERVICE_SUSPEND_RESULT_SLOTS];
 static size_t s_suspend_pending_count;
 /* The result slots are owned by their waiter: a slot stays occupied from
@@ -533,6 +537,13 @@ static esp_err_t _device_link_service_deinit_return(esp_err_t result)
     return result;
 }
 
+static bool _device_link_service_power_pending_locked(void)
+{
+    return !s_service.radio_suspended &&
+           (s_service.bluetooth_transitioning || s_service.bluetooth_cleanup_pending ||
+            s_service.bluetooth_restore_pending);
+}
+
 static uint32_t _device_link_service_next_wait_ms(void)
 {
     uint32_t wait_ms = UINT32_MAX;
@@ -546,13 +557,13 @@ static uint32_t _device_link_service_next_wait_ms(void)
     }
 
     xSemaphoreTake(s_service.mutex, portMAX_DELAY);
-    if (s_service.bluetooth_transitioning)
+    if (_device_link_service_power_pending_locked())
     {
         const TickType_t retry_deadline = s_service.bluetooth_retry_not_before;
 
         wait_ms = _device_link_service_min_wait(
                       wait_ms,
-                      _device_link_service_remaining_ms(retry_deadline));
+                      retry_deadline == 0U ? 0U : _device_link_service_remaining_ms(retry_deadline));
     }
     const bool runtime_ready = s_service.runtime_started &&
                                s_service.stop_phase == DEVICE_LINK_SERVICE_STOP_NONE;
@@ -596,7 +607,7 @@ static device_link_service_state_t _device_link_service_derive_state(
     {
         return DEVICE_LINK_SERVICE_STATE_ERROR;
     }
-    if (s_service.bluetooth_transitioning)
+    if (s_service.bluetooth_transitioning || s_service.bluetooth_restore_pending)
     {
         return DEVICE_LINK_SERVICE_STATE_STARTING;
     }
@@ -645,10 +656,18 @@ static bool _device_link_service_sync_confirmation_locked(void)
     return changed;
 }
 
+static bool _device_link_service_policy_transitioning_locked(void)
+{
+    /* A failed wake continues in the background while callers see its error. */
+    return s_service.bluetooth_transitioning ||
+           (s_service.bluetooth_restore_pending && s_service.bluetooth_policy_error == ESP_OK);
+}
+
 static void _device_link_service_refresh_snapshot_locked(void)
 {
     const bool runtime_ready = s_service.snapshot.available && s_service.bluetooth_enabled &&
-                               !s_service.bluetooth_operation_in_flight && !s_service.bluetooth_cleanup_pending;
+                               !s_service.bluetooth_operation_in_flight && !s_service.bluetooth_cleanup_pending &&
+                               !s_service.radio_suspended && !s_service.bluetooth_restore_pending;
     const ble_adv_manager_state_t adv = runtime_ready ?
                                         ble_adv_manager_get_state() : BLE_ADV_MANAGER_STATE_STOPPED;
 
@@ -656,7 +675,7 @@ static void _device_link_service_refresh_snapshot_locked(void)
     s_service.snapshot.enabled = s_service.bluetooth_enabled;
     s_service.snapshot.desired_enabled = s_service.bluetooth_desired_enabled;
     s_service.snapshot.policy_error = s_service.bluetooth_policy_error;
-    s_service.snapshot.transitioning = s_service.bluetooth_transitioning;
+    s_service.snapshot.transitioning = _device_link_service_policy_transitioning_locked();
     s_service.snapshot.public_discovery =
         (adv == BLE_ADV_MANAGER_STATE_FAST || adv == BLE_ADV_MANAGER_STATE_SLOW) &&
         s_service.bluetooth_enabled &&
@@ -713,7 +732,8 @@ static esp_err_t _device_link_service_close_window_locked(void);
 static esp_err_t _device_link_service_open_window_locked(void)
 {
     if (!s_service.startup_gate_released || !s_service.bluetooth_desired_enabled ||
-            s_service.bluetooth_transitioning || s_service.bluetooth_cleanup_pending)
+            s_service.bluetooth_transitioning || s_service.bluetooth_cleanup_pending ||
+            s_service.bluetooth_restore_pending)
     {
         return ESP_ERR_INVALID_STATE;
     }
@@ -895,7 +915,7 @@ static esp_err_t _device_link_service_close_window_locked(void)
 {
     esp_err_t result = ESP_OK;
 
-    /* Every close boundary cancels a deferred OPEN first: a CLOSE, SUSPEND,
+    /* Every close boundary cancels a deferred OPEN first: a CLOSE, SHUTDOWN,
      * or REVOKE while the window waits for the ACL to disconnect must not
      * let the window open later on the disconnect event. */
     s_service.window_open_pending = false;
@@ -1062,17 +1082,13 @@ static void _device_link_service_ble_event(
 }
 
 static uint32_t _device_link_service_bluetooth_retry_delay_ms(
-    uint8_t attempt)
+    uint8_t attempt, uint32_t delay, uint32_t maximum)
 {
-    uint32_t delay = DEVICE_LINK_SERVICE_RETRY_MS;
-
-    for (uint8_t i = 0U; i < attempt && delay <
-            DEVICE_LINK_SERVICE_BLUETOOTH_RETRY_MAX_MS; ++i)
+    for (uint8_t i = 0U; i < attempt && delay < maximum; ++i)
     {
         delay *= 2U;
     }
-    return delay > DEVICE_LINK_SERVICE_BLUETOOTH_RETRY_MAX_MS ?
-           DEVICE_LINK_SERVICE_BLUETOOTH_RETRY_MAX_MS : delay;
+    return delay > maximum ? maximum : delay;
 }
 
 static bool _device_link_service_bluetooth_settled_locked(void)
@@ -1080,78 +1096,48 @@ static bool _device_link_service_bluetooth_settled_locked(void)
     return s_service.stop_phase == DEVICE_LINK_SERVICE_STOP_NONE &&
            !s_service.bluetooth_operation_in_flight &&
            !s_service.bluetooth_cleanup_pending &&
+           !s_service.bluetooth_restore_pending &&
            !s_service.bluetooth_policy_dirty &&
            s_service.bluetooth_desired_enabled == s_service.bluetooth_enabled;
 }
 
-static void _device_link_service_bt_power_step(void)
+static void _device_link_service_schedule_recovery_locked(void)
 {
-    device_link_service_snapshot_t snapshot;
-
-    xSemaphoreTake(s_service.mutex, portMAX_DELAY);
-    if (!s_service.bluetooth_transitioning)
+    /* Cleanup can finish after the policy caller has received a terminal
+     * error. Keep ownership, but leave the fast retry loop and never repeat
+     * the policy write just to drain an old host or restore a sleeping one. */
+    const uint32_t delay = _device_link_service_bluetooth_retry_delay_ms(
+                               s_service.bluetooth_retry_attempt,
+                               DEVICE_LINK_SERVICE_BLUETOOTH_RETRY_MAX_MS,
+                               DEVICE_LINK_SERVICE_BLUETOOTH_RECOVERY_MAX_MS);
+    if (s_service.bluetooth_retry_attempt == 0U)
     {
-        xSemaphoreGive(s_service.mutex);
-        return;
+        LOG_W("BLE %s deferred, retry in %" PRIu32 " ms",
+              s_service.bluetooth_restore_pending ? "restore" : "cleanup", delay);
     }
-    if (_device_link_service_bluetooth_settled_locked())
+    if (delay < DEVICE_LINK_SERVICE_BLUETOOTH_RECOVERY_MAX_MS)
     {
-        s_service.bluetooth_transitioning = false;
-        s_service.bluetooth_retry_attempt = 0U;
-        s_service.bluetooth_retry_not_before = 0U;
-        s_service.bluetooth_transition_deadline = 0U;
-        _device_link_service_refresh_snapshot_locked();
-        s_service.snapshot.generation++;
-        snapshot = s_service.snapshot;
-        xSemaphoreGive(s_service.mutex);
-        _device_link_service_publish_now(&snapshot);
-        return;
+        ++s_service.bluetooth_retry_attempt;
     }
-    const TickType_t now = xTaskGetTickCount();
+    s_service.bluetooth_retry_not_before = xTaskGetTickCount() + pdMS_TO_TICKS(delay);
+}
 
-    if (s_service.bluetooth_retry_not_before != 0U &&
-            (int32_t)(now - s_service.bluetooth_retry_not_before) < 0)
-    {
-        xSemaphoreGive(s_service.mutex);
-        return;
-    }
-    if (s_service.bluetooth_transition_deadline == 0U)
-    {
-        s_service.bluetooth_transition_deadline = now +
-            pdMS_TO_TICKS(DEVICE_LINK_SERVICE_BLUETOOTH_TRANSITION_TIMEOUT_MS);
-    }
-    const bool target = s_service.bluetooth_desired_enabled;
-    const bool stopping = s_service.stop_phase != DEVICE_LINK_SERVICE_STOP_NONE;
-    const bool persist_policy = s_service.bluetooth_policy_dirty;
-    const uint32_t request_revision = s_service.bluetooth_request_revision;
-    const TickType_t deadline = s_service.bluetooth_transition_deadline;
-
-    s_service.bluetooth_operation_in_flight = true;
-    xSemaphoreGive(s_service.mutex);
-
-    const esp_err_t store = persist_policy ?
-                            _device_link_service_store_bluetooth_policy(target) : ESP_OK;
-    const esp_err_t result = store == ESP_OK
-                             ? (target && !stopping ? _device_link_service_runtime_start()
-                                : _device_link_service_runtime_stop())
-                             : store;
-    const bool running = s_service.stop_phase == DEVICE_LINK_SERVICE_STOP_NONE &&
-                         s_service.runtime_started &&
-                         ble_runtime_get_state() == BLE_RUNTIME_STATE_RUNNING;
-    const bool cleanup_pending = s_service.stop_phase != DEVICE_LINK_SERVICE_STOP_NONE ||
-                                 (s_service.runtime_initialized && !running);
-    const bool expired = (int32_t)(xTaskGetTickCount() -
-                                   deadline) >= 0;
+static void _device_link_service_finish_policy_locked(bool target,
+        esp_err_t store, esp_err_t result, bool running, bool superseded)
+{
+    const bool expired = _device_link_service_tick_reached(
+                             xTaskGetTickCount(), s_service.bluetooth_transition_deadline);
     const bool waiting = result == ESP_ERR_NOT_FINISHED;
     const esp_err_t operation_error = waiting ? ESP_ERR_TIMEOUT : result;
-
-    xSemaphoreTake(s_service.mutex, portMAX_DELAY);
-    s_service.bluetooth_operation_in_flight = false;
-    s_service.bluetooth_cleanup_pending = cleanup_pending;
-    s_service.bluetooth_enabled = running;
-    const bool superseded = s_service.bluetooth_request_revision != request_revision;
     bool restore_policy = false;
 
+    /* A failed settings write during wake must still restore the previously
+     * enabled radio. A successful write supersedes the temporary stop. */
+    if (store == ESP_OK || !s_service.bluetooth_restore_pending)
+    {
+        s_service.bluetooth_enabled = running;
+        s_service.bluetooth_restore_pending = false;
+    }
     s_service.bluetooth_policy_dirty = superseded || store != ESP_OK;
     if (superseded)
     {
@@ -1178,11 +1164,16 @@ static void _device_link_service_bt_power_step(void)
     {
         s_service.bluetooth_policy_error = ESP_OK;
         s_service.snapshot.last_error = ESP_OK;
-        s_service.bluetooth_retry_attempt = 0U;
         s_service.bluetooth_retry_not_before = 0U;
-        s_service.bluetooth_transition_deadline = 0U;
         s_service.bluetooth_transitioning =
             !_device_link_service_bluetooth_settled_locked();
+        /* Releasing a failed host is only an intermediate step for ON.
+         * Keep the original request's retry count and deadline across it. */
+        if (!s_service.bluetooth_transitioning)
+        {
+            s_service.bluetooth_retry_attempt = 0U;
+            s_service.bluetooth_transition_deadline = 0U;
+        }
     }
     else
     {
@@ -1193,19 +1184,21 @@ static void _device_link_service_bt_power_step(void)
                 s_service.bluetooth_retry_attempt >=
                 DEVICE_LINK_SERVICE_BLUETOOTH_RETRY_MAX_ATTEMPTS)
         {
-            /* Terminal error is not successful convergence. Retain cleanup
-             * ownership and allow a later request/deinit to finish it. */
-            s_service.bluetooth_desired_enabled = running;
+            /* Return the error to the settings caller. The worker retains
+             * any unfinished teardown on its slower recovery schedule. */
+            s_service.bluetooth_desired_enabled = s_service.bluetooth_enabled;
             s_service.bluetooth_transitioning = false;
             s_service.bluetooth_retry_not_before = 0U;
             s_service.bluetooth_transition_deadline = 0U;
-            restore_policy = store == ESP_OK;
+            restore_policy = store == ESP_OK && s_service.bluetooth_enabled != target;
         }
         else
         {
-            s_service.bluetooth_retry_not_before = xTaskGetTickCount() +
-                                                   pdMS_TO_TICKS(_device_link_service_bluetooth_retry_delay_ms(
-                                                           s_service.bluetooth_retry_attempt++));
+            const uint32_t delay = _device_link_service_bluetooth_retry_delay_ms(
+                                       s_service.bluetooth_retry_attempt, DEVICE_LINK_SERVICE_RETRY_MS,
+                                       DEVICE_LINK_SERVICE_BLUETOOTH_RETRY_MAX_MS);
+            ++s_service.bluetooth_retry_attempt;
+            s_service.bluetooth_retry_not_before = xTaskGetTickCount() + pdMS_TO_TICKS(delay);
             s_service.bluetooth_transitioning = true;
         }
     }
@@ -1235,11 +1228,179 @@ static void _device_link_service_bt_power_step(void)
             s_service.snapshot.last_error = persist;
         }
     }
+    if (!s_service.bluetooth_transitioning &&
+            (s_service.bluetooth_cleanup_pending || s_service.bluetooth_restore_pending))
+    {
+        s_service.bluetooth_retry_attempt = 0U;
+        _device_link_service_schedule_recovery_locked();
+    }
+}
+
+static void _device_link_service_finish_recovery_locked(esp_err_t result)
+{
+    if (result == ESP_OK)
+    {
+        /* A successful stop can leave a restore to run on the next worker
+         * turn. Keep the retry budget until the whole recovery succeeds. */
+        s_service.bluetooth_retry_not_before = 0U;
+        if (s_service.bluetooth_restore_pending)
+        {
+            return;
+        }
+        s_service.bluetooth_retry_attempt = 0U;
+        LOG_I("BLE %s complete", s_service.bluetooth_enabled ? "restore" : "cleanup");
+    }
+    else
+    {
+        _device_link_service_schedule_recovery_locked();
+    }
+    if (!s_service.bluetooth_policy_dirty)
+    {
+        const esp_err_t error = result == ESP_ERR_NOT_FINISHED ? ESP_ERR_TIMEOUT : result;
+        s_service.bluetooth_policy_error = error;
+        s_service.snapshot.last_error = error;
+    }
+}
+
+static void _device_link_service_bt_power_step(void)
+{
+    xSemaphoreTake(s_service.mutex, portMAX_DELAY);
+    const bool recovery = !s_service.bluetooth_transitioning;
+    const TickType_t now = xTaskGetTickCount();
+
+    if (!_device_link_service_power_pending_locked() ||
+            (s_service.bluetooth_retry_not_before != 0U &&
+             !_device_link_service_tick_reached(now, s_service.bluetooth_retry_not_before)))
+    {
+        xSemaphoreGive(s_service.mutex);
+        return;
+    }
+    if (!recovery && s_service.bluetooth_transition_deadline == 0U)
+    {
+        s_service.bluetooth_transition_deadline = now +
+            pdMS_TO_TICKS(DEVICE_LINK_SERVICE_BLUETOOTH_TRANSITION_TIMEOUT_MS);
+    }
+    const bool target = recovery ? s_service.bluetooth_restore_pending :
+                        s_service.bluetooth_desired_enabled;
+    /* Only one host operation per turn. A new OFF request can cancel a
+     * restart while the previous host is still being released. */
+    const bool start = target && !s_service.bluetooth_cleanup_pending;
+    const bool persist_policy = !recovery && s_service.bluetooth_policy_dirty;
+    const uint32_t request_revision = s_service.bluetooth_request_revision;
+
+    s_service.bluetooth_operation_in_flight = true;
+    xSemaphoreGive(s_service.mutex);
+
+    const esp_err_t store = persist_policy ?
+                            _device_link_service_store_bluetooth_policy(target) : ESP_OK;
+    esp_err_t result = store;
+    if (store == ESP_OK)
+    {
+        result = start ? _device_link_service_runtime_start() : _device_link_service_runtime_stop();
+    }
+    const bool running = s_service.stop_phase == DEVICE_LINK_SERVICE_STOP_NONE &&
+                         s_service.runtime_started &&
+                         ble_runtime_get_state() == BLE_RUNTIME_STATE_RUNNING;
+
+    xSemaphoreTake(s_service.mutex, portMAX_DELAY);
+    s_service.bluetooth_operation_in_flight = false;
+    s_service.bluetooth_cleanup_pending = s_service.stop_phase != DEVICE_LINK_SERVICE_STOP_NONE ||
+                                          (s_service.runtime_initialized && !running);
+    const bool superseded = s_service.bluetooth_request_revision != request_revision;
+
+    if (recovery)
+    {
+        s_service.bluetooth_restore_pending = target && !running;
+        if (superseded)
+        {
+            /* The new target already owns its deadline and persistence. */
+            xSemaphoreGive(s_service.mutex);
+            return;
+        }
+        _device_link_service_finish_recovery_locked(result);
+    }
+    else
+    {
+        _device_link_service_finish_policy_locked(target, store, result, running, superseded);
+    }
     _device_link_service_refresh_snapshot_locked();
-    s_service.snapshot.generation++;
-    snapshot = s_service.snapshot;
+    ++s_service.snapshot.generation;
+    const device_link_service_snapshot_t snapshot = s_service.snapshot;
+
     xSemaphoreGive(s_service.mutex);
     _device_link_service_publish_now(&snapshot);
+}
+
+static bool _device_link_service_busy_locked(void)
+{
+    if (!s_service.startup_gate_released || s_service.window_open ||
+            s_service.window_open_pending || s_service.close_pending ||
+            s_service.client_connected || s_service.bluetooth_transitioning ||
+            s_service.bluetooth_operation_in_flight || s_service.bluetooth_cleanup_pending ||
+            s_service.bluetooth_restore_pending)
+    {
+        return true;
+    }
+    if (!s_service.bluetooth_enabled)
+    {
+        return false;
+    }
+    /* A disconnect may precede publication of a newly committed binding.
+     * Consult the live session only while the radio is running. */
+    return s_service.snapshot.revoke_pending || s_service.snapshot.binding_unknown ||
+           s_service.snapshot.bound || (!s_service.radio_suspended &&
+                                        (ble_link_session_get_state_flags() & BLE_LINK_STATE_FLAG_BOUND) != 0U);
+}
+
+static void _device_link_service_request_restore_locked(void)
+{
+    s_service.bluetooth_restore_pending = true;
+    s_service.bluetooth_retry_attempt = 0U;
+    s_service.bluetooth_retry_not_before = 0U;
+}
+
+static bool _device_link_service_prepare_standby_locked(void)
+{
+    /* Admission and execution are separated by other FIFO commands. */
+    if (_device_link_service_busy_locked())
+    {
+        return false;
+    }
+    if (s_service.radio_suspended)
+    {
+        return true;
+    }
+    if (s_service.bluetooth_enabled)
+    {
+        const uint32_t request = s_service.bluetooth_request_revision;
+        const uint32_t link = s_service.link_revision;
+
+        /* Host callbacks take the service mutex. Keep standby blocked
+         * until both the host and controller have been released. */
+        s_service.bluetooth_operation_in_flight = true;
+        xSemaphoreGive(s_service.mutex);
+        const esp_err_t result = _device_link_service_runtime_stop();
+        xSemaphoreTake(s_service.mutex, portMAX_DELAY);
+        s_service.bluetooth_operation_in_flight = false;
+        s_service.bluetooth_cleanup_pending =
+            s_service.runtime_initialized || s_service.runtime_started ||
+            s_service.stop_phase != DEVICE_LINK_SERVICE_STOP_NONE;
+        if (result != ESP_OK || s_service.bluetooth_cleanup_pending ||
+                link != s_service.link_revision || request != s_service.bluetooth_request_revision ||
+                s_service.snapshot.revoke_pending)
+        {
+            /* A failed prepare has no matching wake. Finish any partial
+             * stop and restore the previous policy unless a new one wins. */
+            _device_link_service_request_restore_locked();
+            s_service.snapshot.last_error = result == ESP_OK ? ESP_ERR_INVALID_STATE : result;
+            LOG_W("standby cancelled during BLE stop, result=%d", (int)result);
+            return false;
+        }
+        LOG_I("BLE stopped for standby");
+    }
+    s_service.radio_suspended = true;
+    s_service.suspended = true;
+    return true;
 }
 
 static void _device_link_service_handle_command(
@@ -1310,12 +1471,13 @@ static void _device_link_service_handle_command(
         break;
     }
     case DEVICE_LINK_SERVICE_COMMAND_SUSPEND:
-        /* Suspend always ends with no window and the suspended flag set,
-         * so an OPEN that raced into the FIFO first cannot leave a window
-         * open across standby. The sequence advances only once the window
-         * close succeeded: a stuck bindable lease keeps the close pending,
-         * and the acknowledgement is deferred to the worker-tick retry so
-         * standby preparation can rely on the window being gone. */
+        _device_link_service_record_suspend_result_locked(
+            command->sequence, _device_link_service_prepare_standby_locked() ?
+            DEVICE_LINK_SERVICE_SUSPEND_APPLIED : DEVICE_LINK_SERVICE_SUSPEND_REJECTED);
+        break;
+    case DEVICE_LINK_SERVICE_COMMAND_PREPARE_SHUTDOWN:
+        /* Explicit shutdown may proceed with a bound or connected peer.
+         * Confirm it only after the pairing window has closed. */
         s_service.snapshot.last_error =
             _device_link_service_close_window_locked();
         if (s_service.snapshot.last_error == ESP_OK)
@@ -1342,12 +1504,11 @@ static void _device_link_service_handle_command(
         }
         break;
     case DEVICE_LINK_SERVICE_COMMAND_RESUME:
-        /* Resume only restores the pre-suspend idle state; it never opens a
-         * pairing window. A window is opened only by an explicit user
-         * action through device_link_service_open_window(). A suspend
-         * whose close is still pending is cancelled here: its caller must
-         * time out instead of being confirmed later (the cancelled
-         * watermark keeps a later sequence from confirming it). */
+        if (s_service.radio_suspended && s_service.bluetooth_enabled)
+        {
+            _device_link_service_request_restore_locked();
+        }
+        s_service.radio_suspended = false;
         s_service.suspended = false;
         _device_link_service_cancel_pending_suspend_locked();
         s_service.snapshot.last_error = ESP_OK;
@@ -2481,13 +2642,15 @@ esp_err_t device_link_service_init(const device_link_service_config_t *config)
             DEVICE_LINK_SERVICE_LIFECYCLE_RUNNING);
         snapshot = s_service.snapshot;
         xSemaphoreGive(s_service.mutex);
+        LOG_I("ready: window=%lu ms enabled=%u bound=%u binding_unknown=%u",
+              (unsigned long)config->window_ms, snapshot.enabled, snapshot.bound,
+              snapshot.binding_unknown);
         _device_link_service_publish_now(&snapshot);
         xSemaphoreTake(s_service.mutex, portMAX_DELAY);
         s_service.status_publish_ready = true;
         xSemaphoreGive(s_service.mutex);
         _device_link_service_wake_worker(NULL);
     }
-    LOG_I("ready: window=%lu ms", (unsigned long)config->window_ms);
     return ESP_OK;
 }
 
@@ -2688,7 +2851,7 @@ esp_err_t device_link_service_deinit(uint32_t timeout_ms)
 }
 
 static esp_err_t _device_link_service_enqueue(
-    device_link_service_command_type_t type)
+    device_link_service_command_type_t type, uint32_t timeout_ms)
 {
     if (!_device_link_service_api_acquire())
     {
@@ -2698,8 +2861,9 @@ static esp_err_t _device_link_service_enqueue(
     {
         .type = type,
     };
-    const esp_err_t result = xQueueSend(s_service.queue, &command, 0U) ==
-                             pdTRUE ? ESP_OK : ESP_ERR_NO_MEM;
+    const TickType_t wait = _device_link_service_wait_ticks(timeout_ms);
+    const esp_err_t result = xQueueSend(s_service.queue, &command, wait) == pdTRUE ?
+                             ESP_OK : (wait == 0U ? ESP_ERR_NO_MEM : ESP_ERR_TIMEOUT);
 
     if (result == ESP_OK)
     {
@@ -2714,7 +2878,7 @@ esp_err_t device_link_service_open_window(void)
     /* The suspended check happens in the worker, in FIFO order with every
      * other transition, so an open that races with suspend cannot win out
      * of order. */
-    return _device_link_service_enqueue(DEVICE_LINK_SERVICE_COMMAND_OPEN);
+    return _device_link_service_enqueue(DEVICE_LINK_SERVICE_COMMAND_OPEN, 0U);
 }
 
 esp_err_t device_link_service_close_window(void)
@@ -2722,7 +2886,7 @@ esp_err_t device_link_service_close_window(void)
     /* The command is always enqueued: the FIFO ordering guarantees a close
      * issued after an open always lands after it in the worker, so a
      * pending open can never outlive its owner's close. */
-    return _device_link_service_enqueue(DEVICE_LINK_SERVICE_COMMAND_CLOSE);
+    return _device_link_service_enqueue(DEVICE_LINK_SERVICE_COMMAND_CLOSE, 0U);
 }
 
 esp_err_t device_link_service_confirm_binding(
@@ -2805,7 +2969,8 @@ bool device_link_service_pending_confirmation(void)
     return pending;
 }
 
-esp_err_t device_link_service_suspend(uint32_t timeout_ms)
+static esp_err_t _device_link_service_suspend(
+    device_link_service_command_type_t type, uint32_t timeout_ms)
 {
     if (!_device_link_service_api_acquire())
     {
@@ -2823,7 +2988,7 @@ esp_err_t device_link_service_suspend(uint32_t timeout_ms)
     device_link_service_command_t command;
 
     memset(&command, 0, sizeof(command));
-    command.type = DEVICE_LINK_SERVICE_COMMAND_SUSPEND;
+    command.type = type;
     /* The sequence assignment and the queue insertion happen under the
      * same mutex, so concurrent suspend callers cannot reorder: the FIFO
      * application order matches the sequence order and the acknowledgement
@@ -2932,6 +3097,12 @@ esp_err_t device_link_service_suspend(uint32_t timeout_ms)
             break;
         }
         if (sequence == expected_sequence &&
+                outcome == DEVICE_LINK_SERVICE_SUSPEND_REJECTED)
+        {
+            result = ESP_ERR_INVALID_STATE;
+            break;
+        }
+        if (sequence == expected_sequence &&
                 outcome == DEVICE_LINK_SERVICE_SUSPEND_CANCELLED)
         {
             /* This suspend was cancelled by a RESUME before it applied. */
@@ -2978,10 +3149,19 @@ esp_err_t device_link_service_suspend(uint32_t timeout_ms)
     return result;
 }
 
+esp_err_t device_link_service_suspend(uint32_t timeout_ms)
+{
+    return _device_link_service_suspend(DEVICE_LINK_SERVICE_COMMAND_SUSPEND, timeout_ms);
+}
+
+esp_err_t device_link_service_prepare_shutdown(uint32_t timeout_ms)
+{
+    return _device_link_service_suspend(DEVICE_LINK_SERVICE_COMMAND_PREPARE_SHUTDOWN, timeout_ms);
+}
+
 esp_err_t device_link_service_resume(uint32_t timeout_ms)
 {
-    (void)timeout_ms;
-    return _device_link_service_enqueue(DEVICE_LINK_SERVICE_COMMAND_RESUME);
+    return _device_link_service_enqueue(DEVICE_LINK_SERVICE_COMMAND_RESUME, timeout_ms);
 }
 
 esp_err_t device_link_service_set_enabled(bool enabled, uint32_t timeout_ms)
@@ -3040,7 +3220,7 @@ esp_err_t device_link_service_set_enabled(bool enabled, uint32_t timeout_ms)
         esp_err_t policy_error = ESP_OK;
 
         xSemaphoreTake(s_service.mutex, portMAX_DELAY);
-        settled = !s_service.bluetooth_transitioning;
+        settled = !_device_link_service_policy_transitioning_locked();
         const bool complete = _device_link_service_bluetooth_settled_locked();
         effective = s_service.bluetooth_enabled;
         policy_error = s_service.bluetooth_policy_error;
@@ -3107,10 +3287,7 @@ bool device_link_service_is_busy(void)
         return false;
     }
     xSemaphoreTake(s_service.mutex, portMAX_DELAY);
-    /* Interim standby admission: any window (open or deferred until the
-     * ACL is gone) or ACL blocks light sleep. */
-    busy = s_service.window_open || s_service.window_open_pending ||
-           s_service.client_connected;
+    busy = _device_link_service_busy_locked();
     xSemaphoreGive(s_service.mutex);
     _device_link_service_api_release();
     return busy;

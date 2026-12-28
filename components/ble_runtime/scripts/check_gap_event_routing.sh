@@ -14,7 +14,11 @@ awk '
     /^static int _ble_nimble_port_gap_connection_event\(/ { owner = "connection" }
     /^static int _ble_nimble_port_gap_event\(/ { owner = "listener" }
     /^}/ { owner = "" }
-    owner && $1 == "case" { handled[owner, $2] = 1 }
+    owner && $1 == "case" { event = $2; handled[owner, event] = 1 }
+    owner == "listener" && event == "BLE_GAP_EVENT_CONN_UPDATE:" {
+        if (/_ble_nimble_port_log_params\(/) params = 1
+        if (/_ble_nimble_port_link_diag_maybe_log\(/) summary = 1
+    }
     END {
         split("IDENTITY_RESOLVED REPEAT_PAIRING PASSKEY_ACTION", events, " ")
         for (i in events) {
@@ -26,6 +30,10 @@ awk '
         }
         if (!handled["listener", "BLE_GAP_EVENT_CONNECT:"]) {
             print "Missing global GAP connect handler" > "/dev/stderr"
+            exit 1
+        }
+        if (!params || !summary) {
+            print "GAP updates must feed parameter logging and the throttled link summary" > "/dev/stderr"
             exit 1
         }
     }

@@ -210,6 +210,14 @@ payload fills one 251-byte link packet at the requested data length.
 On link encryption the port requests controller DLE at 251 octets and
 2120 us. The central owns preferred PHY selection.
 
+The port observes connection parameters without requesting changes. At INFO
+level, an accepted connection (`link`) and each update (`update`) report the
+generation, handle, interval in microseconds, peripheral latency, supervision
+timeout in milliseconds and event status. A failed descriptor lookup logs
+the error and omits the parameters. These events work with Stream diagnostics
+disabled. When enabled, DLE, PHY and connection parameter updates also trigger
+a link summary at most once every ten seconds, with a final summary on disconnect.
+
 `CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS` defaults to off. Enabling it for a
 debug build adds echo, upload, download and duplex transfers with a SHA-256
 and internal-heap trailer. This option is independent of display diagnostics.
