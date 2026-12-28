@@ -74,6 +74,9 @@ typedef struct file_transfer
     uint8_t prefix[TRANSFER_HASH];
     psa_hash_operation_t hash;
     TickType_t scan_tick;
+    TickType_t ready_tick;
+    uint64_t summary_bytes;
+    bool ready_sent;
     int fd;
     int journal;
     transfer_record_t record;

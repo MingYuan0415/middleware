@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -75,9 +76,21 @@ def wallpaper_apply(name, content, size=None, checksum=None):
     return frame(14, path(name) + struct.pack("<Q", size) + checksum)
 
 
-def peer(root, message, mode=""):
-    return subprocess.run([sys.argv[1], root, mode], input=message, stdout=subprocess.PIPE,
-                          check=True, timeout=10).stdout
+def peer(root, message, mode="", log=None):
+    result = subprocess.run([sys.argv[1], root, mode], input=message, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, timeout=10)
+    assert result.returncode == 0, (result.returncode, result.stderr.decode(errors="replace"))
+    if log is not None:
+        lines = result.stderr.decode("ascii").splitlines()
+        assert len(lines) == 1, lines
+        match = re.fullmatch(
+            r"file summary op=(get|put) bytes=(\d+) elapsed_ms=(\d+) bytes_per_sec=(\d+) outcome=(\d+)",
+            lines[0])
+        assert match, lines
+        op, count, elapsed_ms, bps, outcome = match.groups()
+        assert (op, int(count), int(outcome)) == log, lines
+        assert int(bps) == (int(count) * 1000 // int(elapsed_ms) if int(elapsed_ms) else 0)
+    return result.stdout
 
 
 def test_storage(root):
@@ -135,7 +148,7 @@ def test_resume(root):
     assert peer(root, retry) == V["error_stale"]
     paused = BLOCK + 123
     interrupted = start + chunks(content[:paused]) + frame(6, b"truncated")[:-1]
-    assert peer(root, interrupted) == ready(name, content) + checkpoint
+    assert peer(root, interrupted, log=("put", paused, 13)) == ready(name, content) + checkpoint
     assert peer(root, cancel(name), "other") == V["cancel_response"]
     assert peer(root, cancel("other")) == V["cancel_response"]
     assert peer(root, cancel(name, bytes(16))) == V["cancel_response"]
@@ -145,19 +158,22 @@ def test_resume(root):
     assert peer(root, saved[:-1] + b"x") == error(8)
     assert peer(root, saved) == ready(name, content, paused)
     assert peer(root, request(3, name, content[:-1] + b"x", paused, True)) == V["error_stale"]
-    assert peer(root, retry + chunks(content[paused:])) == ready(name, content, paused) + last
+    assert peer(root, retry + chunks(content[paused:]), log=("put", len(content) - paused, 13)) == (
+        ready(name, content, paused) + last)
     assert not (root / name).exists()
     assert peer(root, retry + finish(content), "published") == (
         ready(name, content, 2 * BLOCK) + complete(name))
     assert (root / name).read_bytes() == content
-    assert peer(root, retry, "replay") == complete(name)
+    assert peer(root, retry, "replay", log=("put", 0, 0)) == complete(name)
     download = request(4, name, content)
     assert peer(root, download) == ready(name, content) + chunks(DATA)
     assert peer(root, download + last) == ready(name, content) + chunks(DATA) + error(1)
     resumed = request(4, name, content, BLOCK, True, (1, 0))
-    assert peer(root, resumed + last + complete(name)) == (
+    assert peer(root, resumed + last + complete(name), log=("get", len(DATA), 0)) == (
         ready(name, content, BLOCK) + chunks(DATA) + finish(content))
-    assert peer(root, resumed) == ready(name, content, BLOCK) + chunks(DATA)
+    # Resumed download aborting after DATA still reports only new DATA bytes.
+    assert peer(root, resumed, log=("get", len(DATA), 13)) == (
+        ready(name, content, BLOCK) + chunks(DATA))
     partial = request(4, name, content, BLOCK - 17, True)
     assert peer(root, partial + checkpoint + last + complete(name)) == (
         ready(name, content, BLOCK - 17) + chunks(DATA[-17:]) + chunks(DATA) + finish(content))
@@ -354,7 +370,7 @@ def test_retry(root):
     assert peer(root, retry, "lost_ready") == b""
     assert peer(root, retry, "suspend") == ready(name, content)
     assert peer(root, retry + V["data"], "fault") == ready(name, content) + V["error_stale"]
-    assert peer(root, retry + frame(6)) == ready(name, content) + error(1)
+    assert peer(root, retry + frame(6), log=("put", 0, 1)) == ready(name, content) + error(1)
     assert peer(root, start + chunks(DATA[:-1]) + frame(6, b"ab")) == ready(name, content) + error(1)
     assert peer(root, start + chunks(DATA), "sync_failure") == ready(name, content) + error(6)
     assert peer(root, retry) == ready(name, content)
@@ -377,7 +393,8 @@ def test_retry(root):
     small = request(3, name, b"abc")
     assert peer(root, small + chunks(b"xyz") + finish(b"abc")) == ready(name, b"abc") + error(8)
     assert peer(root, small + chunks(b"abc") + finish(b"xyz")) == ready(name, b"abc") + error(8)
-    assert peer(root, small + chunks(b"abc") + finish(b"abc")) == ready(name, b"abc") + complete(name)
+    assert peer(root, small + chunks(b"abc") + finish(b"abc"), log=("put", 3, 0)) == (
+        ready(name, b"abc") + complete(name))
 
 
 def test_paths(root):

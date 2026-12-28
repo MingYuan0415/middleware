@@ -63,6 +63,8 @@
 #include "ble_nimble_tx_tracker.h"
 #include "ble_link_session.h"
 #include "ble_link_timer_deadline.h"
+#include "ble_link_recovery.h"
+#include "ble_link_metrics.h"
 #include "ble_runtime.h"
 #include "ble_tx_scheduler.h"
 #include "device_link_v1.h"
@@ -74,7 +76,7 @@ static bool s_smp_io_initialized;
     static bool s_hosted_bt_ready;
 #endif
 static atomic_bool s_acl_pairing_attempted = false;
-static void _ble_nimble_port_smp_wake_owner(void *arg);
+static void _ble_nimble_port_wake_timer_owner(void *arg);
 
 static const char *const TAG = "ble_nimble_port";
 
@@ -286,7 +288,7 @@ static void _ble_nimble_port_cleanup_drain_event(
     if (s_smp_io_initialized)
     {
         ble_nimble_smp_io_close(&s_smp_io);
-        _ble_nimble_port_smp_wake_owner(NULL);
+        _ble_nimble_port_wake_timer_owner(NULL);
     }
     ble_hs_cfg.sm_sec_lvl = 1;
     const uint32_t sequence = atomic_load_explicit(
@@ -605,6 +607,9 @@ static uint16_t s_link_conn_handle;
 static ble_nimble_adv_event_state_t s_adv_event_state;
 
 static ble_link_timer_terminate_state_t s_terminate_obligation;
+static ble_link_recovery_t s_recovery;
+static ble_link_metrics_t s_metrics;
+static bool (*s_recovery_permitted)(void);
 static ble_link_rejected_terminate_state_t s_rejected_terminate_obligation;
 static uint32_t s_rejected_terminate_token;
 static bool s_rejected_terminate_exhausted;
@@ -658,7 +663,7 @@ static bool _ble_nimble_port_smp_host_current(void *arg)
     return ble_nimble_host_is_current(&s_host);
 }
 
-static void _ble_nimble_port_smp_wake_owner(void *arg)
+static void _ble_nimble_port_wake_timer_owner(void *arg)
 {
     (void)arg;
     const TaskHandle_t owner = (TaskHandle_t)(uintptr_t)
@@ -734,7 +739,7 @@ static void _ble_nimble_port_smp_retire(uint64_t token, bool accept,
 static const ble_nimble_smp_io_ops_t s_smp_io_ops =
 {
     .is_host_current = _ble_nimble_port_smp_host_current,
-    .wake_owner = _ble_nimble_port_smp_wake_owner,
+    .wake_owner = _ble_nimble_port_wake_timer_owner,
     .now_us = _ble_nimble_port_smp_now_us,
     .current_connection = _ble_nimble_port_smp_current_connection,
     .host_ready = _ble_nimble_port_smp_host_ready,
@@ -750,7 +755,7 @@ static void _ble_nimble_port_smp_io_event(struct ble_npl_event *event)
     ble_nimble_smp_io_run_host(&s_smp_io);
     if (ble_nimble_smp_io_pending(&s_smp_io))
     {
-        _ble_nimble_port_smp_wake_owner(NULL);
+        _ble_nimble_port_wake_timer_owner(NULL);
     }
 }
 
@@ -761,6 +766,108 @@ static void _ble_nimble_port_smp_owner_dispatch(void)
         ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &s_host.smp_io_event);
     }
 }
+static void _ble_nimble_port_configure_recovery(const ble_runtime_recovery_policy_t *policy,
+        bool (*permitted)(void))
+{
+    s_recovery.policy = *policy;
+    s_recovery_permitted = permitted;
+}
+
+/* The host owns the last check and the HCI side effect. The service query
+ * reads atomics only and must never acquire its owner mutex under the port lock. */
+static bool _ble_nimble_port_allows_recovery(uint32_t flags)
+{
+    return (flags & BLE_LINK_STATE_FLAG_BOUND) &&
+           !(flags & (BLE_LINK_STATE_FLAG_TRANSITIONING | BLE_LINK_STATE_FLAG_ERROR |
+                      BLE_LINK_STATE_FLAG_BINDABLE)) &&
+           !s_port.quiescing && !atomic_load(&s_cleanup_draining) &&
+           !atomic_load(&s_revoke_command_pending) && !atomic_load(&s_acl_pairing_attempted) &&
+           !s_terminate_obligation.pending && !ble_link_cleanup_pending(&s_cleanup_obligations) &&
+           _ble_nimble_port_storage_error_load() == ESP_OK &&
+           s_recovery_permitted && s_recovery_permitted();
+}
+
+static bool _ble_nimble_port_recovery_step(uint64_t now_us)
+{
+    if (ble_link_recovery_remaining_us(&s_recovery, now_us) != 0U)
+    {
+        return false;
+    }
+    ble_gap_manager_snapshot_t snapshot = {0};
+    const bool current = ble_gap_manager_get_snapshot(&snapshot) == ESP_OK && snapshot.connected &&
+                         snapshot.generation == s_timer_generation && snapshot.conn_handle == s_link_conn_handle;
+    const uint32_t flags = ble_link_session_get_state_flags();
+    /* PASSKEY_ACTION latches s_acl_pairing_attempted before offering a
+     * confirmation. This gate also covers a reply awaiting host dispatch. */
+    const bool allowed = current && !(flags & BLE_LINK_STATE_FLAG_AUTHENTICATED) &&
+                         !ble_link_sec_state_peer_admitted(&s_link_sec_state) &&
+                         _ble_nimble_port_allows_recovery(flags);
+    const uint32_t generation = s_recovery.identity.generation;
+    const ble_recovery_action_t action = ble_link_recovery_poll(&s_recovery,
+        current ? snapshot.generation : 0U, snapshot.conn_handle, allowed, now_us);
+    if (action == BLE_RECOVERY_WARN)
+    {
+        LOG_W("auth stalled gen=%" PRIu32 " grace_ms=%" PRIu32, generation,
+              s_recovery.policy.authentication_grace_ms);
+    }
+    else if (action == BLE_RECOVERY_TERMINATE)
+    {
+        /* Do not abort streams or retire authorization here. Only GAP can
+         * confirm that this exact generation has physically disconnected. */
+        const int rc = ble_gap_terminate(s_recovery.identity.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        const ble_recovery_result_t result = rc == 0 ? BLE_RECOVERY_ACCEPTED :
+                                             rc == BLE_HS_EALREADY ? BLE_RECOVERY_ALREADY_PENDING :
+                                             rc == BLE_HS_ENOTCONN ? BLE_RECOVERY_NOT_CONNECTED :
+                                             BLE_RECOVERY_FAILED;
+        ble_link_recovery_result(&s_recovery, result, esp_timer_get_time());
+        LOG_W("auth recovery gen=%" PRIu32 " attempt=%u rc=%d count=%" PRIu32 " fault=%u",
+              generation, s_recovery.attempts, rc, s_recovery.recoveries, s_recovery.phase == BLE_RECOVERY_FAULT);
+    }
+    else if (action == BLE_RECOVERY_UNCONFIRMED)
+    {
+        LOG_E("auth recovery unconfirmed gen=%" PRIu32 " ACL retained", generation);
+    }
+    ble_link_session_set_recovery(generation, ble_link_recovery_pending(&s_recovery));
+    return true;
+}
+
+static void _ble_nimble_port_termination_failed(uint16_t handle, int status)
+{
+    if (!s_link_state_lock || xSemaphoreTakeRecursive(s_link_state_lock, portMAX_DELAY) != pdTRUE)
+    {
+        return;
+    }
+    const uint64_t now = esp_timer_get_time();
+    const uint32_t generation = s_timer_generation;
+    const bool automatic = handle == s_link_conn_handle &&
+                           ble_link_recovery_failed(&s_recovery, generation, handle, now);
+    if (automatic)
+    {
+        ble_link_session_set_recovery(generation, ble_link_recovery_pending(&s_recovery));
+    }
+    /* Required cleanup has its own unlimited retry policy, even if it
+     * overtook an optional disconnect submitted on the same ACL. */
+    if (s_terminate_obligation.submitted && s_terminate_obligation.identity.conn_handle == handle &&
+            s_terminate_obligation.identity.generation == generation)
+    {
+        s_terminate_obligation.submitted = false;
+        s_terminate_obligation.retry_not_before_us = now + BLE_NIMBLE_PORT_TERMINATE_RETRY_MS * 1000U;
+    }
+    if (s_rejected_terminate_obligation.submitted && s_rejected_terminate_obligation.conn_handle == handle)
+    {
+        s_rejected_terminate_obligation.submitted = false;
+        s_rejected_terminate_obligation.retry_not_before_us = now + BLE_NIMBLE_PORT_TERMINATE_RETRY_MS * 1000U;
+    }
+    xSemaphoreGiveRecursive(s_link_state_lock);
+    LOG_W("termination failed gen=%" PRIu32 " handle=%u status=%d automatic=%u",
+          generation, handle, status, automatic);
+    _ble_nimble_port_wake_timer_owner(NULL);
+    if (automatic)
+    {
+        ble_link_service_wake_owner();
+    }
+}
+
 static bool _ble_nimble_port_terminate_submitted(int result)
 {
     return result == 0 || result == BLE_HS_EALREADY;
@@ -771,6 +878,7 @@ static void _ble_nimble_port_terminate_event(
 {
     (void)event;
     bool release_rejected_pause = false;
+    bool recovery_changed = false;
 
     if (s_link_state_lock != NULL &&
             xSemaphoreTakeRecursive(s_link_state_lock,
@@ -821,6 +929,7 @@ static void _ble_nimble_port_terminate_event(
                 }
             }
         }
+        recovery_changed = _ble_nimble_port_recovery_step(now_us);
         ble_link_rejected_terminate_state_t rejected;
 
         if (ble_link_rejected_terminate_due(
@@ -858,6 +967,10 @@ static void _ble_nimble_port_terminate_event(
                 BLE_ADV_MANAGER_PAUSE_REASON_REJECTED_ACL, false);
         }
         xSemaphoreGiveRecursive(s_link_state_lock);
+    }
+    if (recovery_changed)
+    {
+        ble_link_service_wake_owner();
     }
     if (release_rejected_pause)
     {
@@ -1742,6 +1855,7 @@ static void _ble_nimble_port_timer_teardown(void)
         taskYIELD();
     }
     ble_link_timer_deadline_reset(&s_timer_deadlines);
+    ble_link_recovery_reset(&s_recovery);
     ble_link_timer_terminate_reset(&s_terminate_obligation);
     ble_link_rejected_terminate_reset(&s_rejected_terminate_obligation);
     ble_link_cleanup_reset(&s_cleanup_obligations);
@@ -1917,7 +2031,8 @@ static void _ble_nimble_port_execute_terminate_obligation(void)
     const bool due = ble_link_timer_terminate_due(
                          &s_terminate_obligation, now_us, &accepted) ||
                      ble_link_rejected_terminate_due(
-                         &s_rejected_terminate_obligation, now_us, &rejected);
+                         &s_rejected_terminate_obligation, now_us, &rejected) ||
+                     ble_link_recovery_remaining_us(&s_recovery, now_us) == 0U;
 
     xSemaphoreGiveRecursive(s_link_state_lock);
     if (due)
@@ -2036,6 +2151,11 @@ static uint64_t _ble_nimble_port_timer_owner_sweep(void)
     if (rejected_terminate_remaining < remaining_us)
     {
         remaining_us = rejected_terminate_remaining;
+    }
+    const uint64_t recovery_remaining = ble_link_recovery_remaining_us(&s_recovery, now);
+    if (recovery_remaining < remaining_us && !atomic_load(&s_terminate_event_queued))
+    {
+        remaining_us = recovery_remaining;
     }
     const uint64_t cleanup_remaining =
         ble_link_cleanup_remaining_us(&s_cleanup_obligations, now);
@@ -2280,8 +2400,17 @@ static esp_err_t _ble_nimble_port_prepare_link_update(
         {
             return result;
         }
-        (void)ble_link_session_set_connection_pairing_window(
-            snapshot.generation, _ble_nimble_port_pairing_window_open());
+        const bool pairing = _ble_nimble_port_pairing_window_open();
+        (void)ble_link_session_set_connection_pairing_window(snapshot.generation, pairing);
+        const uint32_t flags = ble_link_session_get_state_flags();
+        const bool bound = (flags & BLE_LINK_STATE_FLAG_BOUND) &&
+                           !(flags & (BLE_LINK_STATE_FLAG_ERROR | BLE_LINK_STATE_FLAG_TRANSITIONING));
+        ble_link_recovery_begin(&s_recovery, snapshot.generation, snapshot.conn_handle,
+                                bound && !pairing, esp_timer_get_time());
+        if (s_recovery.phase == BLE_RECOVERY_OBSERVING)
+        {
+            _ble_nimble_port_wake_timer_owner(NULL);
+        }
         s_link_conn_handle = event->conn_handle;
         s_timer_generation = snapshot.generation;
         return ESP_OK;
@@ -2307,6 +2436,18 @@ static const ble_nimble_link_events_ops_t s_link_update_ops =
     .prepare = _ble_nimble_port_prepare_link_update,
 };
 
+static void _ble_nimble_port_observe_status(uint32_t generation)
+{
+    const ble_link_session_status_t status = ble_link_session_get_status(generation);
+    if (ble_link_metrics_status(&s_metrics, generation, status.authenticated, status.control_ready,
+                                esp_timer_get_time()))
+    {
+        LOG_I("link state gen=%" PRIu32 " authenticated=%u control_ready=%u auth_ms=%" PRId32
+              " control_ms=%" PRId32, generation, status.authenticated, status.control_ready,
+              s_metrics.auth_ms, s_metrics.control_ms);
+    }
+}
+
 static void _ble_nimble_port_link_gatt_consumer(
     const ble_port_event_t *event, void *arg)
 {
@@ -2318,16 +2459,22 @@ static void _ble_nimble_port_link_gatt_consumer(
         const esp_err_t result = ble_nimble_link_events_handle_update(event, &s_link_update_ops);
         if (result == ESP_OK && event->type == BLE_PORT_EVENT_MTU)
         {
+            ble_link_metrics_mtu(&s_metrics, event->identity.generation, event->mtu, esp_timer_get_time());
+            _ble_nimble_port_observe_status(event->identity.generation);
             LOG_I("mtu gen=%lu conn=%u value=%u",
                   (unsigned long)event->identity.generation,
                   (unsigned)event->conn_handle, (unsigned)event->mtu);
+            ble_stream_link_changed(event->identity.generation);
+            ble_link_service_wake_owner();
         }
         else if (result == ESP_OK && event->type == BLE_PORT_EVENT_SUBSCRIBE)
         {
+            _ble_nimble_port_observe_status(event->identity.generation);
             LOG_I("subscribe gen=%lu conn=%u attr=%u indicate=%u",
                   (unsigned long)event->identity.generation,
                   (unsigned)event->conn_handle, (unsigned)event->attr_handle,
                   (unsigned)event->indicate);
+            ble_link_service_wake_owner();
         }
         else if (result != ESP_OK && result != ESP_ERR_NOT_FOUND)
         {
@@ -2396,6 +2543,7 @@ static void _ble_nimble_port_link_gatt_consumer(
         s_timer_generation = 0U;
         break;
     case BLE_PORT_EVENT_RESET:
+        ble_link_recovery_reset(&s_recovery);
         if (s_timer_generation != 0U)
         {
             teardown_identity = (ble_link_operation_identity_t)
@@ -2454,10 +2602,10 @@ static void _ble_nimble_port_link_gatt_consumer(
              * reducer; nothing admission-related runs here. */
             break;
         }
-        /* Retire the ACL fence before service teardown; a delayed CONNECT
-         * must not reopen this invalidated session. */
+        /* Invalidate admission permanently. The physical ACL can still be
+         * observed until the controller reports DISCONNECT or RESET. */
         (void)ble_link_session_handle_event(
-            event->identity.generation, BLE_LINK_SESSION_EVENT_ACL_DISCONNECTED);
+            event->identity.generation, BLE_LINK_SESSION_EVENT_SECURITY_INVALIDATED);
         teardown_identity = event->identity;
         teardown = true;
         break;
@@ -2480,6 +2628,7 @@ static void _ble_nimble_port_link_gatt_consumer(
     {
         const esp_err_t teardown_result =
             _ble_nimble_port_link_abort(&teardown_identity);
+        ble_link_service_wake_owner();
 
         if (teardown_result != ESP_OK &&
                 teardown_result != ESP_ERR_NOT_FOUND)
@@ -2892,11 +3041,12 @@ static void _ble_nimble_port_tune_link(uint16_t handle)
     const int dle = ble_gap_set_data_len(handle, BLE_STREAM_LINK_OCTETS, 2120U);
     /* The central requests 2M on the first CoC. Starting a second PHY
      * procedure here collides with connection parameter negotiation. */
-#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
-    LOG_I("encrypted link DLE rc=%d", dle);
-#else
-    (void)dle;
-#endif
+    if (s_metrics.generation && s_metrics.handle == handle)
+    {
+        s_metrics.dle_result = dle;
+        LOG_I("DLE request gen=%" PRIu32 " octets=%u time_us=2120 rc=%d",
+              s_metrics.generation, BLE_STREAM_LINK_OCTETS, dle);
+    }
 }
 
 /**
@@ -2947,13 +3097,28 @@ static void _ble_nimble_port_apply_sec_actions(
             _ble_nimble_port_commit_provisional_bond(
                 generation, conn_handle);
             ble_stream_binding_commit(true);
-            ble_link_service_wake_owner();
         }
         else
         {
             LOG_E("bond authorization failed result=%d",
                   authorization_result);
         }
+    }
+    if (actions & (BLE_LINK_SEC_ACTION_REPORT_LINK_ENCRYPTED |
+                   BLE_LINK_SEC_ACTION_REPORT_BOND_VERIFIED |
+                   BLE_LINK_SEC_ACTION_SET_IDENTITY_KNOWN))
+    {
+        _ble_nimble_port_observe_status(generation);
+        if (ble_link_session_get_status(generation).authenticated && s_link_state_lock &&
+                xSemaphoreTakeRecursive(s_link_state_lock, portMAX_DELAY) == pdTRUE)
+        {
+            ble_link_recovery_authenticated(&s_recovery, generation);
+            ble_link_session_set_recovery(generation, false);
+            xSemaphoreGiveRecursive(s_link_state_lock);
+            _ble_nimble_port_wake_timer_owner(NULL);
+        }
+        ble_stream_link_changed(generation);
+        ble_link_service_wake_owner();
     }
     if ((actions & BLE_LINK_SEC_ACTION_DELETE_BOND) != 0U)
     {
@@ -4486,7 +4651,7 @@ esp_err_t ble_nimble_port_begin_cleanup_drain(void)
     if (s_smp_io_initialized)
     {
         ble_nimble_smp_io_close(&s_smp_io);
-        _ble_nimble_port_smp_wake_owner(NULL);
+        _ble_nimble_port_wake_timer_owner(NULL);
     }
     atomic_store_explicit(&s_cleanup_draining, true, memory_order_release);
     ble_stream_abort(0);
@@ -4793,82 +4958,47 @@ esp_err_t ble_nimble_port_numeric_comparison_reply(
 }
 
 #if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
-typedef struct ble_nimble_port_link_diag
+/* Preserve the debug transfer build's event-driven samples without adding
+ * a periodic wake. Every new generation is eligible for its first sample. */
+static void _ble_nimble_port_link_diag_maybe_log(void)
 {
-    bool active;
-    bool has_logged;
-    uint32_t generation;
-    uint16_t conn_handle;
-    uint32_t start_ms;
-    uint32_t last_log_ms;
-    uint32_t dle_count;
-    uint16_t dle_tx_octets;
-    uint16_t dle_rx_octets;
-    uint16_t dle_tx_time;
-    uint16_t dle_rx_time;
-    uint32_t phy_count;
-    uint8_t phy_tx;
-    uint8_t phy_rx;
-    int phy_status;
-    uint32_t interval_count;
-    uint32_t interval_us;
-    uint16_t interval_latency;
-    int interval_status;
-} ble_nimble_port_link_diag_t;
-
-static ble_nimble_port_link_diag_t s_link_diag;
-
-static void _ble_nimble_port_link_diag_reset(
-    uint16_t conn_handle, uint32_t generation)
-{
-    memset(&s_link_diag, 0, sizeof(s_link_diag));
-    s_link_diag.active = true;
-    s_link_diag.generation = generation;
-    s_link_diag.conn_handle = conn_handle;
-    s_link_diag.start_ms = (uint32_t)(esp_timer_get_time() / 1000U);
-}
-
-static void _ble_nimble_port_link_diag_log(uint32_t now_ms)
-{
-    LOG_I("link diag gen=%lu handle=%u elapsed_ms=%lu dle=%lu "
-          "octets=%u/%u time_us=%u/%u phy=%lu tx/rx=%u/%u status=%d "
-          "intv=%lu interval_us=%lu latency=%u status=%d",
-          (unsigned long)s_link_diag.generation, s_link_diag.conn_handle,
-          (unsigned long)(now_ms - s_link_diag.start_ms),
-          (unsigned long)s_link_diag.dle_count,
-          s_link_diag.dle_tx_octets, s_link_diag.dle_rx_octets,
-          s_link_diag.dle_tx_time, s_link_diag.dle_rx_time,
-          (unsigned long)s_link_diag.phy_count,
-          s_link_diag.phy_tx, s_link_diag.phy_rx, s_link_diag.phy_status,
-          (unsigned long)s_link_diag.interval_count,
-          (unsigned long)s_link_diag.interval_us,
-          s_link_diag.interval_latency, s_link_diag.interval_status);
-}
-
-static void _ble_nimble_port_link_diag_maybe_log(uint32_t now_ms)
-{
-    if (!s_link_diag.has_logged ||
-            now_ms - s_link_diag.last_log_ms >= 10000U)
+    static uint32_t last_generation;
+    static uint64_t last_us;
+    const uint64_t now_us = esp_timer_get_time();
+    if (s_metrics.generation != last_generation || now_us - last_us >= UINT64_C(10000000))
     {
-        s_link_diag.has_logged = true;
-        s_link_diag.last_log_ms = now_ms;
-        _ble_nimble_port_link_diag_log(now_ms);
+        last_generation = s_metrics.generation;
+        last_us = now_us;
+        LOG_I("link diag gen=%" PRIu32 " elapsed_ms=%" PRIu64 " interval_us=%" PRId32
+              " latency=%" PRId32 " timeout_ms=%" PRId32 " octets=%d/%d time_us=%d/%d phy=%d/%d",
+              last_generation, (now_us - s_metrics.start_us) / 1000U, s_metrics.interval_us,
+              s_metrics.latency, s_metrics.timeout_ms, s_metrics.dle_tx, s_metrics.dle_rx,
+              s_metrics.dle_tx_us, s_metrics.dle_rx_us, s_metrics.phy_tx, s_metrics.phy_rx);
     }
 }
+#endif
 
-static void _ble_nimble_port_link_diag_finish(
-    uint16_t conn_handle)
+static void _ble_nimble_port_finish_metrics(uint32_t generation, const char *event, int reason)
 {
-    if (!s_link_diag.active || s_link_diag.conn_handle != conn_handle)
+    if (!generation || s_metrics.generation != generation)
     {
         return;
     }
-    const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000U);
-
-    _ble_nimble_port_link_diag_log(now_ms);
-    s_link_diag.active = false;
-}
+#if DBG_LVL >= DBG_INFO
+    const ble_link_session_status_t link = ble_link_session_get_status(generation);
+    const uint64_t duration_ms = (esp_timer_get_time() - s_metrics.start_us) / 1000U;
+    LOG_I("link summary gen=%" PRIu32 " end=%s reason=%d duration_ms=%" PRIu64
+          " first_att_ms=%" PRId32 " auth_ms=%" PRId32 " mtu_ms=%" PRId32 " control_ms=%" PRId32
+          " mtu=%u activity=0x%02x seen=0x%02x recoveries=%" PRIu32,
+          generation, event, reason, duration_ms, s_metrics.first_att_ms, s_metrics.auth_ms, s_metrics.mtu_ms,
+          s_metrics.control_ms, s_metrics.mtu, link.activity_flags, link.activity_seen, s_recovery.recoveries);
+    LOG_I("link radio gen=%" PRIu32 " interval_us=%" PRId32 " latency=%" PRId32 " timeout_ms=%" PRId32
+          " dle_rc=%d octets=%d/%d time_us=%d/%d phy=%d/%d",
+          generation, s_metrics.interval_us, s_metrics.latency, s_metrics.timeout_ms, s_metrics.dle_result,
+          s_metrics.dle_tx, s_metrics.dle_rx, s_metrics.dle_tx_us, s_metrics.dle_rx_us, s_metrics.phy_tx, s_metrics.phy_rx);
 #endif
+    s_metrics.generation = 0U;
+}
 
 static void _ble_nimble_port_log_params(const char *event, const ble_gap_manager_snapshot_t *link,
                                         int status, int lookup, const struct ble_gap_conn_desc *desc)
@@ -4882,13 +5012,12 @@ static void _ble_nimble_port_log_params(const char *event, const ble_gap_manager
     LOG_I("%s gen=%" PRIu32 " handle=%u interval_us=%u latency=%u timeout_ms=%u status=%d",
           event, link->generation, link->conn_handle, desc->conn_itvl * 1250U,
           desc->conn_latency, desc->supervision_timeout * 10U, status);
-#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
-    if (s_link_diag.active && s_link_diag.generation == link->generation)
+    if (s_metrics.generation == link->generation)
     {
-        s_link_diag.interval_us = desc->conn_itvl * 1250U;
-        s_link_diag.interval_latency = desc->conn_latency;
+        s_metrics.interval_us = desc->conn_itvl * 1250U;
+        s_metrics.latency = desc->conn_latency;
+        s_metrics.timeout_ms = desc->supervision_timeout * 10U;
     }
-#endif
 }
 
 static int _ble_nimble_port_gap_event(
@@ -4909,6 +5038,7 @@ static int _ble_nimble_port_gap_event(
             /* Admission runs before any per-connection state is touched: a
              * rejected ACL must never reset the security reducer or the
              * connection identity of the active connection. */
+            const uint64_t connected_us = esp_timer_get_time();
             const uint32_t prior_generation = s_timer_generation;
             const uint16_t prior_conn_handle = s_link_conn_handle;
             ble_gap_manager_event_t manager_event;
@@ -4952,7 +5082,7 @@ static int _ble_nimble_port_gap_event(
             {
                 ble_nimble_smp_io_forget_connection(
                     &s_smp_io, prior_generation, prior_conn_handle);
-                _ble_nimble_port_smp_wake_owner(NULL);
+                _ble_nimble_port_wake_timer_owner(NULL);
             }
             (void)_ble_nimble_port_capture_connection_identity(
                 &port_event, BLE_LINK_OPERATION_CONNECT);
@@ -5021,10 +5151,7 @@ static int _ble_nimble_port_gap_event(
 
             if (_ble_nimble_port_gap_snapshot(&snapshot) == ESP_OK)
             {
-#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
-                _ble_nimble_port_link_diag_reset(
-                    event->connect.conn_handle, snapshot.generation);
-#endif
+                ble_link_metrics_start(&s_metrics, snapshot.generation, event->connect.conn_handle, connected_us);
                 _ble_nimble_port_log_params("link", &snapshot, 0, lookup, &desc);
                 /* Install the exact candidate before replay publishes verified
                  * bond actions. ENC_CHANGE can precede a delayed CONNECT, and
@@ -5042,6 +5169,9 @@ static int _ble_nimble_port_gap_event(
             return 0;
         }
         break;
+    case BLE_GAP_EVENT_TERM_FAILURE:
+        _ble_nimble_port_termination_failed(event->term_failure.conn_handle, event->term_failure.status);
+        return 0;
     case BLE_GAP_EVENT_DISCONNECT:
     {
         /* A rejected ACL never received a connection generation. Its raw
@@ -5056,16 +5186,25 @@ static int _ble_nimble_port_gap_event(
             _ble_nimble_port_capture_connection_identity(
                 &port_event, BLE_LINK_OPERATION_DISCONNECT);
 
-        LOG_I("disconnect handle=%u reason=%d current=%u",
-              event->disconnect.conn.conn_handle,
-              event->disconnect.reason, disconnect_current);
-#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
-        _ble_nimble_port_link_diag_finish(
-            event->disconnect.conn.conn_handle);
-#endif
-
+        if (disconnect_current && s_link_state_lock &&
+                xSemaphoreTakeRecursive(s_link_state_lock, portMAX_DELAY) == pdTRUE)
+        {
+            const bool timeout = port_event.reason == BLE_HS_HCI_ERR(BLE_ERR_CONN_SPVN_TMO) ||
+                                 port_event.reason == BLE_HS_HCI_ERR(BLE_ERR_LMP_LL_RSP_TMO);
+            const bool local = port_event.reason == BLE_HS_HCI_ERR(BLE_ERR_CONN_TERM_LOCAL);
+            port_event.fast_reconnect = ble_link_recovery_disconnected(&s_recovery,
+                port_event.identity.generation, port_event.conn_handle,
+                _ble_nimble_port_allows_recovery(ble_link_session_get_state_flags()),
+                timeout, local, esp_timer_get_time());
+            xSemaphoreGiveRecursive(s_link_state_lock);
+            _ble_nimble_port_wake_timer_owner(NULL);
+        }
+        LOG_I("disconnect handle=%u reason=%d current=%u fast=%u",
+              event->disconnect.conn.conn_handle, event->disconnect.reason,
+              disconnect_current, port_event.fast_reconnect);
         if (disconnect_current)
         {
+            _ble_nimble_port_finish_metrics(port_event.identity.generation, "disconnect", port_event.reason);
             ble_stream_abort(port_event.identity.generation);
         }
         if (disconnect_current && s_smp_io_initialized)
@@ -5073,7 +5212,7 @@ static int _ble_nimble_port_gap_event(
             ble_nimble_smp_io_forget_connection(
                 &s_smp_io, port_event.identity.generation,
                 port_event.conn_handle);
-            _ble_nimble_port_smp_wake_owner(NULL);
+            _ble_nimble_port_wake_timer_owner(NULL);
         }
         if (disconnect_current &&
                 s_link_sec_conn == event->disconnect.conn.conn_handle)
@@ -5087,39 +5226,35 @@ static int _ble_nimble_port_gap_event(
         }
         break;
     }
-#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
     case BLE_GAP_EVENT_DATA_LEN_CHG:
-        if (s_link_diag.active &&
-                s_link_diag.conn_handle == event->data_len_chg.conn_handle)
+        if (s_metrics.generation && s_metrics.handle == event->data_len_chg.conn_handle)
         {
-            const uint32_t now_ms =
-                (uint32_t)(esp_timer_get_time() / 1000U);
-
-            s_link_diag.dle_count++;
-            s_link_diag.dle_tx_octets =
-                event->data_len_chg.max_tx_octets;
-            s_link_diag.dle_rx_octets =
-                event->data_len_chg.max_rx_octets;
-            s_link_diag.dle_tx_time = event->data_len_chg.max_tx_time;
-            s_link_diag.dle_rx_time = event->data_len_chg.max_rx_time;
-            _ble_nimble_port_link_diag_maybe_log(now_ms);
+            s_metrics.dle_tx = event->data_len_chg.max_tx_octets;
+            s_metrics.dle_rx = event->data_len_chg.max_rx_octets;
+            s_metrics.dle_tx_us = event->data_len_chg.max_tx_time;
+            s_metrics.dle_rx_us = event->data_len_chg.max_rx_time;
+            LOG_I("DLE actual gen=%" PRIu32 " octets=%d/%d time_us=%d/%d", s_metrics.generation,
+                  s_metrics.dle_tx, s_metrics.dle_rx, s_metrics.dle_tx_us, s_metrics.dle_rx_us);
+#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
+            _ble_nimble_port_link_diag_maybe_log();
+#endif
         }
         return 0;
     case BLE_GAP_EVENT_PHY_UPDATE_COMPLETE:
-        if (s_link_diag.active &&
-                s_link_diag.conn_handle == event->phy_updated.conn_handle)
+        if (s_metrics.generation && s_metrics.handle == event->phy_updated.conn_handle)
         {
-            const uint32_t now_ms =
-                (uint32_t)(esp_timer_get_time() / 1000U);
-
-            s_link_diag.phy_count++;
-            s_link_diag.phy_tx = event->phy_updated.tx_phy;
-            s_link_diag.phy_rx = event->phy_updated.rx_phy;
-            s_link_diag.phy_status = event->phy_updated.status;
-            _ble_nimble_port_link_diag_maybe_log(now_ms);
+            if (!event->phy_updated.status)
+            {
+                s_metrics.phy_tx = event->phy_updated.tx_phy;
+                s_metrics.phy_rx = event->phy_updated.rx_phy;
+            }
+            LOG_I("PHY update gen=%" PRIu32 " status=%d tx=%d rx=%d", s_metrics.generation,
+                  event->phy_updated.status, s_metrics.phy_tx, s_metrics.phy_rx);
+#if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
+            _ble_nimble_port_link_diag_maybe_log();
+#endif
         }
         return 0;
-#endif
     case BLE_GAP_EVENT_CONN_UPDATE:
     {
         ble_gap_manager_snapshot_t snapshot;
@@ -5132,13 +5267,7 @@ static int _ble_nimble_port_gap_event(
         const int lookup = ble_gap_conn_find(snapshot.conn_handle, &desc);
         _ble_nimble_port_log_params("update", &snapshot, event->conn_update.status, lookup, &desc);
 #if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
-        if (s_link_diag.active && s_link_diag.generation == snapshot.generation)
-        {
-            s_link_diag.interval_count++;
-            s_link_diag.interval_status = event->conn_update.status;
-            _ble_nimble_port_link_diag_maybe_log(
-                (uint32_t)(esp_timer_get_time() / 1000U));
-        }
+        _ble_nimble_port_link_diag_maybe_log();
 #endif
         return 0;
     }
@@ -5166,7 +5295,7 @@ static int _ble_nimble_port_gap_event(
             ble_nimble_smp_io_forget_connection(
                 &s_smp_io, port_event.identity.generation,
                 port_event.conn_handle);
-            _ble_nimble_port_smp_wake_owner(NULL);
+            _ble_nimble_port_wake_timer_owner(NULL);
         }
         {
             struct ble_gap_conn_desc description;
@@ -5250,6 +5379,10 @@ static int _ble_nimble_port_gap_event(
         if (_ble_nimble_port_capture_connection_identity(
                     &port_event, BLE_LINK_OPERATION_SUBSCRIBE))
         {
+            if (event->subscribe.reason == BLE_GAP_SUBSCRIBE_REASON_WRITE)
+            {
+                ble_link_metrics_att(&s_metrics, port_event.conn_handle, esp_timer_get_time());
+            }
             ble_stream_subscription(port_event.conn_handle, port_event.attr_handle,
                                     port_event.identity.generation, port_event.notify);
         }
@@ -5473,7 +5606,7 @@ static int _ble_nimble_port_gap_connection_event(
             ble_nimble_smp_io_forget_connection(
                 &s_smp_io, snapshot.generation,
                 event->passkey.conn_handle);
-            _ble_nimble_port_smp_wake_owner(NULL);
+            _ble_nimble_port_wake_timer_owner(NULL);
         }
 #ifndef UNIT_TEST_HOST
         (void)ble_gap_terminate(event->passkey.conn_handle,
@@ -5551,12 +5684,13 @@ static void _ble_nimble_port_on_reset(int reason)
 {
     ble_port_event_t event;
 
+    _ble_nimble_port_finish_metrics(s_metrics.generation, "reset", reason);
     ble_stream_abort(0);
     atomic_store_explicit(&s_adv_host_ready, false, memory_order_release);
     if (s_smp_io_initialized)
     {
         ble_nimble_smp_io_close(&s_smp_io);
-        _ble_nimble_port_smp_wake_owner(NULL);
+        _ble_nimble_port_wake_timer_owner(NULL);
     }
     ble_hs_cfg.sm_sc_only = 1;
     ble_nimble_pairing_gate_request(&s_pairing_gate_state, false);
@@ -5599,6 +5733,10 @@ static int _ble_nimble_port_access_bridge(
             ESP_OK)
     {
         return BLE_ATT_ERR_ATTR_NOT_FOUND;
+    }
+    if (s_metrics.first_att_ms < 0)
+    {
+        ble_link_metrics_att(&s_metrics, conn_handle, esp_timer_get_time());
     }
     const bool link_rx = _ble_nimble_port_link_rx_channel(characteristic);
 
@@ -6556,7 +6694,7 @@ static esp_err_t _ble_nimble_port_stop(void)
     if (s_smp_io_initialized)
     {
         ble_nimble_smp_io_close(&s_smp_io);
-        _ble_nimble_port_smp_wake_owner(NULL);
+        _ble_nimble_port_wake_timer_owner(NULL);
     }
     /* The live cleanup owner must finish before QUIT can discard its state. */
     if (ble_nimble_port_cleanup_pending())
@@ -6726,6 +6864,7 @@ static const ble_runtime_host_port_t s_nimble_port =
     .reset_peer_store = _ble_nimble_port_reset_peer_store,
     .stop = _ble_nimble_port_stop,
     .deinit = _ble_nimble_port_deinit,
+    .configure_recovery = _ble_nimble_port_configure_recovery,
 };
 
 esp_err_t ble_nimble_port_set_ops(const ble_port_ops_t *ops)

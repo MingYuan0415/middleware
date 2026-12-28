@@ -32,6 +32,8 @@ idf_component_register(
     "src/ble_tx_scheduler.c"
     "src/ble_link_cleanup_obligation.c"
     "src/ble_link_timer_deadline.c"
+    "src/ble_link_recovery.c"
+    "src/ble_link_metrics.c"
     "src/ble_nimble_tx_tracker.c"
     "src/ble_link_session.c"
     "src/ble_link_sec_state.c"

@@ -39,6 +39,13 @@ Public header `include/device_link_service.h`:
   binding state also blocks standby. The screen can turn off while slow
   advertising allows a bound phone to reconnect. Disabling Bluetooth releases
   this requirement even if the bond persists.
+- In a status snapshot `client_connected` means an accepted ACL.
+  `authenticated` requires encryption, a verified Secure Connections bond
+  and a known identity. `control_ready` also requires ATT MTU of at least
+  498 and Server TX indications. `recovery_pending` covers the grace period,
+  retries and disconnect confirmation. `fast_reconnect` marks temporary
+  fast public advertising. `activity_flags` tracks file transfers, active
+  network sockets, playback and diagnostics independently.
 - `suspend()` rechecks eligibility in the worker and confirms manual standby
   only after the host and controller have stopped. The saved Bluetooth policy
   and peer store survive the temporary stop. `prepare_shutdown()` closes the
@@ -57,7 +64,10 @@ Public header `include/device_link_service.h`:
 - CMake: `REQUIRES ble_runtime device_link connectivity_manager event_bus nv_storage wifi_service`; `PRIV_REQUIRES esp_hw_support freertos mt_log nvs_flash`.
 - At runtime the service is configured by `device_link_service_config_t`
   (runtime port, task priority, window duration, start-up mode, firmware
-  version).
+  version and recovery policy). The product supplies 30 s for authentication,
+  5 s of grace, 120 s between recovery sequences and 300 s between fast
+  reconnects. The service suppresses automatic recovery while pairing,
+  revoking, changing radio policy or preparing shutdown.
 
 ## State and Concurrency
 

@@ -159,6 +159,7 @@ typedef struct device_link_service
     bool revoke_in_progress; /**< Journaled revoke awaiting completion. */
     bool location_clear_pending; /**< Retry a failed erase while the host is offline. */
     bool suspended;
+    uint32_t shutdown_queued; /**< Suppress optional disconnects while shutdown is queued. */
     TickType_t window_deadline;
     TickType_t last_remaining_publish;
 } device_link_service_t;
@@ -205,6 +206,7 @@ static uint32_t s_suspend_next; /**< Caller-assigned, under the mutex. */
  * and is never acknowledged by the window-close path. */
 static uint32_t s_suspend_pending[DEVICE_LINK_SERVICE_SUSPEND_RESULT_SLOTS];
 static size_t s_suspend_pending_count;
+static atomic_bool s_recovery_permitted;
 /* The result slots are owned by their waiter: a slot stays occupied from
  * allocation until the waiter consumes the terminal outcome (or times
  * out), so a WAIT_FOREVER waiter can never be starved by slot reuse. A
@@ -293,6 +295,14 @@ static device_link_service_lifecycle_t _device_link_service_lifecycle(void)
     return (device_link_service_lifecycle_t)(atomic_load_explicit(
                 &s_api_state, memory_order_acquire) &
             DEVICE_LINK_SERVICE_API_LIFECYCLE_MASK);
+}
+
+/* The NimBLE host can query this under its link lock. No service lock or
+ * callbacks into the host are allowed on this path. */
+static bool _device_link_service_recovery_permitted(void)
+{
+    return _device_link_service_lifecycle() == DEVICE_LINK_SERVICE_LIFECYCLE_RUNNING &&
+           atomic_load_explicit(&s_recovery_permitted, memory_order_acquire);
 }
 
 static bool _device_link_service_transition(
@@ -649,9 +659,8 @@ static bool _device_link_service_sync_confirmation_locked(void)
 
     if (changed)
     {
-        LOG_I("confirmation pending=%u token=%" PRIu64 " generation=%" PRIu64,
-              confirmation.pending, confirmation.token,
-              s_service.snapshot.generation + 1U);
+        LOG_I("confirmation pending=%u generation=%" PRIu64,
+              confirmation.pending, s_service.snapshot.generation + 1U);
     }
     return changed;
 }
@@ -661,6 +670,47 @@ static bool _device_link_service_policy_transitioning_locked(void)
     /* A failed wake continues in the background while callers see its error. */
     return s_service.bluetooth_transitioning ||
            (s_service.bluetooth_restore_pending && s_service.bluetooth_policy_error == ESP_OK);
+}
+
+/* Compare the accepted generation under the session lock. An owner wake can
+ * represent restored security or business activity without a new GAP event. */
+static bool _device_link_service_sync_link_locked(bool runtime_ready, ble_adv_manager_state_t adv)
+{
+    device_link_service_status_t *status = &s_service.snapshot;
+    const bool available = runtime_ready && status->available && s_service.bluetooth_enabled &&
+                           !s_service.bluetooth_transitioning && !s_service.bluetooth_operation_in_flight &&
+                           !s_service.bluetooth_cleanup_pending && !s_service.radio_suspended &&
+                           !s_service.bluetooth_restore_pending && !status->revoke_pending && !s_service.revoke_in_progress;
+    const ble_link_session_status_t link = available ?
+                                           ble_link_session_get_status(s_service.client_generation) :
+                                           (ble_link_session_status_t)
+    {
+        0
+    };
+    atomic_store_explicit(&s_recovery_permitted,
+                          available && s_service.bluetooth_desired_enabled && s_service.startup_gate_released &&
+                          !s_service.suspended && !s_service.shutdown_queued && !s_suspend_pending_count &&
+                          !s_service.close_pending && !s_service.window_open && !s_service.window_open_pending &&
+                          !status->pending_confirmation && s_service.bluetooth_policy_error == ESP_OK,
+                          memory_order_release);
+    const bool fast = available && link.bound && !s_service.client_connected &&
+                      s_service.slow_lease_held && !s_service.window_open && !s_service.window_open_pending &&
+                      adv == BLE_ADV_MANAGER_STATE_FAST;
+    const bool changed = (available && (status->bound != link.bound || status->binding_unknown)) ||
+                         status->authenticated != link.authenticated || status->control_ready != link.control_ready ||
+                         status->recovery_pending != link.recovery_pending || status->fast_reconnect != fast ||
+                         status->activity_flags != link.activity_flags;
+    if (available)
+    {
+        status->bound = link.bound;
+        status->binding_unknown = false;
+    }
+    status->authenticated = link.authenticated;
+    status->control_ready = link.control_ready;
+    status->recovery_pending = link.recovery_pending;
+    status->fast_reconnect = fast;
+    status->activity_flags = link.activity_flags;
+    return changed;
 }
 
 static void _device_link_service_refresh_snapshot_locked(void)
@@ -685,12 +735,7 @@ static void _device_link_service_refresh_snapshot_locked(void)
     s_service.snapshot.active = s_service.window_open ||
                                 s_service.window_open_pending;
     (void)_device_link_service_sync_confirmation_locked();
-    if (runtime_ready && !s_service.bluetooth_transitioning && !s_service.snapshot.revoke_pending)
-    {
-        s_service.snapshot.bound = (ble_link_session_get_state_flags() &
-                                    BLE_LINK_STATE_FLAG_BOUND) != 0U;
-        s_service.snapshot.binding_unknown = false;
-    }
+    (void)_device_link_service_sync_link_locked(runtime_ready, adv);
     s_service.snapshot.client_connected = s_service.client_connected;
     s_service.snapshot.window_remaining_ms =
         s_service.window_open ?
@@ -1502,6 +1547,7 @@ static void _device_link_service_handle_command(
              * closed so the caller times out deterministically. */
             s_service.snapshot.last_error = ESP_ERR_INVALID_STATE;
         }
+        --s_service.shutdown_queued;
         break;
     case DEVICE_LINK_SERVICE_COMMAND_RESUME:
         if (s_service.radio_suspended && s_service.bluetooth_enabled)
@@ -1635,10 +1681,11 @@ static void _device_link_service_worker_tick(void)
      * logical deadlines remain owned while Bluetooth is disabled. */
     (void)ble_link_service_pump_tx();
     xSemaphoreTake(s_service.mutex, portMAX_DELAY);
+    const ble_adv_manager_state_t adv = ble_adv_manager_get_state();
     publish = s_service.status_dirty ||
-              s_service.snapshot.state != _device_link_service_derive_state(
-                  ble_adv_manager_get_state());
+              s_service.snapshot.state != _device_link_service_derive_state(adv);
     publish = _device_link_service_sync_confirmation_locked() || publish;
+    publish = _device_link_service_sync_link_locked(runtime_ready, adv) || publish;
     if (s_service.window_open_pending)
     {
         esp_err_t result = ESP_OK;
@@ -2453,6 +2500,10 @@ esp_err_t device_link_service_init(const device_link_service_config_t *config)
     s_service.snapshot.generation = previous_generation;
     s_service.snapshot.binding_unknown = true;
     s_service.config = *config;
+    if (config->runtime_port->configure_recovery != NULL)
+    {
+        config->runtime_port->configure_recovery(&config->recovery, _device_link_service_recovery_permitted);
+    }
     device_link_wifi_adapter_set_firmware(config->firmware_major,
                                           config->firmware_minor,
                                           config->firmware_patch);
@@ -2498,6 +2549,7 @@ esp_err_t device_link_service_init(const device_link_service_config_t *config)
     esp_err_t result = s_service.mutex != NULL && s_service.stopped != NULL &&
                        s_service.queue != NULL ? ESP_OK : ESP_ERR_NO_MEM;
 
+    atomic_store_explicit(&s_recovery_permitted, false, memory_order_release);
     s_suspend_pending_count = 0U;
     memset(s_suspend_pending, 0, sizeof(s_suspend_pending));
     memset(s_suspend_results, 0, sizeof(s_suspend_results));
@@ -2941,6 +2993,7 @@ esp_err_t device_link_service_revoke_binding(void)
     {
         s_service.snapshot.revoke_pending = true;
         s_service.snapshot.revoke_error = ESP_OK;
+        (void)_device_link_service_sync_link_locked(false, BLE_ADV_MANAGER_STATE_STOPPED);
         s_service.snapshot.generation++;
     }
     xSemaphoreGive(s_service.mutex);
@@ -3049,6 +3102,11 @@ static esp_err_t _device_link_service_suspend(
                                   memory_order_release);
             result = xQueueSend(s_service.queue, &command, 0U) == pdTRUE ?
                      ESP_OK : ESP_ERR_NO_MEM;
+            if (result == ESP_OK && type == DEVICE_LINK_SERVICE_COMMAND_PREPARE_SHUTDOWN)
+            {
+                ++s_service.shutdown_queued;
+                atomic_store_explicit(&s_recovery_permitted, false, memory_order_release);
+            }
             if (result != ESP_OK)
             {
                 /* The queue rejected the command: nothing was admitted;

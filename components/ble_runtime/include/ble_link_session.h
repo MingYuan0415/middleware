@@ -17,6 +17,28 @@ extern "C" {
 #define BLE_LINK_STATE_FLAG_AUTHENTICATED UINT32_C(0x20)
 #define BLE_LINK_STATE_FLAG_ERROR UINT32_C(0x80)
 
+/** @brief Local health facts for one accepted ACL. These never authorize requests. */
+typedef struct ble_link_session_status
+{
+    bool bound; /**< Durable authorization, also valid while disconnected. */
+    bool authenticated; /**< Encryption, bond and identity verified for this generation. */
+    bool control_ready; /**< Full control MTU and Server TX indications available. */
+    bool recovery_pending; /**< Waiting for authentication grace or a local termination. */
+    uint8_t activity_flags; /**< Concurrent BLE_RUNTIME_ACTIVITY_* flags. */
+    uint8_t activity_seen; /**< Activities observed during this accepted ACL. */
+} ble_link_session_status_t;
+
+/** @brief Read one consistent snapshot. Stale generations expose only durable binding. */
+ble_link_session_status_t ble_link_session_get_status(uint32_t generation);
+/** @brief Record the accepted fixed ATT bearer MTU for this generation. */
+void ble_link_session_set_mtu(uint32_t generation, uint16_t mtu);
+/** @brief Record the accepted Server TX indication bit for this generation. */
+void ble_link_session_set_indications(uint32_t generation, bool enabled);
+/** @brief Change selected activity bits, returning true on a current state change. */
+bool ble_link_session_update_activity(uint32_t generation, uint8_t mask, uint8_t value);
+/** @brief Update the current generation's automatic recovery state. */
+void ble_link_session_set_recovery(uint32_t generation, bool pending);
+
 /** @brief Current ACL identity and encryption facts. */
 typedef struct ble_link_dispatcher_facts
 {
@@ -32,6 +54,7 @@ typedef enum
     BLE_LINK_SESSION_EVENT_ACL_DISCONNECTED,
     BLE_LINK_SESSION_EVENT_LINK_ENCRYPTED,
     BLE_LINK_SESSION_EVENT_SC_BOND_VERIFIED,
+    BLE_LINK_SESSION_EVENT_SECURITY_INVALIDATED, /**< Retire admission while the physical ACL remains. */
 } ble_link_session_event_t;
 
 /** @brief Initialize boot identity and session state. */

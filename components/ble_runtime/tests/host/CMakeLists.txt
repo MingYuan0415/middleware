@@ -33,6 +33,8 @@ set(TEST_SOURCES
     "${COMPONENT}/src/ble_tx_scheduler.c"
     "${COMPONENT}/src/ble_link_cleanup_obligation.c"
     "${COMPONENT}/src/ble_link_timer_deadline.c"
+    "${COMPONENT}/src/ble_link_recovery.c"
+    "${COMPONENT}/src/ble_link_metrics.c"
     "${COMPONENT}/src/ble_nimble_tx_tracker.c"
     "${COMPONENT}/src/ble_link_session.c"
     "${COMPONENT}/src/ble_link_sec_state.c"
@@ -91,6 +93,7 @@ foreach(test_target IN ITEMS
              test_ble_nimble_port_revoke_journal
              test_ble_nimble_tx_tracker
              test_ble_link_session
+             test_ble_link_recovery
              test_ble_link_sec_state
              test_ble_link_service
              test_ble_link_delivery
@@ -100,6 +103,7 @@ foreach(test_target IN ITEMS
     if(test_target STREQUAL test_device_stream OR test_target STREQUAL test_device_stream_dual)
         add_executable(${test_target}
             test_device_stream.c
+            "${COMPONENT}/src/ble_link_session.c"
             "${COMPONENT}/src/device_stream.c"
             "${COMPONENT}/../device_link_network/src/device_link_network.c"
             "${COMPONENT}/../device_link_network/src/dln_host.c"
@@ -251,7 +255,7 @@ set(BLE_RUNTIME_TESTS
     ble_nimble_store_reset
     ble_nimble_port_revoke_journal
     ble_nimble_tx_tracker
-    ble_link_session ble_link_sec_state
+    ble_link_session ble_link_recovery ble_link_sec_state
     ble_link_service ble_link_gatt ble_event_router ble_link_delivery
     ble_wifi_recovery
     ble_nimble_link_events)

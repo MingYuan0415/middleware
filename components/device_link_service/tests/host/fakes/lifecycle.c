@@ -35,6 +35,11 @@ atomic_int fake_gate_result;
 atomic_uint fake_gate_calls;
 atomic_int fake_disconnect_result;
 atomic_uint fake_flags;
+atomic_bool fake_control_ready;
+atomic_bool fake_recovery_pending;
+atomic_uint fake_activity;
+bool (*fake_recovery_permitted)(void);
+ble_runtime_recovery_policy_t fake_recovery_policy;
 atomic_uint fake_start_calls;
 atomic_uint fake_stop_calls;
 atomic_uint fake_deinit_calls;
@@ -79,6 +84,10 @@ void fake_lifecycle_reset(void)
     atomic_store(&fake_gate_calls, 0U);
     atomic_store(&fake_disconnect_result, ESP_OK);
     atomic_store(&fake_flags, 0U);
+    atomic_store(&fake_control_ready, false);
+    atomic_store(&fake_recovery_pending, false);
+    atomic_store(&fake_activity, 0U);
+    fake_recovery_permitted = NULL;
     atomic_store(&fake_start_calls, 0U);
     atomic_store(&fake_stop_calls, 0U);
     atomic_store(&fake_deinit_calls, 0U);
@@ -176,11 +185,18 @@ static esp_err_t _port_reset_store(void)
 {
     return ESP_OK;
 }
+static void _port_recovery(const ble_runtime_recovery_policy_t *policy, bool (*permitted)(void))
+{
+    fake_recovery_policy = *policy;
+    fake_recovery_permitted = permitted;
+}
+
 const ble_runtime_host_port_t fake_runtime_port =
 {
     .init = _port_init, .start = _port_start, .stop = _port_stop,
     .deinit = _port_deinit, .set_pairing_gate = _port_gate,
     .reset_peer_store = _port_reset_store,
+    .configure_recovery = _port_recovery,
 };
 
 static void _adv_refresh(void)
@@ -225,6 +241,19 @@ void ble_link_gatt_set_work_submit(ble_link_work_submit_fn submit, void *arg)
     (void)arg;
     atomic_store(&fake_work_registered, submit != NULL);
 }
+ble_link_session_status_t ble_link_session_get_status(uint32_t generation)
+{
+    const uint32_t flags = atomic_load(&fake_flags);
+    return (ble_link_session_status_t)
+    {
+        .bound = (flags & BLE_LINK_STATE_FLAG_BOUND) != 0U,
+        .authenticated = generation && (flags & BLE_LINK_STATE_FLAG_AUTHENTICATED),
+        .control_ready = generation && atomic_load(&fake_control_ready),
+        .recovery_pending = generation && atomic_load(&fake_recovery_pending),
+        .activity_flags = generation ? atomic_load(&fake_activity) : 0U,
+    };
+}
+
 uint32_t ble_link_session_get_state_flags(void)
 {
     return atomic_load(&fake_flags);

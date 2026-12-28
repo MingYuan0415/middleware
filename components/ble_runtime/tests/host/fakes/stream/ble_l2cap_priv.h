@@ -106,7 +106,7 @@ struct ble_gap_conn_desc
     unsigned conn_itvl;
 };
 #define ble_gap_conn_find(handle, desc) ((desc)->conn_itvl = 6, 0)
-#define ble_att_mtu(handle) 64
+uint16_t ble_att_mtu(uint16_t handle);
 #define BLE_HS_ENOENT 7
 #define BLE_ADDR_ANY (&(int){0})
 #define BLE_UUID16_DECLARE(uuid) (uuid)

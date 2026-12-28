@@ -9,6 +9,10 @@ static const device_link_service_config_t s_config =
 {
     .runtime_port = &fake_runtime_port,
     .window_ms = 120000U,
+    .recovery = {
+        .authentication_timeout_ms = 30000U, .authentication_grace_ms = 5000U,
+        .recovery_cooldown_ms = 120000U, .reconnect_cooldown_ms = 300000U
+    },
     .task_priority = 2U,
 };
 
@@ -106,9 +110,9 @@ static void test_immediate_reversals_and_idempotence(void)
     {
         assert(device_link_service_set_enabled(true, 1000U) == ESP_OK);
         assert(device_link_service_set_enabled(false, 1000U) == ESP_OK);
-        assert(!_status().enabled);
+        assert(!_status().enabled && !fake_recovery_permitted());
         assert(device_link_service_set_enabled(true, 1000U) == ESP_OK);
-        assert(_status().enabled);
+        assert(_status().enabled && fake_recovery_permitted());
     }
     assert(atomic_load(&fake_start_calls) == starts + 50U);
     _deinit();
@@ -289,11 +293,11 @@ static void test_window_callbacks_and_physical_status(void)
     assert(!_status().active && _status().last_error == ESP_ERR_INVALID_STATE);
     assert(device_link_service_open_window() == ESP_OK);
     for (unsigned i = 0U; i < 1000U && !_status().active; ++i) vTaskDelay(1U);
-    assert(_status().active);
+    assert(_status().active && !fake_recovery_permitted());
     atomic_store(&fake_gate_event, BLE_PORT_EVENT_RESET);
     assert(device_link_service_close_window() == ESP_OK);
     for (unsigned i = 0U; i < 1000U && _status().active; ++i) vTaskDelay(1U);
-    assert(!_status().active);
+    assert(!_status().active && fake_recovery_permitted());
     atomic_store(&fake_adv_state, BLE_ADV_MANAGER_STATE_FAULTED);
     fake_lifecycle_event(BLE_PORT_EVENT_ADV_STARTED);
     for (unsigned i = 0U; i < 1000U && _status().state != DEVICE_LINK_SERVICE_STATE_ERROR; ++i) vTaskDelay(1U);
@@ -349,6 +353,7 @@ static void test_shutdown_retains_cleanup_and_latest_target(void)
     atomic_store(&fake_drain_event, BLE_PORT_EVENT_DISCONNECT);
     assert(device_link_service_set_enabled(false, 0U) == ESP_OK);
     assert(xSemaphoreTake(fake_drain_entered, 1000U) == pdTRUE);
+    assert(!fake_recovery_permitted());
     const unsigned starts = atomic_load(&fake_start_calls);
     const unsigned stops = atomic_load(&fake_stop_calls);
     const unsigned checks = atomic_load(&fake_cleanup_checks);
@@ -740,10 +745,11 @@ static void test_revoke_failure_preserves_binding_and_retry(void)
     _bind_phone();
     atomic_store(&fake_journal_failures, 3U);
     assert(device_link_service_revoke_binding() == ESP_OK);
-    assert(_status().revoke_pending);
+    assert(_status().revoke_pending && !fake_recovery_permitted());
     assert(device_link_service_revoke_binding() == ESP_OK);
     _wait_revoke_complete();
     assert(_status().bound && _status().revoke_error == ESP_FAIL);
+    assert(fake_recovery_permitted());
     assert(device_link_service_is_busy());
     assert(!atomic_load(&fake_revoke_pending));
     assert(atomic_load(&fake_location_clears) == 0U);
@@ -751,6 +757,7 @@ static void test_revoke_failure_preserves_binding_and_retry(void)
     assert(device_link_service_revoke_binding() == ESP_OK);
     _wait_count(&fake_location_clears, 1U);
     assert(_status().bound && _status().revoke_pending);
+    assert(!fake_recovery_permitted());
     assert(device_link_service_is_busy());
     assert(atomic_load(&fake_journal_calls) == 5U);
     atomic_store(&fake_revoke_pending, false);
@@ -903,6 +910,7 @@ static void test_deferred_window_expires_without_dropping_acl(void)
     for (unsigned attempt = 0U; attempt < 1000U && !_status().active; ++attempt)
         vTaskDelay(1U);
     assert(_status().active && _status().window_remaining_ms == 0U);
+    assert(!fake_recovery_permitted());
     host_freertos_advance_ticks(pdMS_TO_TICKS(6000U));
     fake_lifecycle_adv_complete(BLE_ADV_MANAGER_STATE_STOPPED);
     for (unsigned attempt = 0U; attempt < 1000U && _status().active; ++attempt)
@@ -1016,8 +1024,50 @@ static void test_sticky_store_error_stops_drain(void)
     vTaskDelete(worker);
 }
 
+static void test_bound_link_status_changes(void)
+{
+    _init();
+    assert(fake_recovery_permitted && fake_recovery_permitted());
+    assert(fake_recovery_policy.authentication_timeout_ms == 30000U);
+    assert(fake_recovery_policy.reconnect_cooldown_ms == 300000U);
+    atomic_store(&fake_flags, BLE_LINK_STATE_FLAG_BOUND);
+    fake_lifecycle_event(BLE_PORT_EVENT_CONNECT);
+    for (unsigned i = 0U; i < 1000U && !_status().client_connected; ++i) vTaskDelay(1U);
+    assert(_status().bound && _status().client_connected && !_status().authenticated);
+    /* Only owner wakes after CONNECT. The service must notice these transitions
+     * without a poll or another connection callback. */
+    atomic_store(&fake_recovery_pending, true);
+    fake_lifecycle_adv_complete(BLE_ADV_MANAGER_STATE_STOPPED);
+    for (unsigned i = 0U; i < 1000U && !_status().recovery_pending; ++i) vTaskDelay(1U);
+    assert(_status().recovery_pending && !_status().control_ready);
+    atomic_store(&fake_recovery_pending, false);
+    atomic_store(&fake_flags, BLE_LINK_STATE_FLAG_BOUND | BLE_LINK_STATE_FLAG_AUTHENTICATED);
+    fake_lifecycle_adv_complete(BLE_ADV_MANAGER_STATE_STOPPED);
+    for (unsigned i = 0U; i < 1000U && !_status().authenticated; ++i) vTaskDelay(1U);
+    assert(_status().authenticated && !_status().recovery_pending && !_status().control_ready);
+    atomic_store(&fake_control_ready, true);
+    atomic_store(&fake_activity, BLE_RUNTIME_ACTIVITY_NETWORK | BLE_RUNTIME_ACTIVITY_PLAYBACK);
+    fake_lifecycle_adv_complete(BLE_ADV_MANAGER_STATE_STOPPED);
+    for (unsigned i = 0U; i < 1000U && !_status().activity_flags; ++i) vTaskDelay(1U);
+    assert(_status().control_ready && (_status().activity_flags & BLE_RUNTIME_ACTIVITY_PLAYBACK));
+    fake_lifecycle_event(BLE_PORT_EVENT_DISCONNECT);
+    fake_lifecycle_adv_complete(BLE_ADV_MANAGER_STATE_FAST);
+    for (unsigned i = 0U; i < 1000U && !_status().fast_reconnect; ++i) vTaskDelay(1U);
+    const device_link_service_status_t fast = _status();
+    assert(fast.fast_reconnect && fast.public_discovery && !fast.active && !fast.client_connected);
+    assert(!fast.authenticated && !fast.control_ready && !fast.activity_flags);
+    fake_lifecycle_adv_complete(BLE_ADV_MANAGER_STATE_SLOW);
+    for (unsigned i = 0U; i < 1000U && _status().fast_reconnect; ++i) vTaskDelay(1U);
+    assert(!_status().fast_reconnect && _status().public_discovery);
+    assert(device_link_service_prepare_shutdown(1000U) == ESP_OK);
+    assert(!fake_recovery_permitted());
+    _deinit();
+    assert(!fake_recovery_permitted());
+}
+
 int main(void)
 {
+    test_bound_link_status_changes();
     test_link_event_coalesced_with_startup();
     test_bound_reconnect_blocks_standby_until_disabled();
     test_standby_releases_radio_without_changing_policy();

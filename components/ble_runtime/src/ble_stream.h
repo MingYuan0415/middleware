@@ -47,7 +47,9 @@ typedef enum
 {
     BLE_STREAM_SENT,
     BLE_STREAM_STALLED,
-    BLE_STREAM_RETRY,
+    BLE_STREAM_NO_CREDITS,
+    BLE_STREAM_NO_MEMORY,
+    BLE_STREAM_BUSY,
     BLE_STREAM_FAILED,
 } ble_stream_send_result_t;
 
@@ -60,6 +62,9 @@ void ble_stream_network_subscribe(uint16_t handle, uint32_t generation, bool not
 bool ble_stream_network_subscribed(uint16_t handle, uint32_t generation);
 /* Milliseconds until retry, or UINT32_MAX until the next state change. */
 uint32_t ble_stream_network_notify(uint16_t handle, uint32_t generation);
+/* A restored subscription may become usable after authentication or MTU exchange. */
+void ble_stream_link_changed(uint32_t generation);
+void ble_stream_network_activity(uint32_t generation, uint8_t flags);
 void ble_stream_host_online(bool online);
 esp_err_t ble_stream_accept(void *channel, uint16_t handle, uint32_t generation,
                             size_t tx_limit, const uint8_t *binding);

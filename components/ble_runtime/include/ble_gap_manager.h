@@ -33,7 +33,7 @@ typedef struct ble_gap_manager_event
     uint16_t conn_handle;
     int status;      /**< Connect status or other operation result. */
     uint16_t mtu;    /**< Negotiated ATT MTU on MTU events. */
-    uint8_t reason;  /**< Disconnect reason on disconnect events. */
+    int reason; /**< Full host disconnect reason, including the HCI error base. */
     uint16_t attr_handle; /**< Characteristic handle on subscribe events. */
     bool subscribed;      /**< Subscribe state on subscribe events. */
     bool notify;          /**< Notification CCCD bit on subscribe events. */

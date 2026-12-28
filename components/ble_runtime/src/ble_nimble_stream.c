@@ -61,6 +61,7 @@ static void _stream_network_value(uint32_t generation, uint8_t *out)
 {
     device_stream_network_status_t status = {0};
     ble_stream_network_provider()->snapshot(generation, &status);
+    ble_stream_network_activity(generation, status.flags);
     out[0] = 1;
     memcpy(out + 1, s_binding, 16);
     for (unsigned i = 0; i < 4; ++i)
@@ -146,7 +147,8 @@ uint32_t ble_stream_network_notify(uint16_t handle, uint32_t generation)
     {
         /* A restored CCCD can precede encryption and session admission. */
         ble_stream_network_provider()->lost(generation);
-        return NETWORK_RETRY_MS;
+        ble_stream_network_activity(generation, 0U);
+        return UINT32_MAX;
     }
     uint8_t value[NETWORK_VALUE_SIZE];
     _stream_network_value(generation, value);
@@ -165,7 +167,7 @@ uint32_t ble_stream_network_notify(uint16_t handle, uint32_t generation)
     }
     if (ble_att_mtu(handle) < sizeof(value) + 3U)
     {
-        return NETWORK_RETRY_MS;
+        return UINT32_MAX;
     }
     struct os_mbuf *om = ble_hs_mbuf_from_flat(value, sizeof(value));
     if (!om || ble_gatts_notify_custom(handle, attr, om))
@@ -389,7 +391,7 @@ ble_stream_send_result_t ble_stream_send(void *channel, const uint8_t *bytes, si
      * can resume on a late credit after the session has been closed. */
     if (!chan->coc_tx.credits)
     {
-        return BLE_STREAM_RETRY;
+        return BLE_STREAM_NO_CREDITS;
     }
 
     /* Leave the small MSYS pool available to ATT and L2CAP signalling even
@@ -397,18 +399,18 @@ ble_stream_send_result_t ble_stream_send(void *channel, const uint8_t *bytes, si
     struct os_mbuf *probe = os_msys_get(0, 0);
     if (!probe)
     {
-        return BLE_STREAM_RETRY;
+        return BLE_STREAM_NO_MEMORY;
     }
     const bool congested = probe->om_omp->omp_pool->mp_num_free < 4;
     os_mbuf_free_chain(probe);
     if (congested)
     {
-        return BLE_STREAM_RETRY;
+        return BLE_STREAM_NO_MEMORY;
     }
     struct os_mbuf *tx = os_mbuf_get_pkthdr(&s_mbufs, 0);
     if (!tx)
     {
-        return BLE_STREAM_RETRY;
+        return BLE_STREAM_NO_MEMORY;
     }
     if (os_mbuf_append(tx, bytes, size) != 0)
     {
@@ -423,7 +425,7 @@ ble_stream_send_result_t ble_stream_send(void *channel, const uint8_t *bytes, si
     if (rc == BLE_HS_EBUSY && chan->coc_tx.sdus[0])
     {
         os_mbuf_free_chain(tx);
-        return BLE_STREAM_RETRY;
+        return BLE_STREAM_BUSY;
     }
     if (rc == BLE_HS_EBADDATA && size > chan->coc_tx.mtu)
     {
@@ -436,7 +438,7 @@ ble_stream_send_result_t ble_stream_send(void *channel, const uint8_t *bytes, si
     }
     if (rc == BLE_HS_ENOMEM)
     {
-        return BLE_STREAM_RETRY;
+        return BLE_STREAM_NO_MEMORY;
     }
     return rc == 0 ? BLE_STREAM_SENT : BLE_STREAM_FAILED;
 }

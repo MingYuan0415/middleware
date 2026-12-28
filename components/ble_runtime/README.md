@@ -161,18 +161,25 @@ receive credits and stall state. The shared pump attempts one SDU per ready
 channel per pass. After a successful submission the next channel takes priority
 when buffers are scarce.
 It rejects malformed or beyond-sent counts and ignores stale or duplicate reports
-without extending the idle deadline. Diagnostic builds log the number of window
-waits at detach.
+without extending the idle deadline.
+
+The shared worker sleeps until an event or the nearest OPEN (20 s), idle
+(60 s), close, notification or retry deadline. A full downstream window waits
+for Stream Consumed. A stalled SDU waits for NimBLE to release it. Each
+channel retries missing credits, low memory and busy sends after 2, 2, 4, 8,
+16 and then 20 ms. Only senders sharing a memory shortage align their retries.
+Detach logs timer and event wakes, retry causes and time spent waiting.
 
 [device_stream_network.h](include/device_stream_network.h) registers a provider
 before host startup. Info advertises capability 4 while registered. Network
 Control accepts authenticated reads, write requests and notifications. Reads
 and notifications carry the same 27-byte snapshot. A notification requires
 ATT MTU 30 or higher. The host coalesces dirty snapshots and repeats a
-pending request every 750 ms. With no active channels or pending requests,
-the worker waits for a state change. Subscription, authorized ACL generation and sharing
-must hold at CoC admission and NETWORK OPEN. The Stream worker passes the
-provider a borrowed stream and periodically checks the same sharing epoch.
+pending request every 750 ms. A failed send retries after 100 ms. A restored
+subscription waits for authorization and sufficient MTU via link events.
+Subscription, authorized ACL generation and sharing must hold at CoC
+admission and NETWORK OPEN. The worker lends the stream to the provider
+and checks the sharing epoch during I/O and on state changes.
 Unsubscribe, authorization loss or shutdown revokes network access. Network
 shutdown interrupts I/O immediately. The phone has at least 750 ms to
 close the network CoC before the device initiates a local disconnect.
@@ -210,13 +217,29 @@ payload fills one 251-byte link packet at the requested data length.
 On link encryption the port requests controller DLE at 251 octets and
 2120 us. The central owns preferred PHY selection.
 
-The port observes connection parameters without requesting changes. At INFO
-level, an accepted connection (`link`) and each update (`update`) report the
-generation, handle, interval in microseconds, peripheral latency, supervision
-timeout in milliseconds and event status. A failed descriptor lookup logs
-the error and omits the parameters. These events work with Stream diagnostics
-disabled. When enabled, DLE, PHY and connection parameter updates also trigger
-a link summary at most once every ten seconds, with a final summary on disconnect.
+## Link observations and recovery
+
+The port observes the central's connection parameters, PHY and ATT MTU.
+At INFO level, `link` and `update` report the generation, handle, interval
+in microseconds, peripheral latency, supervision timeout in milliseconds and
+event status. Failed descriptor lookups omit the parameters. On disconnect
+or reset, `link summary` records the full reason, lifetime, first observed ATT
+activity, MTU exchange, authentication and control readiness times, current
+and observed activity bits and boot recovery count. ATT observations cover
+profile accesses, fixed bearer MTU and written subscriptions. `link radio`
+distinguishes the DLE request result from observed TX/RX lengths, times and
+PHY. Missing observations use `-1`. With diagnostics enabled, changes to
+DLE, PHY or connection parameters also log a sample at most once per ten
+seconds without a periodic wake.
+
+Only a previously bound connection outside the pairing window can enter
+authentication recovery. The host checks the handle, generation, security,
+pairing, cleanup and service state before acting. Authentication cancels
+the watch even if MTU or indications are missing. After the configured grace
+period the host can submit a disconnect up to three times, retrying failures
+after 250 ms and 1 s. Accepted or already pending submissions wait for a
+controller event. A 10 s confirmation timeout records a fault and leaves the
+physical ACL intact. The recovery and fast advertising cooldowns span ACLs.
 
 `CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS` defaults to off. Enabling it for a
 debug build adds echo, upload, download and duplex transfers with a SHA-256
@@ -246,6 +269,11 @@ Binding replacement therefore requires the local revoke flow.
 ## Advertising
 
 The manager reduces slow non-bindable and fast bindable leases to one target.
+An eligible supervision timeout, link layer response timeout or confirmed
+local authentication recovery can temporarily accelerate the public lease.
+It remains non-bindable and returns to slow advertising after the fast
+window. Connecting, pausing, resetting or withdrawing the lease cancels the
+boost. A pairing window owns its own deadline.
 `bindable` is internal control state: a transition restarts advertising and
 synchronizes the pairing gate even though it is not serialized on air. The
 encoder emits only Flags, the complete 128-bit Device Link service UUID, and an

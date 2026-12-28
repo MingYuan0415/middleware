@@ -47,7 +47,8 @@ typedef struct ble_port_event
     uint16_t attr_handle;
     int status;      /**< Connect/operation result or raw TX status. */
     uint16_t mtu;    /**< Negotiated ATT MTU on MTU events. */
-    uint8_t reason;  /**< Disconnect reason on disconnect events. */
+    int reason; /**< Full host disconnect reason, including the HCI error base. */
+    bool fast_reconnect; /**< Qualified loss of a bound ACL, outside a pairing window. */
     bool subscribed; /**< Subscribe state on subscribe events (either kind). */
     bool notify;     /**< Notification CCCD bit on subscribe events. */
     bool indicate;   /**< Indication CCCD bit on subscribe events. */

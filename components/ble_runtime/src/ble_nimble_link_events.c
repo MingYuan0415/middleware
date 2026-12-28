@@ -1,6 +1,7 @@
 #include "ble_nimble_link_events.h"
 #include "ble_link_gatt.h"
 #include "ble_link_service.h"
+#include "ble_link_session.h"
 #include "ble_adv_manager.h"
 
 #define DBG_TAG "ble_link_events"
@@ -39,11 +40,17 @@ esp_err_t ble_nimble_link_events_handle_update(
                    update.identity.generation, update.identity.conn_handle,
                    update.peer_addr_type, update.peer_addr);
     case BLE_PORT_EVENT_MTU:
-        return ble_link_gatt_set_att_mtu(
-                   update.identity.generation, update.identity.conn_handle, update.mtu);
+        result = ble_link_gatt_set_att_mtu(
+                     update.identity.generation, update.identity.conn_handle, update.mtu);
+        if (result == ESP_OK)
+        {
+            ble_link_session_set_mtu(update.identity.generation, update.mtu);
+        }
+        return result;
     case BLE_PORT_EVENT_SUBSCRIBE:
         ble_link_service_set_transport_admitted(
             update.identity.generation, update.identity.conn_handle, update.indicate);
+        ble_link_session_set_indications(update.identity.generation, update.indicate);
         return ESP_OK;
     default:
         return ESP_ERR_NOT_FOUND;

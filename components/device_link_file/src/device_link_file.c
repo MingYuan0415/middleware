@@ -4,6 +4,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#define DBG_TAG "device_link_file"
+#include "mt_log.h"
+
 #include "device_link_file.h"
 #include "esp_heap_caps.h"
 #include "file_transfer_store.h"
@@ -226,7 +229,13 @@ static transfer_error_t _file_ready(file_transfer_t *transfer)
     _file_encode(payload + 8, transfer->offset, 8);
     memcpy(payload + 16, transfer->digest, TRANSFER_HASH);
     memcpy(payload + 48, transfer->prefix, TRANSFER_HASH);
-    return _file_send(transfer, FILE_READY, 80 + _file_string(payload + 80, transfer->actual));
+    const transfer_error_t err = _file_send(transfer, FILE_READY, 80 + _file_string(payload + 80, transfer->actual));
+    if (!err)
+    {
+        transfer->ready_tick = xTaskGetTickCount();
+        transfer->ready_sent = true;
+    }
+    return err;
 }
 
 static size_t _file_remaining(const file_transfer_t *transfer)
@@ -256,6 +265,7 @@ static transfer_error_t _file_download(file_transfer_t *transfer)
         if (psa_hash_update(&transfer->hash, payload, count) != PSA_SUCCESS) return TRANSFER_IO;
         err = _file_send(transfer, FILE_DATA, count);
         if (err) return err;
+        transfer->summary_bytes += (uint64_t)count;
         transfer->offset += count;
         if (transfer->offset % TRANSFER_BLOCK == 0)
         {
@@ -317,6 +327,7 @@ static transfer_error_t _file_upload(file_transfer_t *transfer)
         if (count < 0) return file_store_error(errno);
         if ((size_t)count != size) return TRANSFER_NO_SPACE;
         if (psa_hash_update(&transfer->hash, payload, size) != PSA_SUCCESS) return TRANSFER_IO;
+        transfer->summary_bytes += (uint64_t)size;
         transfer->offset += size;
         if (transfer->offset % TRANSFER_BLOCK == 0)
         {
@@ -546,12 +557,26 @@ static transfer_error_t _file_request(file_transfer_t *transfer, size_t size)
     return _file_send(transfer, FILE_COMPLETE, _file_string(transfer->frame + 3, transfer->actual));
 }
 
+static void _file_log_summary(uint8_t opcode, uint64_t bytes, uint64_t elapsed_ms, transfer_error_t err)
+{
+    if (opcode == FILE_GET || opcode == FILE_PUT)
+    {
+        LOG_I("file summary op=%s bytes=%llu elapsed_ms=%llu bytes_per_sec=%llu outcome=%d",
+              opcode == FILE_GET ? "get" : "put", (unsigned long long)bytes,
+              (unsigned long long)elapsed_ms, (unsigned long long)(elapsed_ms ? bytes * 1000U / elapsed_ms : 0),
+              (int)err);
+    }
+}
+
 static void _file_handler(device_stream_t *stream, const uint8_t binding_id[16], void *ctx)
 {
     (void)ctx;
     bool admitted = file_service_transfer_begin() == ESP_OK;
     file_transfer_t *transfer = NULL;
     transfer_error_t err = TRANSFER_BUSY;
+    uint8_t opcode = 0;
+    uint64_t elapsed_ms = 0;
+    uint64_t summary_bytes = 0;
     if (!admitted) goto exit;
     if (s_config.activity) s_config.activity(true);
     transfer = heap_caps_malloc(sizeof(*transfer), FILE_HEAP);
@@ -567,10 +592,21 @@ static void _file_handler(device_stream_t *stream, const uint8_t binding_id[16],
     memcpy(transfer->identity, binding_id, 16);
     size_t size;
     err = _file_receive(transfer, &size);
-    if (!err) err = _file_request(transfer, size);
+    if (!err)
+    {
+        opcode = transfer->frame[2];
+        err = _file_request(transfer, size);
+    }
 exit:
     if (transfer)
     {
+        summary_bytes = transfer->summary_bytes;
+        if (transfer->ready_sent)
+        {
+            /* Unsigned tick subtraction stays correct across counter wrap. */
+            elapsed_ms = (uint64_t)(xTaskGetTickCount() - transfer->ready_tick) * 1000U /
+                         configTICK_RATE_HZ;
+        }
         if (transfer->fd >= 0)
         {
             (void)close(transfer->fd);
@@ -599,6 +635,8 @@ exit:
         file_service_transfer_end();
         if (s_config.activity) s_config.activity(false);
     }
+    /* Release storage and finish the protocol response before serial I/O. */
+    _file_log_summary(opcode, summary_bytes, elapsed_ms, err);
 }
 
 esp_err_t device_link_file_register(const device_link_file_config_t *config)

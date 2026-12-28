@@ -20,6 +20,24 @@ typedef esp_err_t (*ble_runtime_weather_location_fn_t)(bool set, int16_t latitud
  */
 void ble_runtime_set_weather_location_handler(ble_runtime_weather_location_fn_t handler);
 
+/** @brief Concurrent activities of an authenticated connection. */
+enum
+{
+    BLE_RUNTIME_ACTIVITY_FILE = 1U << 0, /**< File handler in progress. */
+    BLE_RUNTIME_ACTIVITY_NETWORK = 1U << 1, /**< At least one active phone socket. */
+    BLE_RUNTIME_ACTIVITY_PLAYBACK = 1U << 2, /**< A phone socket carries media playback. */
+    BLE_RUNTIME_ACTIVITY_DIAGNOSTICS = 1U << 3, /**< Diagnostic transaction in progress. */
+};
+
+/** @brief Device-side reconnect policy, independent of negotiated connection parameters. */
+typedef struct ble_runtime_recovery_policy
+{
+    uint32_t authentication_timeout_ms; /**< Time to observe a bound ACL, zero disables recovery. */
+    uint32_t authentication_grace_ms; /**< Allow late identity and encryption events. */
+    uint32_t recovery_cooldown_ms; /**< Minimum interval between automatic disconnect sequences. */
+    uint32_t reconnect_cooldown_ms; /**< Minimum interval between fast reconnects, zero disables them. */
+} ble_runtime_recovery_policy_t;
+
 /** @brief Runtime lifecycle states. */
 typedef enum
 {
@@ -84,6 +102,9 @@ typedef struct ble_runtime_host_port
 
     /** @brief Release all host resources. Called once per stop. */
     esp_err_t (*deinit)(void);
+
+    /** @brief Optional pre-start policy. The host may only call the nonblocking permission query. */
+    void (*configure_recovery)(const ble_runtime_recovery_policy_t *policy, bool (*permitted)(void));
 } ble_runtime_host_port_t;
 
 /**

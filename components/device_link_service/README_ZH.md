@@ -18,6 +18,11 @@ Device Link 1.1 产品策略 owner：持有 `ble_runtime` 生命周期，管理�
   蓝牙启停、清理或恢复期间，配对窗口已打开或等待打开时，以及存在连接时，`is_busy()` 阻止手动待机。
   蓝牙开启且已绑定、等待撤销绑定或绑定状态尚未确认时也阻止待机。屏幕仍可熄灭，断开后通过慢广播
   允许已绑定手机重新连接。关闭蓝牙后，保留的绑定记录不再阻止待机。
+- 状态快照中的 `client_connected` 表示已接纳物理连接。`authenticated` 要求链路已加密、
+  Secure Connections 绑定已验证且对端身份已确认。`control_ready` 还要求 ATT MTU 至少
+  为 498 且已订阅 Server TX 指示。`recovery_pending` 覆盖宽限期、重试和等待断连确认，
+  `fast_reconnect` 表示临时快速公开广播。`activity_flags` 分别标记文件传输、已建立的
+  网络连接、播放和诊断活动。
 - `suspend()` 在工作任务内再次检查待机条件，确认主机和控制器都已停止后才允许手动待机。
   临时停机保留蓝牙开关设置和配对记录。显式关机或重启时，`prepare_shutdown()` 关闭配对窗口，
   已绑定手机也可执行此流程。两种准备调用成功或超时后，唤醒或回滚时都要调用 `resume()`。
@@ -28,7 +33,9 @@ Device Link 1.1 产品策略 owner：持有 `ble_runtime` 生命周期，管理�
 
 - Kconfig：`DEVICE_LINK_SERVICE_TASK_STACK`（默认 6144）、`DEVICE_LINK_SERVICE_QUEUE_DEPTH`（默认 8）。
 - CMake：`REQUIRES ble_runtime device_link connectivity_manager event_bus nv_storage wifi_service`；`PRIV_REQUIRES esp_hw_support freertos mt_log nvs_flash`。
-- 运行时由 `device_link_service_config_t`（runtime port、任务优先级、窗口时长、启动模式、固件版本）提供。
+- `device_link_service_config_t` 提供运行时端口、任务优先级、窗口时长、启动模式、固件版本和恢复策略。
+  产品配置的认证观察时间为 30 秒，宽限期为 5 秒，自动恢复间隔至少 120 秒，快速重连间隔至少 300 秒。
+  配对、撤销绑定、切换蓝牙策略或准备关机时，服务会暂停自动恢复。
 
 ## 状态与并发
 

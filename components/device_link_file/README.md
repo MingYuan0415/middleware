@@ -40,6 +40,11 @@ The component uses `ble_runtime` for authenticated streams and binding IDs,
 `file_service` for browsing, path validation and admission, `sd_storage_service`
 for capacity, leases and epochs, and PSA SHA-256 from `mbedtls`. FreeRTOS, the
 capability heap and the FAT VFS provide scheduling, PSRAM and file I/O.
+`mt_log` emits one `file summary` per decoded GET or PUT. It records the
+outcome, new payload bytes excluding any resumed prefix, elapsed milliseconds
+from successful READY to the request result and bytes per second. Before
+READY or within the same tick, elapsed time and rate are zero. The summary
+omits paths and identifiers.
 
 ## State and Concurrency
 

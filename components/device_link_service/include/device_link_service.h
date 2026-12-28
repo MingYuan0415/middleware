@@ -37,6 +37,7 @@ typedef struct device_link_service_config
     const ble_runtime_host_port_t *runtime_port; /**< Required, e.g. ble_nimble_port_get(). */
     uint32_t task_priority; /**< Worker task priority. */
     uint32_t window_ms; /**< Binding window duration in milliseconds. */
+    ble_runtime_recovery_policy_t recovery; /**< Bound reconnect observation and recovery. */
     device_link_service_startup_mode_t startup_mode; /**< Advertising gate. */
     uint8_t firmware_major; /**< Product compatibility major version. */
     uint8_t firmware_minor; /**< Product compatibility minor version. */
@@ -81,6 +82,11 @@ typedef struct device_link_service_status
     bool public_discovery; /**< Public discovery advertisement is active. */
     bool active; /**< A binding window owns the bindable advertisement. */
     bool client_connected; /**< One BLE transport client is connected. */
+    bool authenticated; /**< Current ACL verified against the durable binding. */
+    bool control_ready; /**< Authenticated, full control MTU and server TX indications enabled. */
+    bool recovery_pending; /**< Authentication grace or automatic disconnect in progress. */
+    bool fast_reconnect; /**< Non-bindable fast reconnect advertising is active. */
+    uint8_t activity_flags; /**< Current BLE_RUNTIME_ACTIVITY_* business flags. */
     bool bound; /**< A durable Device Link bond is present. */
     bool binding_unknown; /**< Peer store not yet verified on this boot. */
     bool revoke_pending; /**< Admitted revoke awaiting durable completion. */

@@ -502,7 +502,14 @@ static void test_early_transport_and_queued_unsubscribe(void)
     uint32_t mtu;
     EQ(ESP_OK, ble_link_gatt_get_att_mtu(&mtu));
     EQ(498U, mtu);
+    CHECK(!ble_link_session_get_status(gen).control_ready);
     _security(gen);
+    CHECK(ble_link_session_get_status(gen).control_ready);
+    ble_port_event_t unrelated = _event(BLE_PORT_EVENT_SUBSCRIBE, gen);
+    unrelated.attr_handle = RX_HANDLE;
+    unrelated.indicate = false;
+    EQ(ESP_ERR_NOT_FOUND, _handle(unrelated));
+    CHECK(ble_link_session_get_status(gen).control_ready);
     EQ(0, _write(DEVICE_LINK_V1_SCAN));
     EQ(1U, s_submit_calls);
     EQ(1U, s_indications);
@@ -523,6 +530,8 @@ static void test_early_transport_and_queued_unsubscribe(void)
     unsubscribe.indicate = false;
     unsubscribe.subscribed = false;
     EQ(ESP_OK, _handle(unsubscribe));
+    CHECK(ble_link_session_get_status(queued_gen).authenticated);
+    CHECK(!ble_link_session_get_status(queued_gen).control_ready);
     /* Leave GAP's CCCD true: only the real helper-to-service handoff can
      * reject work that already passed the GATT admission boundary. */
     EQ(ESP_ERR_INVALID_STATE, ble_link_service_execute(s_queued_work));

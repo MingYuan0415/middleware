@@ -35,6 +35,9 @@ BLE 停止后，在释放文件服务前调用 `device_link_file_register(NULL)`
 `ble_runtime` 提供认证流和绑定标识，`file_service` 负责浏览、路径校验和请求准入，
 `sd_storage_service` 提供容量、租约和卷版本，`mbedtls` 提供 PSA SHA-256。
 组件通过 FreeRTOS、能力堆和 FAT VFS 使用任务调度、PSRAM 和文件读写。
+每次解析到 GET 或 PUT 请求，`mt_log` 输出一条 `file summary`，记录结果、新传输的
+有效载荷字节数、从 READY 发送成功到请求结束的毫秒数及每秒速率。续传时不计已有前缀。
+未发送 READY 或起止时间在同一时钟节拍内时，耗时和速率均为零。汇总不含路径和标识。
 
 ## 状态与并发
 

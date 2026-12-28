@@ -7,6 +7,9 @@
 #include <openssl/sha.h>
 
 #include "ble_stream.h"
+#include "ble_link_session.h"
+#include "ble_link_service.h"
+#include "ble_runtime.h"
 #include "device_link_network.h"
 #include "ble_gatt_registry.h"
 #include "ble_nimble_port_revoke_journal.h"
@@ -193,10 +196,52 @@ static void _test_join(void)
     assert(!s_external_stacks);
 }
 
+static atomic_uint s_owner_wakes;
+static atomic_uint s_mtu = 64;
+static atomic_bool s_auth_pending;
+static atomic_uint s_close_failures;
+static atomic_uint s_close_attempts;
+static atomic_uint s_network_flags;
+
+uint16_t ble_att_mtu(uint16_t handle)
+{
+    assert(handle == HANDLE);
+    return s_mtu;
+}
+
+static void _test_authenticated_session(void)
+{
+    ble_link_session_init(1U);
+    assert(ble_link_session_set_authorization(true, 1U) == ESP_OK);
+    assert(ble_link_session_handle_event(s_generation, BLE_LINK_SESSION_EVENT_ACL_CONNECTED) == ESP_OK);
+    assert(ble_link_session_handle_event(s_generation, BLE_LINK_SESSION_EVENT_LINK_ENCRYPTED) == ESP_OK);
+    assert(ble_link_session_handle_event(s_generation, BLE_LINK_SESSION_EVENT_SC_BOND_VERIFIED) == ESP_OK);
+    assert(ble_link_session_set_identity_known(s_generation, true) == ESP_OK);
+}
+
+static void _test_activity(uint8_t expected)
+{
+    const TickType_t start = xTaskGetTickCount();
+    while (ble_link_session_get_status(s_generation).activity_flags != expected)
+    {
+        assert(xTaskGetTickCount() - start < pdMS_TO_TICKS(1000));
+        vTaskDelay(1);
+    }
+}
+
+void ble_link_service_wake_owner(void)
+{
+    ++s_owner_wakes;
+}
+
 uint32_t ble_stream_authorized_generation(uint16_t handle, bool verify_store)
 {
     if (verify_store)
     {
+        if (s_auth_pending)
+        {
+            return 0U;
+        }
         return handle == HANDLE || handle == HANDLE + 2 ? s_generation : 0;
     }
     assert(handle == HANDLE);
@@ -402,6 +447,12 @@ int ble_l2cap_disconnect(struct ble_l2cap_chan *chan)
         return 0;
     }
     assert(chan == &s_channel);
+    ++s_close_attempts;
+    if (s_close_failures)
+    {
+        --s_close_failures;
+        return BLE_HS_ENOMEM;
+    }
     s_disconnecting = true;
     return 0;
 }
@@ -1022,17 +1073,22 @@ static void test_retiring_session(void)
     assert(device_stream_set_file_handler(_test_file, &s_channel) == ESP_OK);
     assert(ble_stream_capabilities() == (s_vectors.info[3] | BLE_STREAM_WALLPAPER));
     _test_open();
+    _test_authenticated_session();
     _test_info(s_vectors.info[3] | BLE_STREAM_WALLPAPER);
     _test_feed(request, 2);
     _test_wait(&s_stalled);
     assert(!s_entered && !s_monitoring);
+    assert(!ble_link_session_get_status(s_generation).activity_flags);
     s_block_tx = true;
     _test_response(0);
     _test_wait(&s_entered);
     _test_wait(&s_tx_waiting);
+    _test_activity(BLE_RUNTIME_ACTIVITY_FILE);
     ble_stream_abort(s_generation - 1);
     assert(!s_interrupted);
+    assert(ble_link_session_get_status(s_generation).activity_flags == BLE_RUNTIME_ACTIVITY_FILE);
     assert(ble_stream_stop() == ESP_OK);
+    assert(!ble_link_session_get_status(s_generation).activity_flags);
     s_block_tx = false;
     _test_feed(s_id, 1);
     assert(s_sent == OPEN_SIZE);
@@ -1227,6 +1283,46 @@ static void test_no_grant_timeout(void)
     _test_finish();
 }
 
+/* The host vTaskDelay fake caps each call at one millisecond. */
+static void _test_wait_ms(uint32_t duration)
+{
+    const TickType_t start = xTaskGetTickCount();
+    while (xTaskGetTickCount() - start < pdMS_TO_TICKS(duration))
+    {
+        vTaskDelay(1);
+    }
+}
+
+static void test_idle_and_retry_wakes(void)
+{
+    _test_open();
+    _test_authenticated_session();
+    /* Leave OPEN pending longer than the former one-second polling period. */
+    _test_wait_ms(40U);
+    const unsigned quiet = s_pumps;
+    _test_wait_ms(1100U);
+    assert(s_pumps == quiet);
+    assert(!pthread_mutex_lock(&s_host));
+    s_channel.coc_tx.credits = 0U;
+    assert(!pthread_mutex_unlock(&s_host));
+    _test_feed(s_vectors.diagnostics, 2);
+    _test_wait_ms(250U);
+    const unsigned attempts = s_pumps - quiet;
+    assert(!s_sent && attempts >= 4U && attempts <= 23U);
+    assert(!pthread_mutex_lock(&s_host));
+    s_channel.coc_tx.credits = 1U;
+    assert(!pthread_mutex_unlock(&s_host));
+    _test_response(0);
+    _test_activity(BLE_RUNTIME_ACTIVITY_DIAGNOSTICS);
+    const unsigned before = s_close_attempts;
+    s_close_failures = 4U;
+    ble_stream_abort(s_generation);
+    _test_wait(&s_disconnecting);
+    assert(s_close_attempts == before + 5U);
+    _test_activity(0U);
+    _test_finish();
+}
+
 static void test_deadlines(void)
 {
     _test_open();
@@ -1292,6 +1388,7 @@ static atomic_bool s_session;
 static void _test_snapshot(uint32_t generation, device_stream_network_status_t *status)
 {
     assert(generation == s_generation);
+    status->flags = s_network_flags;
     status->request = s_request;
     status->route = 2;
 }
@@ -1409,8 +1506,28 @@ static void test_network_control(void)
     access.write_data = s_vectors.state;
     access.write_len = sizeof(s_vectors.state);
     assert(chr->access_cb(HANDLE, 19, &access, NULL) == BLE_ATT_ERR_INSUFFICIENT_AUTHOR);
+    _test_authenticated_session();
+    s_auth_pending = true;
     _test_subscribe(true);
+    _test_wait_ms(40U);
+    const unsigned quiet = s_pumps;
+    _test_wait_ms(810U);
+    assert(!s_notifications && s_pumps == quiet);
+    s_mtu = 29;
+    s_auth_pending = false;
+    ble_stream_link_changed(s_generation);
+    _test_wait_ms(40U);
+    assert(!s_notifications && s_pumps > quiet);
+    const unsigned mtu_wait = s_pumps;
+    _test_wait_ms(810U);
+    assert(!s_notifications && s_pumps == mtu_wait);
+    s_mtu = 30;
+    ble_stream_link_changed(s_generation - 1U);
+    _test_wait_ms(10U);
+    assert(!s_notifications);
+    ble_stream_link_changed(s_generation);
     _test_notify_wait(1);
+    s_mtu = 64;
     assert(!memcmp(s_value, snapshot, length));
     for (unsigned i = 0; i < 10; ++i)
     {
@@ -1431,6 +1548,20 @@ static void test_network_control(void)
     assert(!pthread_mutex_unlock(&s_host));
     device_stream_network_changed();
     _test_notify_wait(4);
+    const unsigned owner_wakes = s_owner_wakes;
+    s_network_flags = 3U;
+    device_stream_network_changed();
+    _test_notify_wait(5);
+    _test_activity(BLE_RUNTIME_ACTIVITY_NETWORK | BLE_RUNTIME_ACTIVITY_PLAYBACK);
+    s_network_flags = 1U;
+    device_stream_network_changed();
+    _test_notify_wait(6);
+    _test_activity(BLE_RUNTIME_ACTIVITY_NETWORK);
+    s_network_flags = 0U;
+    device_stream_network_changed();
+    _test_notify_wait(7);
+    _test_activity(0U);
+    assert(s_owner_wakes == owner_wakes + 3U);
 
     --access.write_len;
     assert(chr->access_cb(HANDLE, 19, &access, NULL) == BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN);
@@ -1485,6 +1616,7 @@ static void _test_start_network(void)
     assert(!dln_start(_test_phone, NULL, NULL));
     assert(!ble_stream_start());
     s_generation = 0x10203040;
+    _test_authenticated_session();
     ble_stream_binding_commit(false);
     _test_subscribe(true);
     ble_gatt_registry_access_context_t access =
@@ -1691,8 +1823,12 @@ static void test_dual_unsubscribe(void)
     _test_unstall_channel(&s_second.channel);
     _test_second_wait(OPEN_SIZE + 23);
     _test_connected(&s_second.channel, conn);
+    _test_activity(BLE_RUNTIME_ACTIVITY_NETWORK | BLE_RUNTIME_ACTIVITY_PLAYBACK);
 
     _test_subscribe(false);
+    /* A stale provider snapshot must not resurrect either activity bit. */
+    ble_stream_network_activity(s_generation, 3U);
+    assert(ble_link_session_get_status(s_generation).activity_flags == 0U);
     _test_wait(&s_second.disconnecting);
     assert(dln_poll(conn, false, 0) == ESP_ERR_INVALID_STATE);
     dln_close(conn);
@@ -1737,6 +1873,43 @@ static void test_peer_closes_network_on_revoke(void)
     }
     assert(!s_disconnecting);
     _test_disconnect();
+    _test_stop_network();
+}
+
+static void test_dual_credit_backpressure(void)
+{
+    assert(!device_stream_set_file_handler(_test_contention_file, NULL));
+    _test_start_network();
+    _test_connect(247);
+    _test_second_connect();
+    _test_feed(s_vectors.network, 2);
+    _test_second_open(BLE_STREAM_FILE);
+    dln_connection_t *conn = _test_phone_connect();
+    assert(!pthread_mutex_lock(&s_host));
+    s_second.channel.coc_tx.credits = 0U;
+    assert(!pthread_mutex_unlock(&s_host));
+    _test_unstall_channel(&s_second.channel);
+    const uint8_t network = BLE_RUNTIME_ACTIVITY_NETWORK | BLE_RUNTIME_ACTIVITY_PLAYBACK;
+    _test_activity(network | BLE_RUNTIME_ACTIVITY_FILE);
+
+    /* A file stuck at the credit retry cap leaves the socket runnable. */
+    _test_wait_ms(70U);
+    static const uint8_t audio[1024] = {0x47};
+    size_t sent;
+    assert(!dln_write(conn, audio, sizeof(audio), &sent, 1000) && sent == sizeof(audio));
+    _test_wait_sent(OPEN_SIZE + 23 + 6 + sent);
+    assert(!memcmp(s_output + OPEN_SIZE + 23 + 6, audio, sent));
+    assert(s_second.sent == OPEN_SIZE);
+
+    assert(!pthread_mutex_lock(&s_host));
+    s_second.channel.coc_tx.credits = UINT16_MAX;
+    assert(!pthread_mutex_unlock(&s_host));
+    _test_second_wait(OPEN_SIZE + 4096);
+    assert(s_second.output[OPEN_SIZE] == 0x55);
+    _test_activity(network);
+    _test_disconnect_channel(&s_second.channel);
+    _test_disconnect();
+    dln_close(conn);
     _test_stop_network();
 }
 
@@ -1903,6 +2076,8 @@ static void test_network_stream(void)
     _test_feed(reply + 3, sizeof(reply) - 3);
     assert(!dln_connect_wait(second, 1000));
     assert(dln_connect_wait(first, 0) == ESP_ERR_TIMEOUT);
+    /* The playback socket is still connecting. Only the second is active. */
+    _test_activity(BLE_RUNTIME_ACTIVITY_NETWORK);
     uint8_t data[64];
     size_t n;
     assert(!dln_read(second, data, sizeof(data), &n, 1000));
@@ -1914,6 +2089,7 @@ static void test_network_stream(void)
     ble_stream_abort(s_generation - 1);
     assert(!dln_poll(second, true, 0));
     ble_stream_abort(s_generation);
+    assert(!ble_link_session_get_status(s_generation).activity_flags);
     assert(dln_connect_wait(first, 0) == ESP_ERR_INVALID_STATE);
     assert(dln_poll(second, true, 0) == ESP_ERR_INVALID_STATE);
     dln_close(first);
@@ -1949,6 +2125,7 @@ int main(void)
     test_residual_credit_and_close();
     test_downstream_window();
     test_no_grant_timeout();
+    test_idle_and_retry_wakes();
     test_deadlines();
     test_generation_and_abort();
     test_network_control();
@@ -1959,6 +2136,7 @@ int main(void)
     test_dual_recovery();
     test_dual_unsubscribe();
     test_peer_closes_network_on_revoke();
+    test_dual_credit_backpressure();
     test_dual_contention();
     test_dual_windows();
 #endif

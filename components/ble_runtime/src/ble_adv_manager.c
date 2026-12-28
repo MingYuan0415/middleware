@@ -49,6 +49,8 @@ typedef struct ble_adv_manager
     bool retry_start_bindable;
     uint32_t fast_deadline_ms;
     bool fast_window_active;
+    bool reconnect_active;
+    uint32_t reconnect_deadline_ms;
     ble_adv_manager_mode_t started_mode;
     uint32_t start_generation;
     uint32_t stop_generation;
@@ -184,9 +186,31 @@ static bool _ble_adv_manager_bindable_changed(void)
            _ble_adv_manager_effective_bindable();
 }
 
+/* A transient speed change borrows the public lease only. It never owns
+ * a pairing gate and cannot reset the binding window's deadline. */
+static void _ble_adv_manager_reconnect(bool active)
+{
+    if (active == s_manager.reconnect_active)
+    {
+        return;
+    }
+    s_manager.reconnect_active = active;
+    if (active)
+    {
+        s_manager.reconnect_deadline_ms = s_manager.config->now_ms() + s_manager.config->fast_window_ms;
+    }
+    if (s_manager.config->arm_timer != NULL)
+    {
+        s_manager.config->arm_timer(active ? s_manager.config->fast_window_ms : 0U,
+                                    s_manager.config->timer_arg);
+    }
+}
+
 static ble_adv_manager_mode_t _ble_adv_manager_effective_mode(void)
 {
-    if (_ble_adv_manager_has_fast_lease() && s_manager.fast_window_active)
+    if ((s_manager.reconnect_active &&
+            !_ble_adv_manager_deadline_reached(s_manager.config->now_ms(), s_manager.reconnect_deadline_ms)) ||
+            (_ble_adv_manager_has_fast_lease() && s_manager.fast_window_active))
     {
         return BLE_ADV_MANAGER_MODE_FAST;
     }
@@ -328,6 +352,10 @@ static esp_err_t _ble_adv_manager_converge(void)
                                    !s_manager.connected && s_manager.synced &&
                                    !_ble_adv_manager_paused();
 
+    if (!wants_advertising)
+    {
+        _ble_adv_manager_reconnect(false);
+    }
     if (s_manager.state == BLE_ADV_MANAGER_STATE_STOPPING)
     {
         return ESP_OK;
@@ -506,6 +534,10 @@ esp_err_t ble_adv_manager_acquire_lease(
     s_manager.leases[slot].bindable = bindable;
     s_manager.leases[slot].in_use = true;
     s_manager.lease_count++;
+    if (bindable || mode == BLE_ADV_MANAGER_MODE_FAST)
+    {
+        _ble_adv_manager_reconnect(false);
+    }
     if (mode == BLE_ADV_MANAGER_MODE_FAST)
     {
         _ble_adv_manager_arm_fast_window(true);
@@ -711,6 +743,12 @@ esp_err_t ble_adv_manager_handle_event(const ble_port_event_t *event)
         }
         break;
     case BLE_PORT_EVENT_DISCONNECT:
+        if (s_manager.connected && event->fast_reconnect && s_manager.synced &&
+                s_manager.lease_count && !_ble_adv_manager_paused() &&
+                !_ble_adv_manager_has_fast_lease() && !_ble_adv_manager_effective_bindable())
+        {
+            _ble_adv_manager_reconnect(true);
+        }
         s_manager.connected = false;
         result = _ble_adv_manager_converge();
         break;
@@ -719,6 +757,7 @@ esp_err_t ble_adv_manager_handle_event(const ble_port_event_t *event)
         result = _ble_adv_manager_converge();
         break;
     case BLE_PORT_EVENT_RESET:
+        _ble_adv_manager_reconnect(false);
         s_manager.synced = false;
         s_manager.connected = false;
         s_manager.stop_outstanding = false;
@@ -796,12 +835,22 @@ bool ble_adv_manager_pause_reason_active(ble_adv_manager_pause_reason_t reason)
 void ble_adv_manager_handle_fast_window_expired(void)
 {
     _ble_adv_manager_lock();
-    if (s_manager.config != NULL && s_manager.fast_window_active)
+    if (s_manager.config != NULL)
     {
-        _ble_adv_manager_arm_fast_window(false);
-        if (s_manager.state == BLE_ADV_MANAGER_STATE_FAST)
+        const uint32_t now = s_manager.config->now_ms();
+        /* A queued expiry may belong to the previous advertising demand. */
+        if (s_manager.reconnect_active && _ble_adv_manager_deadline_reached(now, s_manager.reconnect_deadline_ms))
         {
+            _ble_adv_manager_reconnect(false);
             (void)_ble_adv_manager_converge();
+        }
+        else if (s_manager.fast_window_active && _ble_adv_manager_deadline_reached(now, s_manager.fast_deadline_ms))
+        {
+            _ble_adv_manager_arm_fast_window(false);
+            if (s_manager.state == BLE_ADV_MANAGER_STATE_FAST || s_manager.state == BLE_ADV_MANAGER_STATE_STARTING)
+            {
+                (void)_ble_adv_manager_converge();
+            }
         }
     }
     _ble_adv_manager_unlock();
@@ -900,10 +949,12 @@ uint32_t ble_adv_manager_get_fast_window_remaining_ms(void)
     uint32_t remaining = UINT32_MAX;
 
     _ble_adv_manager_lock();
-    if (s_manager.config != NULL && s_manager.fast_window_active)
+    if (s_manager.config != NULL && (s_manager.fast_window_active || s_manager.reconnect_active))
     {
         const uint32_t now = s_manager.config->now_ms();
-        const uint32_t remaining_now = s_manager.fast_deadline_ms - now;
+        const uint32_t deadline = s_manager.reconnect_active ? s_manager.reconnect_deadline_ms :
+                                  s_manager.fast_deadline_ms;
+        const uint32_t remaining_now = deadline - now;
 
         remaining = remaining_now <= s_manager.config->fast_window_ms
                     ? remaining_now
