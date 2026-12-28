@@ -79,8 +79,13 @@ entries themselves are rejected.
   metadata. At start the worker checks the minimum free space and limits
   capture to the smaller of the configured duration and the whole seconds
   that fit at 64,000 PCM bytes per second after the reserve. If less than one
-  second fits, the worker rejects the start. This calculation does not reserve
-  space against concurrent writers. Zero keeps the configured time limit.
+  second fits, the worker rejects the start. Other writers share the volume.
+  Every 32 KiB of captured PCM the worker checks the remaining space and
+  finalizes the take if it reaches the reserve. A failed query leaves the
+  original budget in effect. If a write or the final flush reports `ENOSPC`,
+  the recorder measures the file and saves the complete stereo frames with
+  a corrected WAV header. An empty prefix or any other I/O failure rejects
+  the take. Zero keeps the configured time limit and disables these checks.
 
 ## State and Concurrency
 

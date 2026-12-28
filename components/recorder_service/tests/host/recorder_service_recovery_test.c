@@ -159,7 +159,7 @@ int main(void)
     assert(_recorder_start_now() == ESP_OK);
     const audio_service_lease_t retained = fake_audio_active_lease();
     s_fake_audio_stop_error = ESP_FAIL;
-    _recorder_finish(false, ESP_OK, false);
+    _recorder_finish(ESP_OK, 0);
     assert(recorder_service_deinit() == ESP_FAIL);
     assert(s_initialized && s_recorder.stopping);
     assert(s_recorder.command_queue == NULL && s_recorder.command_task == NULL);
@@ -176,10 +176,10 @@ int main(void)
     _init_ready(&config);
     assert(_recorder_start_now() == ESP_OK);
     assert(fake_audio_active_lease().generation != retained.generation);
-    _recorder_finish(false, ESP_OK, false);
+    _recorder_finish(ESP_OK, 0);
     assert(s_recorder.file_count > 0U);
     assert(_recorder_play_now(&s_index_files[0].target) == ESP_OK);
-    _recorder_finish(false, ESP_OK, false);
+    _recorder_finish(ESP_OK, 0);
 
     /* Failed enqueue leaves the queue live and retryable at either boundary. */
     s_fail_send = s_sends + 1U;

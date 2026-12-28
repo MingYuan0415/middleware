@@ -35,7 +35,9 @@ target_compile_definitions(recorder_service_stream_test PRIVATE
     portENTER_CRITICAL=taskENTER_CRITICAL
     portEXIT_CRITICAL=taskEXIT_CRITICAL)
 target_link_options(recorder_service_stream_test PRIVATE
-    -Wl,--wrap=xTaskCreatePinnedToCoreWithCaps)
+    -Wl,--wrap=xTaskCreatePinnedToCoreWithCaps
+    -Wl,--wrap=fwrite
+    -Wl,--wrap=fflush)
 # The stream test synthesises tones to measure the capture filter response;
 # the component itself needs no libm (its coefficients are literals).
 target_link_libraries(recorder_service_stream_test PRIVATE m)

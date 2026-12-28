@@ -1,5 +1,6 @@
 /* Execute the real ESP_PLATFORM stream and command owner with controlled I/O. */
 #include <assert.h>
+#include <errno.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -24,6 +25,9 @@ static bool s_read_failure;
 static bool s_write_failure;
 /* Writes that report ESP_ERR_TIMEOUT after partial progress. */
 static unsigned s_write_partial_failures;
+static atomic_int s_fwrite_error;
+static atomic_uint s_partial_bytes;
+static atomic_bool s_full_on_flush;
 static atomic_bool s_fail_create;
 static atomic_bool s_complete_before_create_return;
 static atomic_bool s_join_done;
@@ -72,6 +76,40 @@ BaseType_t __wrap_xTaskCreatePinnedToCoreWithCaps(
     {
         /* Exercise completion before the owner has published the returned handle. */
         WAIT_UNTIL(!_running());
+    }
+    return result;
+}
+
+size_t __real_fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream);
+size_t __wrap_fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream)
+{
+    if (size == 1U && nmemb == RECORDER_PCM_BYTES)
+    {
+        const int error = atomic_exchange(&s_fwrite_error, 0);
+        if (error != 0)
+        {
+            const unsigned partial = atomic_exchange(&s_partial_bytes, 0U);
+            assert(partial < nmemb);
+            assert(__real_fwrite(ptr, size, partial, stream) == partial);
+            errno = error;
+            return partial;
+        }
+    }
+    return __real_fwrite(ptr, size, nmemb, stream);
+}
+
+int __real_fflush(FILE *file);
+int __wrap_fflush(FILE *file)
+{
+    const int result = __real_fflush(file);
+    if (atomic_exchange(&s_full_on_flush, false))
+    {
+        /* Only the first block reached the device. The final flush after
+         * stop lost the tail that fwrite had accepted. */
+        assert(result == 0);
+        assert(ftruncate(fileno(file), sizeof(recorder_wav_header_t) + RECORDER_PCM_BYTES) == 0);
+        errno = ENOSPC;
+        return EOF;
     }
     return result;
 }
@@ -264,10 +302,10 @@ static recorder_service_target_t _wav(void)
     assert(memcmp(header.riff, "RIFF", 4U) == 0);
     assert(memcmp(header.wave, "WAVE", 4U) == 0);
     assert(header.channels == 2U && header.sample_rate == 16000U);
-    /* Every write is one RECORDER_PCM_BYTES block and the fake never returns a
-     * short read, so a take of N gated blocks stores exactly N blocks. */
     assert(header.bits_per_sample == 16U);
-    assert(header.data_size % RECORDER_PCM_BYTES == 0U);
+    assert(header.block_align == 4U);
+    assert(header.data_size % header.block_align == 0U);
+    assert(header.data_size == snapshot.bytes);
     assert(header.data_size > 0U);
     assert(header.file_size == header.data_size + 36U);
     assert(fseek(file, 0, SEEK_END) == 0);
@@ -421,24 +459,25 @@ static void _maximum_duration(void)
 
 /* A failed take must not leave its working file: .part names are invisible to
  * the library and can never be deleted from the UI. */
-static size_t _part_files(void)
+static size_t _count_files(const char *suffix)
 {
     char path[sizeof(s_root) + 16U];
     assert(snprintf(path, sizeof(path), "%s/Recordings", s_root) > 0);
     DIR *directory = opendir(path);
     assert(directory != NULL);
-    size_t parts = 0U;
+    const size_t suffix_length = strlen(suffix);
+    size_t count = 0U;
     struct dirent *entry;
     while ((entry = readdir(directory)) != NULL)
     {
         const size_t length = strlen(entry->d_name);
-        if (length > 5U && strcmp(entry->d_name + length - 5U, ".part") == 0)
+        if (length > suffix_length && strcmp(entry->d_name + length - suffix_length, suffix) == 0)
         {
-            ++parts;
+            ++count;
         }
     }
     assert(closedir(directory) == 0);
-    return parts;
+    return count;
 }
 
 static void _space_bounded_duration(void)
@@ -468,16 +507,9 @@ static void _space_bounded_duration(void)
     assert(snapshot.limit_reached);
     assert(snapshot.max_duration_ms == 1000U);
     assert(snapshot.bytes == expected_bytes);
-    assert(_part_files() == 0U);
+    assert(_count_files(".part") == 0U);
 
     (void)_wav();
-    FILE *file = fopen(snapshot.name, "rb");
-    assert(file != NULL);
-    recorder_wav_header_t header;
-    assert(fread(&header, 1U, sizeof(header), file) == sizeof(header));
-    assert(header.data_size == expected_bytes);
-    assert(header.file_size == expected_bytes + 36U);
-    assert(fclose(file) == 0);
 
     _recorder_lock();
     s_recorder.config.capture_reserve_bytes = saved;
@@ -485,11 +517,120 @@ static void _space_bounded_duration(void)
     fake_sd_space(ESP_OK, UINT64_MAX);
 }
 
+static void _fwrite_fault(int error, unsigned successful_blocks, unsigned partial, bool finalized)
+{
+    const size_t owners = host_caps_task_owner_delete_count();
+    const size_t wavs = _count_files(".wav");
+    _start_record();
+    for (unsigned i = 0U; i < successful_blocks; ++i)
+    {
+        _io_release();
+        _io_entered(i + 2U);
+    }
+    atomic_store(&s_partial_bytes, partial);
+    atomic_store(&s_fwrite_error, error);
+    _io_release();
+    WAIT_UNTIL(!_running());
+    _reaped(owners);
+
+    const recorder_service_snapshot_t snapshot = _snapshot();
+    assert(_count_files(".part") == 0U);
+    if (finalized)
+    {
+        const uint64_t expected = successful_blocks * (uint64_t)RECORDER_PCM_BYTES + partial / 4U * 4U;
+        assert(snapshot.state == RECORDER_SERVICE_IDLE);
+        assert(snapshot.limit_reached);
+        assert(snapshot.last_error == ESP_OK);
+        assert(snapshot.bytes == expected);
+        assert(snapshot.duration_ms == expected * 1000U / RECORDER_BYTES_PER_SECOND);
+        (void)_wav();
+    }
+    else
+    {
+        assert(snapshot.state == RECORDER_SERVICE_ERROR);
+        assert(snapshot.last_error != ESP_OK);
+        assert(_count_files(".wav") == wavs);
+    }
+}
+
+static void _changing_free_space(void)
+{
+    _recorder_lock();
+    const uint32_t saved = s_recorder.config.capture_reserve_bytes;
+    s_recorder.config.capture_reserve_bytes = 65536U;
+    _recorder_unlock();
+    fake_sd_space(ESP_OK, UINT64_MAX);
+
+    _fwrite_fault(ENOSPC, 3U, 0U, true);
+    _fwrite_fault(ENOSPC, 3U, 253U, true);
+    _fwrite_fault(ENOSPC, 0U, 0U, false);
+    _fwrite_fault(EIO, 3U, 0U, false);
+    assert(!_snapshot().storage_ready);
+    fake_sd_set_mount_path(s_root);
+
+    const size_t flush_owners = host_caps_task_owner_delete_count();
+    _start_record();
+    _io_release();
+    _io_entered(2U);
+    atomic_store(&s_full_on_flush, true);
+    _stop_blocked(false);
+    _reaped(flush_owners);
+    assert(_snapshot().state == RECORDER_SERVICE_IDLE && _snapshot().limit_reached);
+    assert(_snapshot().bytes == RECORDER_PCM_BYTES);
+    (void)_wav();
+
+    const size_t owners = host_caps_task_owner_delete_count();
+    _start_record();
+    _io_release();
+    _io_entered(2U);
+    fake_sd_space(ESP_OK, 65536U);
+    for (unsigned i = 1U; i < 64U; ++i)
+    {
+        _io_release();
+    }
+    WAIT_UNTIL(!_running());
+    _reaped(owners);
+    const recorder_service_snapshot_t full = _snapshot();
+    assert(full.state == RECORDER_SERVICE_IDLE);
+    assert(full.limit_reached);
+    assert(full.last_error == ESP_OK);
+    assert(full.bytes == 64U * (uint64_t)RECORDER_PCM_BYTES);
+    assert(_count_files(".part") == 0U);
+    (void)_wav();
+
+    fake_sd_space(ESP_OK, UINT64_MAX);
+    const size_t query_owners = host_caps_task_owner_delete_count();
+    _start_record();
+    _io_release();
+    _io_entered(2U);
+    fake_sd_space(ESP_FAIL, 0U);
+    for (unsigned i = 1U; i < 64U; ++i)
+    {
+        _io_release();
+    }
+    _io_entered(65U);
+    assert(_snapshot().state == RECORDER_SERVICE_RECORDING);
+    assert(!_snapshot().space_valid && _snapshot().space_error == ESP_FAIL);
+    fake_sd_space(ESP_OK, UINT64_MAX);
+    _stop_blocked(false);
+    assert(_snapshot().state == RECORDER_SERVICE_IDLE);
+    assert(!_snapshot().limit_reached);
+    _reaped(query_owners);
+    assert(_count_files(".part") == 0U);
+    (void)_wav();
+
+    _recorder_lock();
+    s_recorder.config.capture_reserve_bytes = saved;
+    _recorder_unlock();
+    /* A removable volume without a reserve keeps its existing failure policy. */
+    _fwrite_fault(ENOSPC, 3U, 0U, false);
+}
+
 static void _failed_take_leaves_no_part(void)
 {
     const size_t owners = host_caps_task_owner_delete_count();
     _io_error(false, NULL);
-    assert(_part_files() == 0U);
+    assert(_count_files(".part") == 0U);
     assert(_snapshot().state == RECORDER_SERVICE_ERROR);
     (void)owners;
 }
@@ -872,6 +1013,7 @@ int main(void)
     target = _record_stop();
     _maximum_duration();
     _space_bounded_duration();
+    _changing_free_space();
     target = _record_stop();
     _play_eof(&target, true);
     _quick_restart(&target, true);

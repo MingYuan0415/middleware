@@ -944,7 +944,56 @@ static esp_err_t _recorder_audio_release(void)
     return result;
 }
 
-static void _recorder_finish(bool failed, esp_err_t error, bool medium_eio)
+/* A buffered write can run out of space in fwrite or during the final
+ * flush. Only ENOSPC permits a shortened take. Use the length of the open
+ * FAT file, since bytes accepted by stdio may never have reached it. */
+static esp_err_t _recorder_flush_capture(FILE *file, bool full, uint64_t *bytes)
+{
+    if (full)
+    {
+        clearerr(file);
+    }
+    errno = 0;
+    if (fflush(file) != 0)
+    {
+        if (errno != ENOSPC)
+        {
+            return ESP_FAIL;
+        }
+        full = true;
+        clearerr(file);
+    }
+    if (!full)
+    {
+        return ESP_OK;
+    }
+
+    const int fd = fileno(file);
+    struct stat info;
+    if (fd < 0 || fstat(fd, &info) != 0 ||
+            info.st_size <= (off_t)sizeof(recorder_wav_header_t))
+    {
+        return ESP_FAIL;
+    }
+    const uint64_t stored = (uint64_t)info.st_size - sizeof(recorder_wav_header_t);
+    const uint64_t aligned = stored - stored % (2U * sizeof(int16_t));
+    if (aligned == 0U || aligned > UINT32_MAX - 36U ||
+            (aligned != stored &&
+             ftruncate(fd, (off_t)(aligned + sizeof(recorder_wav_header_t))) != 0))
+    {
+        return ESP_FAIL;
+    }
+    *bytes = aligned;
+    _recorder_lock();
+    s_recorder.snapshot.limit_reached = true;
+    s_recorder.snapshot.duration_ms = (uint32_t)(aligned * 1000U / RECORDER_BYTES_PER_SECOND);
+    s_recorder.snapshot.bytes = aligned;
+    s_recorder.data_bytes = aligned;
+    _recorder_unlock();
+    return ESP_OK;
+}
+
+static void _recorder_finish(esp_err_t error, int io_error)
 {
     const int64_t now_us = esp_timer_get_time();
     _recorder_lock();
@@ -955,14 +1004,14 @@ static void _recorder_finish(bool failed, esp_err_t error, bool medium_eio)
     }
     FILE *file = s_recorder.file;
     const bool playback = s_recorder.playback;
-    const uint64_t recorded_bytes = s_recorder.data_bytes;
-    const uint32_t data_bytes = recorded_bytes > UINT32_MAX ? UINT32_MAX :
-                                (uint32_t)recorded_bytes;
+    const bool bounded = s_recorder.config.capture_reserve_bytes != 0U;
+    uint64_t recorded_bytes = s_recorder.data_bytes;
     char path[RECORDER_SERVICE_PATH_BYTES];
     (void)snprintf(path, sizeof(path), "%s", s_recorder.snapshot.name);
     s_recorder.file = NULL;
     _recorder_unlock();
-    esp_err_t final_error = failed ? error : ESP_OK;
+    bool medium_eio = io_error == EIO;
+    esp_err_t final_error = error;
     const esp_err_t audio_error = _recorder_audio_release();
     if (final_error == ESP_OK && audio_error != ESP_OK)
     {
@@ -970,6 +1019,11 @@ static void _recorder_finish(bool failed, esp_err_t error, bool medium_eio)
     }
     if (file != NULL)
     {
+        if (final_error == ESP_OK && !playback && bounded)
+        {
+            final_error = _recorder_flush_capture(file, io_error == ENOSPC, &recorded_bytes);
+            medium_eio |= final_error != ESP_OK && errno == EIO;
+        }
         if (final_error == ESP_OK && !playback && recorded_bytes >
                 UINT32_MAX - 36U)
         {
@@ -977,7 +1031,7 @@ static void _recorder_finish(bool failed, esp_err_t error, bool medium_eio)
         }
         errno = 0;
         if (final_error == ESP_OK && !playback &&
-                _recorder_header_write(file, data_bytes) != ESP_OK)
+                _recorder_header_write(file, (uint32_t)recorded_bytes) != ESP_OK)
         {
             medium_eio |= errno == EIO;
             final_error = ESP_FAIL;
@@ -1094,6 +1148,7 @@ static void _recorder_finish(bool failed, esp_err_t error, bool medium_eio)
  * Requesting 8 ms at a time keeps the ring from ever filling.
  */
 #define RECORDER_PCM_BYTES 512U
+#define RECORDER_SPACE_CHECK_BYTES (32U * 1024U)
 #define RECORDER_IO_TIMEOUT_MS 50U
 
 /* Internal RAM on purpose: touching a PSRAM buffer while the flash cache is
@@ -1321,7 +1376,9 @@ static void _recorder_task(void *argument)
     size_t playback_offset = 0U;
     _recorder_lock();
     const uint32_t limit_ms = s_recorder.snapshot.max_duration_ms;
-    const bool capacity_limited = s_recorder.config.capture_reserve_bytes != 0U;
+    const uint32_t reserve = s_recorder.config.capture_reserve_bytes;
+    const bool capacity_limited = reserve != 0U;
+    uint32_t since_space_check = 0U;
     _recorder_unlock();
     /* Short reads or a fast device clock can put PCM ahead of wall time. */
     uint64_t remaining_bytes = capacity_limited ?
@@ -1341,7 +1398,7 @@ static void _recorder_task(void *argument)
         _recorder_unlock();
         if (stop || file == NULL)
         {
-            _recorder_finish(false, ESP_OK, false);
+            _recorder_finish(ESP_OK, 0);
             _recorder_task_park();
             return;
         }
@@ -1363,7 +1420,7 @@ static void _recorder_task(void *argument)
                 &discarded, RECORDER_IO_TIMEOUT_MS);
             if (drain != ESP_OK && drain != ESP_ERR_TIMEOUT)
             {
-                _recorder_finish(true, ESP_ERR_INVALID_RESPONSE, false);
+                _recorder_finish(ESP_ERR_INVALID_RESPONSE, 0);
                 _recorder_task_park();
                 return;
             }
@@ -1374,18 +1431,31 @@ static void _recorder_task(void *argument)
             _recorder_warmup_consumed(s_recorder_pcm, discarded);
             continue;
         }
+        /* SESSION permits photos and file transfers to consume space during
+         * a take. Keep capacity probes out of the 8 ms audio loop's hot path.
+         * A failed query leaves the original byte and time budgets intact. */
+        if (!playback && capacity_limited && since_space_check >= RECORDER_SPACE_CHECK_BYTES)
+        {
+            uint64_t available = 0U;
+            if (_recorder_space_refresh(&s_recorder.usage, &available) == ESP_OK &&
+                    available <= reserve)
+            {
+                remaining_bytes = 0U;
+            }
+            since_space_check = 0U;
+        }
         if (!playback && (duration >= limit_ms || remaining_bytes == 0U))
         {
             _recorder_lock();
             s_recorder.snapshot.limit_reached = true;
             _recorder_unlock();
-            _recorder_finish(false, ESP_OK, false);
+            _recorder_finish(ESP_OK, 0);
             _recorder_task_park();
             return;
         }
         size_t received = 0U;
         bool io_failed = false;
-        bool medium_eio = false;
+        int io_error = 0;
         if (playback)
         {
             if (playback_offset >= playback_pending)
@@ -1399,11 +1469,11 @@ static void _recorder_task(void *argument)
                 if (ferror(file))
                 {
                     io_failed = true;
-                    medium_eio = errno == EIO;
+                    io_error = errno;
                 }
                 else if (playback_pending == 0U)
                 {
-                    _recorder_finish(false, ESP_OK, false);
+                    _recorder_finish(ESP_OK, 0);
                     _recorder_task_park();
                     return;
                 }
@@ -1477,16 +1547,18 @@ static void _recorder_task(void *argument)
                 remaining_bytes -= received;
                 _recorder_apply_capture_shaping(s_recorder_pcm, received);
                 errno = 0;
-                if (fwrite(s_recorder_pcm, 1U, received, file) != received)
+                if (fwrite(s_recorder_pcm, 1U, received, file) != received || ferror(file))
                 {
                     io_failed = true;
-                    medium_eio = errno == EIO;
+                    io_error = errno;
                 }
+                since_space_check += received;
             }
         }
         if (io_failed)
         {
-            _recorder_finish(true, ESP_ERR_INVALID_RESPONSE, medium_eio);
+            const bool full = !playback && capacity_limited && io_error == ENOSPC;
+            _recorder_finish(full ? ESP_OK : ESP_ERR_INVALID_RESPONSE, io_error);
             _recorder_task_park();
             return;
         }
@@ -2042,7 +2114,7 @@ static esp_err_t _recorder_start_now(void)
 #ifdef ESP_PLATFORM
     if (_recorder_stream_create() != ESP_OK)
     {
-        _recorder_finish(true, ESP_ERR_NO_MEM, false);
+        _recorder_finish(ESP_ERR_NO_MEM, 0);
         return ESP_ERR_NO_MEM;
     }
 #endif
@@ -2111,7 +2183,7 @@ static esp_err_t _recorder_stop_now(void)
     s_recorder.stop_requested = true;
 #ifndef ESP_PLATFORM
     _recorder_unlock();
-    _recorder_finish(false, ESP_OK, false);
+    _recorder_finish(ESP_OK, 0);
 #else
     _recorder_unlock();
     while (atomic_load_explicit(&s_recorder.task_running,
@@ -2220,7 +2292,7 @@ static esp_err_t _recorder_play_now(const recorder_service_target_t *target)
 #ifdef ESP_PLATFORM
     if (_recorder_stream_create() != ESP_OK)
     {
-        _recorder_finish(true, ESP_ERR_NO_MEM, false);
+        _recorder_finish(ESP_ERR_NO_MEM, 0);
         return ESP_ERR_NO_MEM;
     }
 #endif
@@ -2243,7 +2315,7 @@ static esp_err_t _recorder_stop_playback_now(void)
         return cleanup_pending ? _recorder_audio_release() : ESP_ERR_INVALID_STATE;
     }
 #ifndef ESP_PLATFORM
-    _recorder_finish(false, ESP_OK, false);
+    _recorder_finish(ESP_OK, 0);
 #else
     while (atomic_load_explicit(&s_recorder.task_running,
                                 memory_order_acquire))

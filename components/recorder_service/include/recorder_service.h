@@ -63,7 +63,9 @@ typedef struct recorder_service_config
      * @brief Space excluded from the PCM budget for headers and allocation.
      *
      * A nonzero reserve limits a take to the whole seconds that fit at
-     * start time. Zero keeps the configured duration and admission floor.
+     * start time. The stream checks for competing writes every 32 KiB and
+     * can finalize a shorter WAV on ENOSPC. Zero keeps the configured
+     * duration and admission floor without midstream space checks.
      */
     uint32_t capture_reserve_bytes;
 } recorder_service_config_t;

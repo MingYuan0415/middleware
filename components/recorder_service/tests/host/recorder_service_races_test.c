@@ -174,7 +174,7 @@ int main(void)
     };
     s_initialized = true;
     assert(_recorder_start_now() == ESP_OK);
-    _recorder_finish(false, ESP_OK, false);
+    _recorder_finish(ESP_OK, 0);
     assert(s_recorder.file_count == 1U);
     /* A valid same-path replacement must not even be opened for an old row. */
     const recorder_service_target_t stale = s_index_files[0].target;
@@ -285,7 +285,7 @@ int main(void)
     /* Task allocation, audio shutdown, and ENOSPC are operation errors, not
      * proof of broken media. Every path still closes and releases SESSION. */
     assert(_recorder_start_now() == ESP_OK);
-    _recorder_finish(true, ESP_ERR_NO_MEM, false);
+    _recorder_finish(ESP_ERR_NO_MEM, 0);
     _assert_mounted(true);
     assert(fake_sd_leases(SD_STORAGE_SERVICE_USAGE_SESSION) == 0U);
     assert(_recorder_start_now() == ESP_OK);
@@ -315,7 +315,7 @@ int main(void)
     assert(s_recorder.audio_lease.generation != retained.generation);
     assert(audio_service_release(retained) == ESP_ERR_INVALID_STATE);
     s_flush_error = ENOSPC;
-    _recorder_finish(false, ESP_OK, false);
+    _recorder_finish(ESP_OK, 0);
     s_flush_error = 0;
     _assert_mounted(true);
     assert(fake_sd_leases(SD_STORAGE_SERVICE_USAGE_SESSION) == 0U);
@@ -323,7 +323,7 @@ int main(void)
     /* A confirmed filesystem EIO, unlike those failures, invalidates media. */
     assert(_recorder_start_now() == ESP_OK);
     s_flush_error = EIO;
-    _recorder_finish(false, ESP_OK, false);
+    _recorder_finish(ESP_OK, 0);
     s_flush_error = 0;
     _assert_mounted(false);
     assert(fake_sd_leases(SD_STORAGE_SERVICE_USAGE_SESSION) == 0U);
