@@ -9,7 +9,11 @@ extern "C" {
 #endif
 
 #define PHOTO_NAME_BYTES 256U
+#if MT_CAMERA_SQUARE
+#define PHOTO_CAPTURE_WIDTH 480U
+#else
 #define PHOTO_CAPTURE_WIDTH 320U
+#endif
 #define PHOTO_CAPTURE_HEIGHT 480U
 
 typedef struct photo_job photo_job_t;
@@ -35,13 +39,13 @@ typedef struct photo_result
     const uint16_t *pixels;
 } photo_result_t;
 
-/** @brief Return the current SD mount generation, or zero when unavailable. */
+/** @brief Return the current media mount generation, or zero when unavailable. */
 uint32_t photo_service_generation(void);
 
-/** @brief Return the current SD content revision without performing I/O. */
+/** @brief Return the current media content revision without performing I/O. */
 uint32_t photo_service_revision(void);
 
-/** @brief Copy a 320x480 RGB565 preview for asynchronous PNG publication.
+/** @brief Copy a PHOTO_CAPTURE_WIDTH x PHOTO_CAPTURE_HEIGHT RGB565 preview for asynchronous PNG publication.
  * The caller supplies an empty job slot. ESP_ERR_TIMEOUT means another job is busy.
  * A successful result includes the published name and volume version.
  */
@@ -63,7 +67,7 @@ esp_err_t photo_service_load(photo_job_t **job, const char *name,
  * ESP_ERR_INVALID_SIZE with no pixels and the original dimensions when representable.
  * @param job Empty slot to poll and release as for photo_service_load().
  * @param name Filename in DCIM.
- * @param generation Expected SD mount generation.
+ * @param generation Expected media mount generation.
  * @param revision Expected content revision.
  * @param width Required source width in pixels.
  * @param height Required source height in pixels.
@@ -77,7 +81,7 @@ esp_err_t photo_service_load_exact(photo_job_t **job, const char *name,
 const photo_result_t *photo_service_poll(const photo_job_t *job);
 
 /**
- * @brief Share a completed result without copying its pixels or holding an SD lease.
+ * @brief Share a completed result without copying its pixels or holding a storage lease.
  * @param job A job for which the caller holds a reference.
  * @return An independently releasable reference, or NULL for a missing or pending job.
  */

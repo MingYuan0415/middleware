@@ -16,11 +16,20 @@
 
 #include "bsp_hal.h"
 #include "camera_service.h"
+#include "driver/ppa.h"
 #include "freertos/task.h"
 
-#define SRC_W 1280U
-#define SRC_H 960U
-#define CROP_X 320U
+#if MT_CAMERA_SQUARE
+    #define SRC_W 640U
+    #define SRC_H 480U
+    #define CROP_X 80U
+    #define TEST_PIXEL_FORMAT BSP_CAMERA_PIXEL_FORMAT_UYVY
+#else
+    #define SRC_W 1280U
+    #define SRC_H 960U
+    #define CROP_X 320U
+    #define TEST_PIXEL_FORMAT BSP_CAMERA_PIXEL_FORMAT_RGB565
+#endif
 #define TEST_STRIDE (SRC_W * 2U + 64U)
 #define MAX_THREADS 64
 
@@ -139,6 +148,8 @@ typedef struct fake_camera
     bool streaming;
     bool pending;
     bool frame_held;
+    bool packed;
+    bool light;
     esp_err_t start_err;
     esp_err_t next_err;
     esp_err_t release_err;
@@ -156,6 +167,31 @@ typedef struct fake_camera
 
 static fake_camera_t g_cam;
 
+#if MT_CAMERA_SQUARE
+static void put_pair(uint32_t x, uint32_t y, uint8_t u, uint8_t y0,
+                     uint8_t v, uint8_t y1)
+{
+    assert(x % 2U == 0U);
+    uint8_t *p = g_cam.raw + (size_t)y * TEST_STRIDE + (size_t)x * 2U;
+    p[0] = u;
+    p[1] = y0;
+    p[2] = v;
+    p[3] = y1;
+}
+
+static void fill_pattern(uint16_t seed)
+{
+    for (uint32_t y = 0; y < SRC_H; ++y)
+    {
+        memset(g_cam.raw + (size_t)y * TEST_STRIDE, 0xA5, TEST_STRIDE);
+        for (uint32_t x = 0; x < SRC_W; x += 2U)
+        {
+            put_pair(x, y, (uint8_t)(128U + (seed & 1U)), 16U,
+                     (uint8_t)(128U + ((seed >> 1U) & 1U)), 235U);
+        }
+    }
+}
+#else
 static void put_pixel(uint32_t x, uint32_t y, uint16_t value)
 {
     uint8_t *p = g_cam.raw + (size_t)y * TEST_STRIDE + (size_t)x * 2U;
@@ -181,6 +217,7 @@ static void fill_pattern(uint16_t seed)
         }
     }
 }
+#endif
 
 static bool fake_is_available(void)
 {
@@ -215,6 +252,7 @@ static esp_err_t fake_stop(void)
         pthread_mutex_unlock(&g_cam.mu);
         return err;
     }
+    assert(!g_cam.light);
     g_cam.streaming = false;
     pthread_cond_broadcast(&g_cam.cv);
     pthread_mutex_unlock(&g_cam.mu);
@@ -274,18 +312,18 @@ static esp_err_t fake_acquire_frame(bsp_camera_frame_t *frame, uint32_t timeout_
         frame->width = SRC_W;
         frame->height = SRC_H;
         frame->stride = TEST_STRIDE;
-        frame->pixel_format = BSP_CAMERA_PIXEL_FORMAT_RGB565;
+        frame->pixel_format = TEST_PIXEL_FORMAT;
         g_cam.frame_held = true;
         pthread_mutex_unlock(&g_cam.mu);
         return ESP_OK;
     }
 
     frame->data = g_cam.raw;
-    frame->size = (size_t)(SRC_H - 1U) * TEST_STRIDE + SRC_W * 2U;
+    frame->stride = g_cam.packed ? SRC_W * 2U : TEST_STRIDE;
+    frame->size = (size_t)(SRC_H - 1U) * frame->stride + SRC_W * 2U;
     frame->width = SRC_W;
     frame->height = SRC_H;
-    frame->stride = TEST_STRIDE;
-    frame->pixel_format = BSP_CAMERA_PIXEL_FORMAT_RGB565;
+    frame->pixel_format = TEST_PIXEL_FORMAT;
     g_cam.pending = false;
     g_cam.frame_held = true;
     pthread_mutex_unlock(&g_cam.mu);
@@ -304,6 +342,18 @@ static esp_err_t fake_release_frame(bsp_camera_frame_t *frame)
     pthread_mutex_unlock(&g_cam.mu);
     return err;
 }
+
+#if MT_CAMERA_SQUARE
+static esp_err_t _test_set_light(bool enabled)
+{
+    pthread_mutex_lock(&g_cam.mu);
+    assert(g_cam.streaming && g_cam.light != enabled);
+    g_cam.light = enabled;
+    pthread_cond_broadcast(&g_cam.cv);
+    pthread_mutex_unlock(&g_cam.mu);
+    return ESP_OK;
+}
+#endif
 
 static struct bsp_camera_ops g_ops =
 {
@@ -400,6 +450,7 @@ static void reset_fake(void)
     g_cam.streaming = false;
     g_cam.pending = false;
     g_cam.frame_held = false;
+    g_cam.packed = false;
     g_cam.start_err = ESP_OK;
     g_cam.next_err = ESP_OK;
     g_cam.release_err = ESP_OK;
@@ -461,6 +512,66 @@ static void test_init_contract(void)
     assert(camera_service_deinit() == ESP_OK);
 }
 
+/* Caller holds g_cam.mu. */
+static void seed_crop_frame(void)
+{
+#if MT_CAMERA_SQUARE
+    fill_pattern(0U);
+    /* Known limited-range BT.601 colors: red, blue and white/black pairs. */
+    put_pair(558U, 479U, 90U, 81U, 240U, 81U);
+    put_pair(558U, 0U, 240U, 41U, 110U, 41U);
+    put_pair(80U, 479U, 128U, 16U, 128U, 235U);
+    put_pair(80U, 0U, 128U, 235U, 128U, 16U);
+#else
+    fill_pattern(0xA55AU);
+    _camera_fill_block(CROP_X, 0U, 0x1111U);
+    _camera_fill_block(CROP_X + 2U * (CAMERA_PREVIEW_WIDTH - 1U), 0U, 0x2222U);
+    _camera_fill_block(CROP_X, 2U * (CAMERA_PREVIEW_HEIGHT - 1U), 0x3333U);
+    _camera_fill_block(CROP_X + 2U * (CAMERA_PREVIEW_WIDTH - 1U), 2U * (CAMERA_PREVIEW_HEIGHT - 1U), 0x4444U);
+    /* Four different samples test channel separation and PPA truncation. */
+    put_pixel(CROP_X + 2U, 0U, 0xF800U);
+    put_pixel(CROP_X + 3U, 0U, 0x07E0U);
+    put_pixel(CROP_X + 2U, 1U, 0x001FU);
+    put_pixel(CROP_X + 3U, 1U, 0xFFFFU);
+    _camera_fill_block(CROP_X + 4U, 0U, 0xFFFFU);
+    _camera_fill_block(CROP_X + 6U, 0U, 0x0000U);
+    put_pixel(CROP_X - 1U, 0U, 0xEEEEU);
+#endif
+}
+
+static void assert_crop_preview(const uint16_t *pixels)
+{
+#if MT_CAMERA_SQUARE
+    /* dst(x,y) = src(559-y, 479-x); corners and both lumas of pairs. */
+    assert(pixels[0] == 0xF800U);
+    assert(pixels[CAMERA_PREVIEW_WIDTH - 1U] == 0x001FU);
+    assert(pixels[(CAMERA_PREVIEW_HEIGHT - 1U) * CAMERA_PREVIEW_WIDTH] == 0x0000U);
+    assert(pixels[CAMERA_PREVIEW_HEIGHT * CAMERA_PREVIEW_WIDTH - 1U] == 0xFFFFU);
+    assert(pixels[1U * CAMERA_PREVIEW_WIDTH] == 0xF800U);
+    assert(pixels[1U * CAMERA_PREVIEW_WIDTH + (CAMERA_PREVIEW_WIDTH - 1U)] == 0x001FU);
+    assert(pixels[(CAMERA_PREVIEW_HEIGHT - 2U) * CAMERA_PREVIEW_WIDTH] == 0xFFFFU);
+    assert(pixels[(CAMERA_PREVIEW_HEIGHT - 2U) * CAMERA_PREVIEW_WIDTH +
+                  (CAMERA_PREVIEW_WIDTH - 1U)] == 0x0000U);
+    for (uint32_t y = 20U; y <= 100U; ++y)
+    {
+        for (uint32_t x = 20U; x <= 100U; ++x)
+        {
+            uint32_t src_x = 559U - y;
+            assert(pixels[y * CAMERA_PREVIEW_WIDTH + x] ==
+                   (src_x % 2U == 0U ? 0x0000U : 0xFFFFU));
+        }
+    }
+#else
+    assert(pixels[0] == 0x1111U);
+    assert(pixels[1] == 0x7BEFU);
+    assert(pixels[2] == 0xFFFFU);
+    assert(pixels[3] == 0x0000U);
+    assert(pixels[CAMERA_PREVIEW_WIDTH - 1U] == 0x2222U);
+    assert(pixels[(CAMERA_PREVIEW_HEIGHT - 1U) * CAMERA_PREVIEW_WIDTH] == 0x3333U);
+    assert(pixels[CAMERA_PREVIEW_HEIGHT * CAMERA_PREVIEW_WIDTH - 1U] == 0x4444U);
+#endif
+}
+
 static void test_crop_borrow_and_sessions(void)
 {
     reset_fake();
@@ -484,19 +595,7 @@ static void test_crop_borrow_and_sessions(void)
     {
         pthread_cond_wait(&g_cam.cv, &g_cam.mu);
     }
-    fill_pattern(0xA55AU);
-    _camera_fill_block(CROP_X, 0U, 0x1111U);
-    _camera_fill_block(CROP_X + 2U * (CAMERA_PREVIEW_WIDTH - 1U), 0U, 0x2222U);
-    _camera_fill_block(CROP_X, 2U * (CAMERA_PREVIEW_HEIGHT - 1U), 0x3333U);
-    _camera_fill_block(CROP_X + 2U * (CAMERA_PREVIEW_WIDTH - 1U), 2U * (CAMERA_PREVIEW_HEIGHT - 1U), 0x4444U);
-    /* Four different samples test channel separation and PPA truncation. */
-    put_pixel(CROP_X + 2U, 0U, 0xF800U);
-    put_pixel(CROP_X + 3U, 0U, 0x07E0U);
-    put_pixel(CROP_X + 2U, 1U, 0x001FU);
-    put_pixel(CROP_X + 3U, 1U, 0xFFFFU);
-    _camera_fill_block(CROP_X + 4U, 0U, 0xFFFFU);
-    _camera_fill_block(CROP_X + 6U, 0U, 0x0000U);
-    put_pixel(CROP_X - 1U, 0U, 0xEEEEU);
+    seed_crop_frame();
     g_cam.pending = true;
     pthread_cond_signal(&g_cam.cv);
     int rel0 = g_cam.release_calls;
@@ -507,13 +606,7 @@ static void test_crop_borrow_and_sessions(void)
     wait_releases(rel0 + 1);
     const uint16_t *first_ptr = view.pixels;
     uint32_t first_seq = view.sequence;
-    assert(view.pixels[0] == 0x1111U);
-    assert(view.pixels[1] == 0x7BEFU);
-    assert(view.pixels[2] == 0xFFFFU);
-    assert(view.pixels[3] == 0x0000U);
-    assert(view.pixels[CAMERA_PREVIEW_WIDTH - 1U] == 0x2222U);
-    assert(view.pixels[(CAMERA_PREVIEW_HEIGHT - 1U) * CAMERA_PREVIEW_WIDTH] == 0x3333U);
-    assert(view.pixels[CAMERA_PREVIEW_HEIGHT * CAMERA_PREVIEW_WIDTH - 1U] == 0x4444U);
+    assert_crop_preview(view.pixels);
 
     camera_preview_t bad = view;
     bad.sequence += 1U;
@@ -531,8 +624,7 @@ static void test_crop_borrow_and_sessions(void)
     }
     wait_releases(rel0 + 9);
     assert(view.pixels == first_ptr && view.sequence == first_seq);
-    assert(view.pixels[0] == 0x1111U);
-    assert(view.pixels[CAMERA_PREVIEW_HEIGHT * CAMERA_PREVIEW_WIDTH - 1U] == 0x4444U);
+    assert_crop_preview(view.pixels);
     wait_acquire(s1, &view);
     /* While one view was borrowed, newer frames replaced the queued view. */
     assert(view.pixels != first_ptr && view.sequence > first_seq + 1U);
@@ -675,6 +767,228 @@ static void test_stop_retry_and_cancel(void)
     assert(camera_service_deinit() == ESP_OK);
 }
 
+static void _test_push_packed_black(void)
+{
+    pthread_mutex_lock(&g_cam.mu);
+    while (g_cam.pending || g_cam.frame_held)
+    {
+        pthread_cond_wait(&g_cam.cv, &g_cam.mu);
+    }
+    g_cam.packed = true;
+#if MT_CAMERA_SQUARE
+    for (size_t i = 0; i < SRC_W * SRC_H * 2U; i += 2U)
+    {
+        g_cam.raw[i] = 128U;
+        g_cam.raw[i + 1U] = 16U;
+    }
+#else
+    memset(g_cam.raw, 0, SRC_W * SRC_H * 2U);
+#endif
+    g_cam.pending = true;
+    pthread_cond_signal(&g_cam.cv);
+    pthread_mutex_unlock(&g_cam.mu);
+}
+
+static void _test_ppa_and_fallback(void)
+{
+    reset_fake();
+    assert(camera_service_init(&g_ops) == ESP_OK);
+    for (unsigned pass = 0; pass < 2U; ++pass)
+    {
+        const bool fail = pass == 1U;
+        fake_ppa_expect(MT_CAMERA_SQUARE && fail, fail);
+        const uint32_t session = start_session();
+        wait_status(CAMERA_SERVICE_STREAMING, ESP_OK);
+#if MT_CAMERA_SQUARE
+        assert(camera_service_set_mirror(session, fail) == ESP_OK);
+#endif
+        for (unsigned frame = 1; frame <= 2U; ++frame)
+        {
+            _test_push_packed_black();
+            camera_preview_t view = {0};
+            wait_acquire(session, &view);
+            /* A failed SRM request falls back on this frame and bypasses
+             * the accelerator on the next one, until the session stops. */
+            const uint16_t expected = fail ? 0U : 0x1357U;
+            assert(view.pixels[0] == expected);
+            assert(view.pixels[CAMERA_PREVIEW_WIDTH * CAMERA_PREVIEW_HEIGHT - 1U] == expected);
+            assert(fake_ppa_calls() == (fail ? 1U : frame));
+            assert(camera_service_release_preview(session, &view) == ESP_OK);
+        }
+        stop_session(session);
+        fake_ppa_assert_idle();
+    }
+    assert(camera_service_deinit() == ESP_OK);
+}
+
+static void test_suspend_and_resume(void)
+{
+    reset_fake();
+    assert(camera_service_init(&g_ops) == ESP_OK);
+    uint32_t s = start_session();
+    wait_status(CAMERA_SERVICE_STREAMING, ESP_OK);
+
+    pthread_mutex_lock(&g_cam.mu);
+    while (g_cam.pending || g_cam.frame_held)
+    {
+        pthread_cond_wait(&g_cam.cv, &g_cam.mu);
+    }
+    seed_crop_frame();
+    g_cam.pending = true;
+    pthread_cond_signal(&g_cam.cv);
+    int rel0 = g_cam.release_calls;
+    pthread_mutex_unlock(&g_cam.mu);
+
+    camera_preview_t view = {0};
+    wait_acquire(s, &view);
+    wait_releases(rel0 + 1);
+    assert_crop_preview(view.pixels);
+    const uint16_t *borrowed_ptr = view.pixels;
+    uint32_t borrowed_seq = view.sequence;
+
+    pthread_mutex_lock(&g_cam.mu);
+    int stops0 = g_cam.stop_calls;
+    pthread_mutex_unlock(&g_cam.mu);
+    assert(camera_service_suspend(500U) == ESP_OK);
+    pthread_mutex_lock(&g_cam.mu);
+    assert(g_cam.stop_calls == stops0 + 1);
+    pthread_mutex_unlock(&g_cam.mu);
+
+    assert(view.pixels == borrowed_ptr && view.sequence == borrowed_seq);
+    assert_crop_preview(view.pixels);
+    assert(camera_service_acquire_preview(s, &view) == ESP_ERR_NOT_FOUND);
+    assert(view.pixels == borrowed_ptr && view.sequence == borrowed_seq);
+    assert_crop_preview(view.pixels);
+    assert(camera_service_release_preview(s, &view) == ESP_OK);
+
+    pthread_mutex_lock(&g_cam.mu);
+    int starts0 = g_cam.start_calls;
+    pthread_mutex_unlock(&g_cam.mu);
+    camera_service_resume();
+    wait_status(CAMERA_SERVICE_STREAMING, ESP_OK);
+    pthread_mutex_lock(&g_cam.mu);
+    assert(g_cam.start_calls > starts0);
+    pthread_mutex_unlock(&g_cam.mu);
+    push_frame(0x1357U);
+    wait_acquire(s, &view);
+    assert(camera_service_release_preview(s, &view) == ESP_OK);
+
+    assert(camera_service_suspend(500U) == ESP_OK);
+    assert(camera_service_stop(s) == ESP_OK);
+    join_workers();
+    pthread_mutex_lock(&g_cam.mu);
+    starts0 = g_cam.start_calls;
+    pthread_mutex_unlock(&g_cam.mu);
+
+    uint32_t fresh = 0U;
+    assert(camera_service_start(&fresh) == ESP_ERR_INVALID_STATE);
+    assert(fresh == 0U);
+    camera_service_resume();
+    pthread_mutex_lock(&g_cam.mu);
+    assert(g_cam.start_calls == starts0);
+    pthread_mutex_unlock(&g_cam.mu);
+    assert(camera_service_acquire_preview(s, &view) == ESP_ERR_INVALID_STATE);
+    assert(camera_service_deinit() == ESP_OK);
+}
+
+#if MT_CAMERA_SQUARE
+static int _test_request_flash(uint32_t session)
+{
+    assert(camera_service_request_flash(session) == ESP_OK);
+    assert(camera_service_request_flash(session) == ESP_ERR_INVALID_STATE);
+    assert(camera_service_set_mirror(session, false) == ESP_ERR_INVALID_STATE);
+    pthread_mutex_lock(&g_cam.mu);
+    while (!g_cam.light)
+    {
+        pthread_cond_wait(&g_cam.cv, &g_cam.mu);
+    }
+    int releases = g_cam.release_calls;
+    pthread_mutex_unlock(&g_cam.mu);
+    return releases;
+}
+
+static void _test_flash_and_mirror(void)
+{
+    reset_fake();
+    struct bsp_camera_ops ops = g_ops;
+    ops.set_light = _test_set_light;
+    assert(camera_service_init(&ops) == ESP_OK);
+    const uint32_t session = start_session();
+    wait_status(CAMERA_SERVICE_STREAMING, ESP_OK);
+    assert(camera_service_request_flash(session + 1U) == ESP_ERR_INVALID_STATE);
+    assert(camera_service_set_mirror(0U, true) == ESP_ERR_INVALID_STATE);
+    pthread_mutex_lock(&g_cam.mu);
+    int releases = g_cam.release_calls;
+    pthread_mutex_unlock(&g_cam.mu);
+    /* Queue an old-orientation frame and finish converting its successor.
+     * Changing the mirror must invalidate both, even before the next DMA. */
+    push_frame(0);
+    push_frame(0);
+    wait_releases(releases + 2);
+    assert(camera_service_set_mirror(session, true) == ESP_OK);
+    camera_preview_t view = {0};
+    assert(camera_service_acquire_preview(session, &view) == ESP_ERR_NOT_FOUND);
+    releases = _test_request_flash(session);
+    for (int i = 1; i <= 2; ++i)
+    {
+        push_frame(0);
+        wait_releases(releases + i);
+        assert(camera_service_acquire_preview(session, &view) == ESP_ERR_NOT_FOUND);
+    }
+    pthread_mutex_lock(&g_cam.mu);
+    assert(g_cam.light && !g_cam.frame_held && !g_cam.pending);
+    seed_crop_frame();
+    g_cam.pending = true;
+    pthread_cond_signal(&g_cam.cv);
+    pthread_mutex_unlock(&g_cam.mu);
+    wait_releases(releases + 3);
+    /* A slow UI still gets the lit frame after multiple normal exposures. */
+    push_frame(0);
+    push_frame(0);
+    wait_releases(releases + 5);
+    pthread_mutex_lock(&g_cam.mu);
+    assert(!g_cam.light);
+    pthread_mutex_unlock(&g_cam.mu);
+    assert(camera_service_request_flash(session) == ESP_ERR_INVALID_STATE);
+    wait_acquire(session, &view);
+    assert(view.flash && view.pixels[0] == 0x001fU);
+    assert(view.pixels[CAMERA_PREVIEW_WIDTH - 1U] == 0xf800U);
+    assert(camera_service_set_mirror(session, false) == ESP_OK);
+    push_frame(0);
+    wait_acquire(session, &view);
+    assert(!view.flash);
+    assert(camera_service_release_preview(session, &view) == ESP_OK);
+
+    (void)_test_request_flash(session);
+    inject_error(ESP_FAIL);
+    wait_status(CAMERA_SERVICE_ERROR, ESP_FAIL);
+    assert(camera_service_stop(session) == ESP_OK);
+    join_workers();
+    const uint32_t next = start_session();
+    wait_status(CAMERA_SERVICE_STREAMING, ESP_OK);
+    (void)_test_request_flash(next);
+    stop_session(next);
+    assert(!g_cam.light);
+
+    const uint32_t interrupted = start_session();
+    wait_status(CAMERA_SERVICE_STREAMING, ESP_OK);
+    (void)_test_request_flash(interrupted);
+    assert(camera_service_suspend(500U) == ESP_OK);
+    camera_service_resume();
+    wait_status(CAMERA_SERVICE_ERROR, ESP_ERR_INVALID_STATE);
+    stop_session(interrupted);
+    assert(!g_cam.light);
+
+    const uint32_t stalled = start_session();
+    wait_status(CAMERA_SERVICE_STREAMING, ESP_OK);
+    (void)_test_request_flash(stalled);
+    wait_status(CAMERA_SERVICE_ERROR, ESP_ERR_TIMEOUT);
+    stop_session(stalled);
+    assert(!g_cam.light);
+    assert(camera_service_deinit() == ESP_OK);
+}
+#endif
+
 int main(void)
 {
     assert(pthread_mutex_init(&g_cam.mu, NULL) == 0);
@@ -686,6 +1000,11 @@ int main(void)
     test_crop_borrow_and_sessions();
     test_error_timeout_and_recovery();
     test_stop_retry_and_cancel();
+    test_suspend_and_resume();
+    _test_ppa_and_fallback();
+#if MT_CAMERA_SQUARE
+    _test_flash_and_mirror();
+#endif
 
     join_workers();
     assert(camera_service_deinit() == ESP_OK);

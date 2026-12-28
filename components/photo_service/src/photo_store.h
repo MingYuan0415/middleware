@@ -12,7 +12,7 @@ extern "C" {
 #endif
 
 /**
- * @brief Save a PNG image into DCIM on the mounted SD volume.
+ * @brief Save a PNG image into DCIM on the mounted media volume.
  *
  * The caller holds a valid generation-checked lease for the whole call. The
  * file is named IMG%05u.PNG, starting after the highest existing number and

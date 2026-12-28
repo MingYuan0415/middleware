@@ -16,12 +16,22 @@
 
 /* One borrowed image, one ready image and a separate scaling destination. */
 #define PREVIEW_SLOTS 3
-#define SRC_WIDTH 1280U
-#define SRC_HEIGHT 960U
-#define CROP_X 320U
+#if MT_CAMERA_SQUARE
+    #define SRC_WIDTH 640U
+    #define SRC_HEIGHT 480U
+    #define SRC_FORMAT BSP_CAMERA_PIXEL_FORMAT_UYVY
+    #define CROP_X 80U
+#else
+    #define SRC_WIDTH 1280U
+    #define SRC_HEIGHT 960U
+    #define SRC_FORMAT BSP_CAMERA_PIXEL_FORMAT_RGB565
+    #define CROP_X 320U
+#endif
 #define MAX_BAD_FRAMES 20U
 #define ACQUIRE_TIMEOUT_MS 50U
 #define STOP_WAIT_MS 500U
+#define FLASH_TIMEOUT_MS 500U
+#define FLASH_SKIP_FRAMES 2U
 
 typedef enum slot_state
 {
@@ -35,6 +45,11 @@ static const struct bsp_camera_ops *s_ops = NULL;
 static uint32_t s_generation = 0U;
 static uint32_t s_session = 0U;
 static bool s_stop_requested = false;
+static bool s_suspend_requested;
+static bool s_parked;
+static bool s_mirror;
+static bool s_flash_requested;
+static int s_flash_slot = -1;
 static bool s_worker_exited = true;
 static camera_service_status_t s_status = {CAMERA_SERVICE_UNAVAILABLE, ESP_OK};
 static esp_err_t s_bsp_stop_err = ESP_OK;
@@ -84,7 +99,7 @@ static void _set_error(esp_err_t err)
 static bool _valid_frame(const bsp_camera_frame_t *frame)
 {
     if (frame->data == NULL || frame->width != SRC_WIDTH || frame->height != SRC_HEIGHT ||
-            frame->pixel_format != BSP_CAMERA_PIXEL_FORMAT_RGB565 || frame->stride < SRC_WIDTH * 2U)
+            frame->pixel_format != SRC_FORMAT || frame->stride < SRC_WIDTH * 2U)
     {
         return false;
     }
@@ -92,6 +107,45 @@ static bool _valid_frame(const bsp_camera_frame_t *frame)
     return needed <= (uint64_t)frame->size;
 }
 
+#if MT_CAMERA_SQUARE
+static inline uint16_t _camera_clip(int value)
+{
+    return value < 0 ? 0U : value > 255 ? 255U : (uint16_t)value;
+}
+
+static inline uint16_t _camera_rgb565(int y, int u, int v)
+{
+    const int luma = 298 * (y - 16) + 128;
+    const uint16_t r = _camera_clip((luma + 409 * v) >> 8);
+    const uint16_t g = _camera_clip((luma - 100 * u - 208 * v) >> 8);
+    const uint16_t b = _camera_clip((luma + 516 * u) >> 8);
+    return (uint16_t)(((r & 0xf8U) << 8) | ((g & 0xfcU) << 3) | (b >> 3));
+}
+
+/* Match SRM's 270 degree CCW rotation followed by vertical reflection.
+ * Process a strip at a time so the transposed writes stay in cache. */
+static void _crop_frame(const bsp_camera_frame_t *frame, uint16_t *dst, bool mirror)
+{
+    const uint8_t *base = (const uint8_t *)frame->data + CROP_X * 2U;
+    const uint32_t side = CAMERA_PREVIEW_WIDTH;
+    const uint32_t strip = 16U;
+    for (uint32_t start = 0; start < side; start += strip)
+    {
+        for (uint32_t row = 0; row < side; ++row)
+        {
+            const uint8_t *pair = base + (size_t)row * frame->stride + start * 2U;
+            for (uint32_t col = start; col < start + strip; col += 2U, pair += 4)
+            {
+                const int u = pair[0] - 128;
+                const int v = pair[2] - 128;
+                size_t offset = (side - 1U - col) * side + (mirror ? row : side - 1U - row);
+                dst[offset] = _camera_rgb565(pair[1], u, v);
+                dst[offset - side] = _camera_rgb565(pair[3], u, v);
+            }
+        }
+    }
+}
+#else
 /* Move green into the upper half so four RGB565 samples can be summed
  * without carrying between channels. memcpy also handles unaligned rows. */
 #define CAMERA_RGB_LANES 0x07E0F81FU
@@ -104,8 +158,9 @@ static inline uint32_t _camera_pair_sum(const uint8_t *src)
     return (pair & CAMERA_RGB_LANES) + (swapped & CAMERA_RGB_LANES);
 }
 
-static void _crop_frame(const bsp_camera_frame_t *frame, uint16_t *dst)
+static void _crop_frame(const bsp_camera_frame_t *frame, uint16_t *dst, bool mirror)
 {
+    (void)mirror;
     const uint8_t *base = (const uint8_t *)frame->data + CROP_X * 2U;
     for (uint32_t row = 0; row < CAMERA_PREVIEW_HEIGHT; ++row)
     {
@@ -121,9 +176,11 @@ static void _crop_frame(const bsp_camera_frame_t *frame, uint16_t *dst)
     }
 }
 
+#endif
+
 #ifdef ESP_PLATFORM
 static esp_err_t _camera_scale(ppa_client_handle_t client, const bsp_camera_frame_t *frame,
-                               uint16_t *dst)
+                               uint16_t *dst, bool mirror)
 {
     const ppa_srm_oper_config_t scale =
     {
@@ -132,9 +189,17 @@ static esp_err_t _camera_scale(ppa_client_handle_t client, const bsp_camera_fram
             .pic_w = SRC_WIDTH,
             .pic_h = SRC_HEIGHT,
             .block_offset_x = CROP_X,
+#if MT_CAMERA_SQUARE
+            .block_w = CAMERA_PREVIEW_WIDTH,
+            .block_h = CAMERA_PREVIEW_HEIGHT,
+            .srm_cm = PPA_SRM_COLOR_MODE_YUV422_UYVY,
+            .yuv_range = PPA_COLOR_RANGE_LIMIT,
+            .yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT601,
+#else
             .block_w = CAMERA_PREVIEW_WIDTH * 2U,
             .block_h = CAMERA_PREVIEW_HEIGHT * 2U,
             .srm_cm = PPA_SRM_COLOR_MODE_RGB565,
+#endif
         },
         .out = {
             .buffer = dst,
@@ -143,19 +208,28 @@ static esp_err_t _camera_scale(ppa_client_handle_t client, const bsp_camera_fram
             .pic_h = CAMERA_PREVIEW_HEIGHT,
             .srm_cm = PPA_SRM_COLOR_MODE_RGB565,
         },
+#if MT_CAMERA_SQUARE
+        .rotation_angle = PPA_SRM_ROTATION_ANGLE_270,
+        .mirror_y = true,
+        .scale_x = 1.0f,
+        .scale_y = 1.0f,
+#else
         .scale_x = 0.5f,
         .scale_y = 0.5f,
+#endif
+        .mirror_x = mirror,
         .mode = PPA_TRANS_MODE_BLOCKING,
     };
-    /* Finish DMA before releasing the CSI frame or publishing the preview. */
+    /* Finish DMA before releasing the source frame or publishing the preview. */
     return ppa_do_scale_rotate_mirror(client, &scale);
 }
 #endif
 
-static void _worker_main(void *arg)
+static esp_err_t _camera_stream(const struct bsp_camera_ops *ops)
 {
-    (void)arg;
-    const struct bsp_camera_ops *ops = s_ops;
+    unsigned skip = 0;
+    bool light = false;
+    TickType_t light_start = 0;
     esp_err_t err = ops->start();
     unsigned bad_count = 0U;
     bool run = false;
@@ -181,10 +255,29 @@ static void _worker_main(void *arg)
     while (run)
     {
         taskENTER_CRITICAL(&s_lock);
-        bool cancel = s_stop_requested;
+        bool cancel = s_stop_requested || s_suspend_requested;
+        bool flash = s_flash_requested;
         taskEXIT_CRITICAL(&s_lock);
         if (cancel)
         {
+            break;
+        }
+        if (flash && !light)
+        {
+            err = ops->set_light(true);
+            if (err != ESP_OK)
+            {
+                _set_error(err);
+                break;
+            }
+            light = true;
+            light_start = xTaskGetTickCount();
+            /* Drain the queued and in-flight exposures before the shot. */
+            skip = FLASH_SKIP_FRAMES;
+        }
+        if (light && xTaskGetTickCount() - light_start >= pdMS_TO_TICKS(FLASH_TIMEOUT_MS))
+        {
+            _set_error(ESP_ERR_TIMEOUT);
             break;
         }
 
@@ -215,9 +308,33 @@ static void _worker_main(void *arg)
             continue;
         }
         bad_count = 0U;
+        if (light)
+        {
+            if (skip != 0U)
+            {
+                --skip;
+                err = ops->release_frame(&frame);
+                if (err != ESP_OK)
+                {
+                    _set_error(err);
+                    break;
+                }
+                continue;
+            }
+            err = ops->set_light(false);
+            if (err != ESP_OK)
+            {
+                (void)ops->release_frame(&frame);
+                _set_error(err);
+                break;
+            }
+            light = false;
+        }
 
         taskENTER_CRITICAL(&s_lock);
-        cancel = s_stop_requested;
+        /* Hold the illuminated image until the UI has actually borrowed it. */
+        cancel = s_stop_requested || s_suspend_requested || s_flash_slot >= 0;
+        bool mirror = s_mirror;
         int slot = -1;
         for (int i = 0; i < PREVIEW_SLOTS; ++i)
         {
@@ -236,13 +353,13 @@ static void _worker_main(void *arg)
 #ifdef ESP_PLATFORM
             if (accelerated && frame.stride == SRC_WIDTH * 2U)
             {
-                scaled = _camera_scale(scaler, &frame, dst) == ESP_OK;
+                scaled = _camera_scale(scaler, &frame, dst, mirror) == ESP_OK;
                 accelerated = scaled;
             }
 #endif
             if (!scaled)
             {
-                _crop_frame(&frame, dst);
+                _crop_frame(&frame, dst, mirror);
             }
 #ifdef MT_CAMERA_PROBE
             camera_probe_source(frame.data, frame.stride, dst, s_publish_seq + 1U, scaled);
@@ -259,7 +376,8 @@ static void _worker_main(void *arg)
         if (!cancel && slot >= 0)
         {
             taskENTER_CRITICAL(&s_lock);
-            if (!s_stop_requested && s_slot_state[slot] == SLOT_FREE)
+            /* A mirror change may race a blocking SRM operation. */
+            if (!s_stop_requested && mirror == s_mirror && s_slot_state[slot] == SLOT_FREE)
             {
                 for (int i = 0; i < PREVIEW_SLOTS; ++i)
                 {
@@ -270,6 +388,11 @@ static void _worker_main(void *arg)
                 }
                 s_slot_seq[slot] = ++s_publish_seq;
                 s_slot_state[slot] = SLOT_READY;
+                if (flash)
+                {
+                    s_flash_requested = false;
+                    s_flash_slot = slot;
+                }
             }
             taskEXIT_CRITICAL(&s_lock);
         }
@@ -281,13 +404,132 @@ static void _worker_main(void *arg)
         (void)ppa_unregister_client(scaler);
     }
 #endif
-    esp_err_t stop_err = ops->stop();
+    if (light)
+    {
+        (void)ops->set_light(false);
+    }
+#if MT_CAMERA_SQUARE
+    /* A power action can interrupt an exposure. Never replay that shutter
+     * request on rollback. The page offers Retry for an interrupted shot. */
     taskENTER_CRITICAL(&s_lock);
-    s_bsp_stop_err = stop_err;
-    s_worker_exited = true;
+    if (s_flash_requested && !s_stop_requested && s_status.state == CAMERA_SERVICE_STREAMING)
+    {
+        s_flash_requested = false;
+        s_status.state = CAMERA_SERVICE_ERROR;
+        s_status.error = ESP_ERR_INVALID_STATE;
+    }
     taskEXIT_CRITICAL(&s_lock);
+#endif
+    return ops->stop();
+}
+
+static void _worker_main(void *arg)
+{
+    (void)arg;
+    const struct bsp_camera_ops *ops = s_ops;
+    esp_err_t stop_err = ESP_OK;
+    for (;;)
+    {
+        taskENTER_CRITICAL(&s_lock);
+        if (s_stop_requested || stop_err != ESP_OK || s_status.state == CAMERA_SERVICE_ERROR)
+        {
+            s_parked = false;
+            s_bsp_stop_err = stop_err;
+            if (stop_err != ESP_OK && !s_stop_requested)
+            {
+                s_status.state = CAMERA_SERVICE_ERROR;
+                s_status.error = stop_err;
+            }
+            s_worker_exited = true;
+            taskEXIT_CRITICAL(&s_lock);
+            break;
+        }
+        /* Always open and close the interrupt-backed controller on this core.
+         * Published RGB buffers remain valid while the driver is parked. */
+        s_status.state = CAMERA_SERVICE_STARTING;
+        s_parked = s_suspend_requested;
+        bool paused = s_parked;
+        taskEXIT_CRITICAL(&s_lock);
+        if (paused)
+        {
+            vTaskDelay(1);
+        }
+        else
+        {
+            stop_err = _camera_stream(ops);
+        }
+    }
     vTaskDelete(NULL);
 }
+
+esp_err_t camera_service_suspend(uint32_t timeout_ms)
+{
+    const TickType_t start = xTaskGetTickCount();
+    for (;;)
+    {
+        taskENTER_CRITICAL(&s_lock);
+        s_suspend_requested = true;
+        bool stopped = s_worker_exited || s_parked;
+        esp_err_t result = s_bsp_stop_err;
+        taskEXIT_CRITICAL(&s_lock);
+        if (stopped)
+        {
+            return result;
+        }
+        if (xTaskGetTickCount() - start >= pdMS_TO_TICKS(timeout_ms))
+        {
+            return ESP_ERR_TIMEOUT;
+        }
+        vTaskDelay(1);
+    }
+}
+
+void camera_service_resume(void)
+{
+    taskENTER_CRITICAL(&s_lock);
+    s_suspend_requested = false;
+    taskEXIT_CRITICAL(&s_lock);
+}
+
+#if MT_CAMERA_SQUARE
+static bool _camera_can_control(uint32_t session)
+{
+    return session != 0U && session == s_session && s_status.state == CAMERA_SERVICE_STREAMING &&
+           !s_stop_requested && !s_suspend_requested && !s_flash_requested && s_flash_slot < 0;
+}
+
+esp_err_t camera_service_request_flash(uint32_t session)
+{
+    taskENTER_CRITICAL(&s_lock);
+    bool accepted = _camera_can_control(session) && s_ops->set_light != NULL;
+    if (accepted)
+    {
+        s_flash_requested = true;
+    }
+    taskEXIT_CRITICAL(&s_lock);
+    return accepted ? ESP_OK : ESP_ERR_INVALID_STATE;
+}
+
+esp_err_t camera_service_set_mirror(uint32_t session, bool enabled)
+{
+    taskENTER_CRITICAL(&s_lock);
+    bool accepted = _camera_can_control(session);
+    if (accepted && s_mirror != enabled)
+    {
+        s_mirror = enabled;
+        /* Keep the displayed frame until one with the new orientation arrives. */
+        for (int i = 0; i < PREVIEW_SLOTS; ++i)
+        {
+            if (s_slot_state[i] == SLOT_READY)
+            {
+                s_slot_state[i] = SLOT_FREE;
+            }
+        }
+    }
+    taskEXIT_CRITICAL(&s_lock);
+    return accepted ? ESP_OK : ESP_ERR_INVALID_STATE;
+}
+#endif
 
 esp_err_t camera_service_init(const struct bsp_camera_ops *ops)
 {
@@ -420,7 +662,7 @@ esp_err_t camera_service_start(uint32_t *session)
     }
 
     taskENTER_CRITICAL(&s_lock);
-    if (s_ops == NULL)
+    if (s_ops == NULL || s_suspend_requested)
     {
         taskEXIT_CRITICAL(&s_lock);
         return ESP_ERR_INVALID_STATE;
@@ -457,7 +699,7 @@ esp_err_t camera_service_start(uint32_t *session)
     }
 
     taskENTER_CRITICAL(&s_lock);
-    if (s_session != 0U)
+    if (s_session != 0U || s_suspend_requested)
     {
         taskEXIT_CRITICAL(&s_lock);
         _camera_free_buffers(buffers);
@@ -472,6 +714,9 @@ esp_err_t camera_service_start(uint32_t *session)
     s_session = s_generation;
     uint32_t new_session = s_session;
     s_stop_requested = false;
+    s_mirror = false;
+    s_flash_requested = false;
+    s_flash_slot = -1;
     s_worker_exited = false;
     s_bsp_stop_err = ESP_OK;
     s_status.state = CAMERA_SERVICE_STARTING;
@@ -556,7 +801,7 @@ esp_err_t camera_service_acquire_preview(uint32_t session, camera_preview_t *vie
         return ESP_ERR_INVALID_STATE;
     }
 
-    if (best < 0)
+    if (best < 0 || s_suspend_requested)
     {
         taskEXIT_CRITICAL(&s_lock);
         return ESP_ERR_NOT_FOUND;
@@ -569,6 +814,8 @@ esp_err_t camera_service_acquire_preview(uint32_t session, camera_preview_t *vie
     s_slot_state[best] = SLOT_BORROWED;
     view->pixels = s_bufs[best];
     view->sequence = s_slot_seq[best];
+    view->flash = s_flash_slot == best;
+    s_flash_slot = -1;
     taskEXIT_CRITICAL(&s_lock);
     return ESP_OK;
 }
@@ -593,6 +840,7 @@ esp_err_t camera_service_release_preview(uint32_t session, camera_preview_t *vie
             s_slot_state[i] = SLOT_FREE;
             view->pixels = NULL;
             view->sequence = 0U;
+            view->flash = false;
             taskEXIT_CRITICAL(&s_lock);
             return ESP_OK;
         }

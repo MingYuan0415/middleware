@@ -20,8 +20,8 @@ builds with ESP-IDF 6.1.x.
 | `power_service` | Samples the board power backend through the ops table, polls optional interrupts, caches snapshots, publishes state/IRQ events, and exposes optional diagnostics for two magnetic sensors, a motor, and the V1.0 LED | `event_bus`; `mt_log`, `esp_timer` (private) |
 | `imu_service` | Periodically samples the QMI8658C adapter, caches a three-axis snapshot with sequence, and publishes state/interrupt events | `event_bus`; `mt_log`, `esp_timer` (private) |
 | `audio_service` | Manages BSP ES8311/NS4150B full-duplex PCM, volume, mute, and PA lifecycle under an exclusive lease | `bsp`; `freertos`, `mt_log` (private) |
-| `camera_service` | Triple-buffered 320x480 RGB565 preview on P4 | `bsp`, `freertos`, `heap`, `esp_driver_ppa` (private) |
-| `photo_service` | Photo indexing, image decoding and PNG saves | `freertos`, `heap`, `sd_storage_service`, `vfs`, `espressif__libpng`, `espressif__esp_new_jpeg` (private) |
+| `camera_service` | Triple-buffered preview, 320x480 RGB565 on P4 and 480x480 RGB565 on ESP32-S31 ESP-Mosaico | `bsp`, `freertos`, `heap`, `esp_driver_ppa` (private) |
+| `photo_service` | Photo indexing, image decoding and PNG saves (SD on P4, `DCIM` on internal MicroTech media on ESP32-S31) | `freertos`, `heap`, `sd_storage_service`, `vfs`, `espressif__libpng`, `espressif__esp_new_jpeg` (private) |
 | `sd_storage_service` | Board-neutral mount owner for one storage volume through board-level mount adapters, without binding to SDSPI/SDMMC implementations. Exposes phase/generation snapshots, capacity queries, and formatting, and coordinates consumers with generation-validated ACCESS/SESSION/MAINTENANCE usage rights | `freertos`, `mt_log` (private) |
 | `file_service` | Dedicated worker executes asynchronous storage control and UTF-8 file browsing; 4 sessions, 16-entry batches, PSRAM-first bounded pool at init, slot reference queue, copied results, deletion with generation/revision and maintenance confirmation | `sd_storage_service`; `fatfs`, `freertos`, `heap`, `mt_log` (private) |
 | `timer_service` | Maintains countdown, stopwatch, and focus phases on monotonic time; provides a thread-safe snapshot, completion callbacks, and a command state machine | `esp_common`, `freertos` |
@@ -188,12 +188,23 @@ and the UI dispatcher have stopped.
 - `camera_service_init(ops)`/`camera_service_deinit()` are called by the
   runtime (the BSP ops table must outlive deinit); `camera_service_start()`/
   `camera_service_stop()` are called by UI and must not overlap lifecycle calls.
-  The worker crops the central 640x960 area of each 1280x960 RGB565 frame and
+  On P4 the worker crops the central 640x960 area of each 1280x960 RGB565 frame and
   averages each 2x2 block per channel to produce a 320x480 preview. P4 uses
   blocking PPA scaling on packed input and falls back to software for padded
   rows or unavailable hardware. Three PSRAM slots allow the worker to scale
   while one frame is borrowed and another is ready. Only the latest ready
-  frame is retained.
+  frame is retained during ordinary preview. ESP-Mosaico uses the same three
+  slots. Its input is 640x480 packed UYVY, cropped centrally to 480x480,
+  rotated 270 degrees counterclockwise then vertically reflected, and converted
+  from BT.601 limited range to a 480x480 RGB565 preview via blocking PPA or CPU
+  fallback. `camera_service_set_mirror` toggles horizontal mirroring on S31,
+  and `camera_service_request_flash` instructs the S31 worker to light one shot,
+  skip two frames and keep the illuminated preview until the UI borrows it.
+  The returned `view.flash` flag identifies that frame. `camera_service_suspend`
+  pauses capture for shutdown while preserving any borrowed preview.
+  `camera_service_resume` restarts a parked worker if shutdown is cancelled
+  or times out. An interrupted flash exposure ends the stream and requires a
+  fresh session so rollback cannot repeat the pulse.
   In the LVGL timer context, start with a zeroed `camera_preview_t` (`{0}`) and
   call `camera_service_acquire_preview(session, &view)`, pass the same `view`
   back to swap frames (a borrowed view stays valid on `ESP_ERR_NOT_FOUND`), and
@@ -204,11 +215,12 @@ and the UI dispatcher have stopped.
   preview and acquire a SESSION lease. Loads acquire an ACCESS lease.
   `photo_service_retain()` takes another reference to a completed job, and
   poll results stay valid until the last reference is released. The worker
-  releases the SD lease before publishing the result. An accepted save
+  releases the media lease before publishing the result. An accepted save
   continues after release. The worker writes a lossless PNG to an exclusive
   temporary file, syncs and closes it, publishes it under an unused name such as
   `DCIM/IMG00001.PNG`, then advances the content revision. Numbering wraps
-  after 99999. The album scans only visible files directly in `DCIM`, in
+  after 99999. ESP-Mosaico saves the 480x480 PNG in `DCIM` on the internal
+  MicroTech volume. The album scans only visible files directly in `DCIM`, in
   descending modification time order with descending bytewise name as the
   tie-breaker. Exact-name loads validate the index generation and revision,
   fit the requested dimensions and avoid a directory walk.
@@ -416,7 +428,8 @@ cmake --build /tmp/mt-sd
 ctest --test-dir /tmp/mt-sd --output-on-failure
 ```
 
-Run the camera service host suite (from the repository root):
+Run the camera service host suite (from the repository root). Camera and photo
+host suites cover both 320x480 and 480x480 preview sizes.
 
 ```sh
 python3 tools/agent/mt.py test camera-service --profile address

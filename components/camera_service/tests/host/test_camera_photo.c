@@ -312,9 +312,11 @@ static void test_save_roundtrip_and_inflight_lease(void)
     photo_service_release(&job);
     assert(job == NULL);
 
-    assert(photo_service_load(&job, "IMG00001.PNG", generation, revision, 320, 480) ==
+    assert(photo_service_load(&job, "IMG00001.PNG", generation, revision,
+                              CAMERA_PREVIEW_WIDTH, CAMERA_PREVIEW_HEIGHT) ==
            ESP_ERR_INVALID_STATE);
-    assert(photo_service_load(&job, "IMG00001.PNG", generation, revision + 1U, 320, 480) == ESP_OK);
+    assert(photo_service_load(&job, "IMG00001.PNG", generation, revision + 1U,
+                              CAMERA_PREVIEW_WIDTH, CAMERA_PREVIEW_HEIGHT) == ESP_OK);
     snap = _photo_snapshot();
     assert(snap.access_users == 1U && snap.session_users == 0U);
     assert(sd_storage_service_unmount(generation) == ESP_ERR_INVALID_STATE);
@@ -329,21 +331,31 @@ static void test_save_roundtrip_and_inflight_lease(void)
     assert(_photo_snapshot().access_users == 0U);
     assert(photo_service_load(&job, "IMG00001.PNG", generation, revision + 1U, 368, 448) == ESP_OK);
     result = _photo_finish_job(&job);
-    assert(result->error == ESP_OK && result->width == 298 && result->height == 448);
+    assert(result->error == ESP_OK);
+    if (PHOTO_CAPTURE_WIDTH == PHOTO_CAPTURE_HEIGHT)
+    {
+        assert(result->width == 368U && result->height == 368U);
+    }
+    else
+    {
+        assert(result->width == 298U && result->height == 448U);
+    }
     photo_service_release(&job);
     assert(photo_service_load(&job, "IMG00001.PNG", generation, revision + 1U, 96, 96) == ESP_OK);
     result = _photo_finish_job(&job);
-    assert(result->error == ESP_OK && result->width == 64 && result->height == 96);
+    assert(result->error == ESP_OK &&
+           result->width == (PHOTO_CAPTURE_WIDTH * 96U) / PHOTO_CAPTURE_HEIGHT &&
+           result->height == 96U);
     photo_service_release(&job);
     assert(photo_service_retain(NULL) == NULL);
-    assert(photo_service_load_exact(&job, "IMG00001.PNG", generation, revision + 1U, 320, 480) ==
-           ESP_OK);
+    assert(photo_service_load_exact(&job, "IMG00001.PNG", generation, revision + 1U,
+                                    PHOTO_CAPTURE_WIDTH, PHOTO_CAPTURE_HEIGHT) == ESP_OK);
     assert(photo_service_retain(job) == NULL);
     result = _photo_finish_job(&job);
     assert(result->error == ESP_OK);
     assert(strcmp(result->name, "IMG00001.PNG") == 0);
     assert(result->generation == generation && result->revision == revision + 1U);
-    assert(result->width == 320 && result->height == 480);
+    assert(result->width == PHOTO_CAPTURE_WIDTH && result->height == PHOTO_CAPTURE_HEIGHT);
     assert(result->pixels != NULL);
     assert(memcmp(result->pixels, expected, PIXEL_COUNT * sizeof(*expected)) == 0);
     assert(sd_storage_service_content_revision() == revision + 1U);
@@ -366,7 +378,7 @@ static void test_save_roundtrip_and_inflight_lease(void)
     assert(snap.access_users == 1U && snap.session_users == 0U);
     result = _photo_finish_job(&job);
     assert(result->error == ESP_ERR_INVALID_SIZE);
-    assert(result->width == 320 && result->height == 480);
+    assert(result->width == PHOTO_CAPTURE_WIDTH && result->height == PHOTO_CAPTURE_HEIGHT);
     assert(result->pixels == NULL);
     assert(sd_storage_service_content_revision() == revision + 1U);
     photo_service_release(&job);

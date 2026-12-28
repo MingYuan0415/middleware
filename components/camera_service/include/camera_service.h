@@ -1,6 +1,7 @@
 #ifndef __CAMERA_SERVICE_H__
 #define __CAMERA_SERVICE_H__
 
+#include <stdbool.h>
 #include <stdint.h>
 #include "esp_err.h"
 
@@ -10,7 +11,11 @@ extern "C" {
 
 struct bsp_camera_ops;
 
+#if MT_CAMERA_SQUARE
+#define CAMERA_PREVIEW_WIDTH 480U
+#else
 #define CAMERA_PREVIEW_WIDTH 320U
+#endif
 #define CAMERA_PREVIEW_HEIGHT 480U
 
 typedef enum camera_service_state
@@ -32,6 +37,7 @@ typedef struct camera_preview
 {
     const uint16_t *pixels;
     uint32_t sequence;
+    bool flash; /**< One-shot illuminated capture, retained until borrowed. */
 } camera_preview_t;
 
 /**
@@ -83,6 +89,27 @@ esp_err_t camera_service_start(uint32_t *session);
  *         or the BSP stop error if stopping the sensor fails (session kept for retry).
  */
 esp_err_t camera_service_stop(uint32_t session);
+
+/**
+ * @brief Stop sensor DMA for a power action without revoking the UI's preview.
+ * Call resume even on timeout when the power action is cancelled.
+ * Interrupting an active flash exposure requires a fresh start, so rolling
+ * back a shutdown never triggers a second pulse.
+ */
+esp_err_t camera_service_suspend(uint32_t timeout_ms);
+
+/** @brief Reopen admission and resume a parked worker after a cancelled shutdown. */
+void camera_service_resume(void);
+
+#if MT_CAMERA_SQUARE
+/** @brief Mirror subsequent square previews and their saved pixels horizontally. */
+esp_err_t camera_service_set_mirror(uint32_t session, bool enabled);
+
+/** @brief Request one illuminated preview. Completion is indicated by view.flash.
+ * A second request before delivery is rejected. The capture worker owns the LED.
+ */
+esp_err_t camera_service_request_flash(uint32_t session);
+#endif
 
 /**
  * @brief Query current state and last error. Safe to call from UI task.
