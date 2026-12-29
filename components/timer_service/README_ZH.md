@@ -17,6 +17,8 @@
   记录分段。暂停保留分段记录，暂停时间从当前分段用时中扣除。重置清空全部分段。
 - `timer_service_focus_start()` / `pause()` / `resume()` / `reset()`：专注周期控制。
 - 完成事件类型 `timer_service_completion_event_t`（倒计时或专注周期）。
+- `timer_service_next_deadline_us()`：返回下一个倒计时或专注工作完成的绝对单调截止时间（微秒），未设置时返回零，读取不消耗完成事件。
+- `timer_service_notify_wake()`：在 light sleep 后派发已到期完成事件并重新调度 worker。
 
 ## 配置与依赖
 
@@ -28,6 +30,7 @@
 
 - 单例静态运行时；原子自旋锁保护快照与状态。
 - 可选完成回调在锁外下发，可由 worker 或 API 调用方触发；状态机为 IDLE / RUNNING / PAUSED / COMPLETED。
+- 在 ESP 上，可选完成 worker 等待计时器变化或绝对倒计时/专注完成截止时间；`timer_service_notify_wake()` 在睡眠后刷新。
 
 ## 测试边界
 

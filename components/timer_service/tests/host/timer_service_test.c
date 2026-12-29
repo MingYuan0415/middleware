@@ -133,16 +133,19 @@ int main(void)
 
     assert(timer_service_init(&config) == ESP_OK);
     assert(timer_service_countdown_start(10000U) == ESP_OK);
+    assert(timer_service_next_deadline_us() == 10000000);
     assert(timer_service_countdown_start(5000U) == ESP_ERR_INVALID_STATE);
     s_now_us = 4000000;
     assert(timer_service_get_snapshot(&snapshot) == ESP_OK);
     assert(snapshot.countdown_remaining_ms == 6000U);
     assert(timer_service_countdown_pause() == ESP_OK);
+    assert(timer_service_next_deadline_us() == 0);
     s_now_us = 9000000;
     assert(timer_service_get_snapshot(&snapshot) == ESP_OK);
     assert(snapshot.countdown_remaining_ms == 6000U);
     assert(timer_service_countdown_resume() == ESP_OK);
     s_now_us = 15000000;
+    assert(timer_service_next_deadline_us() == s_now_us);
     assert(timer_service_get_snapshot(&snapshot) == ESP_OK);
     assert(snapshot.countdown_state == TIMER_SERVICE_COMPLETED);
     assert(s_last_completion == TIMER_SERVICE_COMPLETION_COUNTDOWN);
@@ -170,12 +173,14 @@ int main(void)
     assert(timer_service_get_snapshot(&snapshot) == ESP_OK);
     assert(snapshot.focus_phase == TIMER_SERVICE_FOCUS_WORK);
     assert(snapshot.focus_completed_cycles == 4U);
+    assert(timer_service_next_deadline_us() == 54500000);
     assert(snapshot.focus_remaining_ms == 4500U);
 
     assert(timer_service_focus_reset() == ESP_OK);
     assert(timer_service_focus_start(5000U, 2000U) == ESP_OK);
     s_now_us = 56000000;
     assert(timer_service_get_snapshot(&snapshot) == ESP_OK);
+    assert(timer_service_next_deadline_us() == 62000000);
     assert(snapshot.focus_phase == TIMER_SERVICE_FOCUS_BREAK);
     assert(snapshot.focus_remaining_ms == 1000U);
     assert(timer_service_focus_pause() == ESP_OK);

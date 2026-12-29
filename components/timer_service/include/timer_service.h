@@ -73,6 +73,15 @@ esp_err_t timer_service_init(const timer_service_config_t *config);
 esp_err_t timer_service_deinit(void);
 esp_err_t timer_service_get_snapshot(timer_service_snapshot_t *snapshot);
 
+/**
+ * @brief Read the next countdown or work completion without consuming it.
+ * @return Absolute monotonic microseconds, or zero when no deadline is armed.
+ */
+int64_t timer_service_next_deadline_us(void);
+
+/** @brief Dispatch elapsed completions and reschedule the worker after light sleep. */
+void timer_service_notify_wake(void);
+
 esp_err_t timer_service_countdown_start(uint32_t duration_ms);
 esp_err_t timer_service_countdown_pause(void);
 esp_err_t timer_service_countdown_resume(void);

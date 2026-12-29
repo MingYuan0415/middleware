@@ -24,6 +24,11 @@ Public header `include/timer_service.h`:
   cycle control.
 - Completion event type `timer_service_completion_event_t` (countdown or focus
   cycle).
+- `timer_service_next_deadline_us()`: returns the absolute monotonic deadline
+  of the next countdown or focus work completion in microseconds, or zero when
+  none is armed, without consuming it.
+- `timer_service_notify_wake()`: dispatches elapsed completions and reschedules
+  the worker after light sleep.
 
 ## Configuration and Dependencies
 
@@ -38,6 +43,9 @@ Public header `include/timer_service.h`:
 - The optional completion callback is dispatched outside the lock and may be
   triggered by a worker or by an API caller; the state machine is
   IDLE / RUNNING / PAUSED / COMPLETED.
+- On ESP, the optional completion worker waits for timer changes or an absolute
+  countdown/focus completion deadline; `timer_service_notify_wake()` refreshes
+  it after sleep.
 
 ## Test Boundary
 

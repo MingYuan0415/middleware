@@ -26,7 +26,6 @@ typedef struct timer_service_runtime
     TaskHandle_t worker;
     SemaphoreHandle_t stopped;
     StaticSemaphore_t stopped_storage;
-    atomic_bool stop_requested;
 #endif
 } timer_service_runtime_t;
 
@@ -195,27 +194,76 @@ static void _timer_emit_completion(void)
     }
 }
 
+int64_t timer_service_next_deadline_us(void)
+{
+    int64_t deadline = 0;
+    _timer_lock();
+    if (s_timer.snapshot.countdown_state == TIMER_SERVICE_RUNNING)
+    {
+        deadline = s_timer.countdown_started_us +
+                   (int64_t)s_timer.snapshot.countdown_remaining_ms * 1000;
+    }
+    else if (s_timer.snapshot.focus_state == TIMER_SERVICE_RUNNING)
+    {
+        deadline = s_timer.focus_started_us +
+                   (int64_t)s_timer.snapshot.focus_remaining_ms * 1000;
+        if (s_timer.snapshot.focus_phase == TIMER_SERVICE_FOCUS_BREAK)
+        {
+            deadline += (int64_t)s_timer.focus_work_ms * 1000;
+        }
+    }
+    _timer_unlock();
+    return deadline;
+}
+
 #ifdef ESP_PLATFORM
+#define TIMER_CHANGED 1U
+#define TIMER_STOP 2U
+
+static TickType_t _timer_wait_ticks(void)
+{
+    const int64_t deadline = timer_service_next_deadline_us();
+    if (!deadline)
+    {
+        return portMAX_DELAY;
+    }
+    const int64_t remaining = deadline - s_timer.config.monotonic_time_us();
+    if (remaining <= 0)
+    {
+        return 0;
+    }
+    const uint64_t ticks = ((uint64_t)remaining * configTICK_RATE_HZ + 999999U) / 1000000U;
+    return ticks < portMAX_DELAY ? (TickType_t)ticks : portMAX_DELAY - 1;
+}
+
 static void _timer_worker(void *argument)
 {
     (void)argument;
-    while (!atomic_load_explicit(&s_timer.stop_requested,
-                                 memory_order_acquire))
+    for (;;)
     {
         timer_service_snapshot_t snapshot;
         (void)timer_service_get_snapshot(&snapshot);
-        vTaskDelay(pdMS_TO_TICKS(100U));
+        uint32_t events = 0;
+        xTaskNotifyWait(0, UINT32_MAX, &events, _timer_wait_ticks());
+        if (events & TIMER_STOP)
+        {
+            xSemaphoreGive(s_timer.stopped);
+            vTaskDelete(NULL);
+            return;
+        }
     }
-    _timer_lock();
-    if (s_timer.stopped != NULL)
-    {
-        xSemaphoreGive(s_timer.stopped);
-    }
-    s_timer.worker = NULL;
-    _timer_unlock();
-    vTaskDelete(NULL);
 }
 #endif
+
+static void _timer_deadline_changed(void)
+{
+#ifdef ESP_PLATFORM
+    if (s_timer.worker)
+    {
+        xTaskNotify(s_timer.worker, TIMER_CHANGED, eSetBits);
+    }
+#endif
+}
 
 static esp_err_t _timer_require_initialized(void)
 {
@@ -238,7 +286,6 @@ esp_err_t timer_service_init(const timer_service_config_t *config)
     memset(&s_timer, 0, sizeof(s_timer));
     s_timer.config = *config;
 #ifdef ESP_PLATFORM
-    atomic_init(&s_timer.stop_requested, false);
     s_timer.stopped = xSemaphoreCreateBinaryStatic(&s_timer.stopped_storage);
 #endif
     atomic_store_explicit(&s_initialized, true, memory_order_release);
@@ -273,12 +320,9 @@ esp_err_t timer_service_deinit(void)
     {
         return ESP_ERR_INVALID_STATE;
     }
-    _timer_lock();
-    TaskHandle_t worker = s_timer.worker;
-    atomic_store_explicit(&s_timer.stop_requested, true, memory_order_release);
-    _timer_unlock();
-    if (worker != NULL)
+    if (s_timer.worker != NULL)
     {
+        xTaskNotify(s_timer.worker, TIMER_STOP, eSetBits);
         (void)xSemaphoreTake(s_timer.stopped, portMAX_DELAY);
     }
 #endif
@@ -305,6 +349,16 @@ esp_err_t timer_service_get_snapshot(timer_service_snapshot_t *snapshot)
     _timer_unlock();
     _timer_emit_completion();
     return ESP_OK;
+}
+
+void timer_service_notify_wake(void)
+{
+#ifdef ESP_PLATFORM
+    _timer_deadline_changed();
+#else
+    timer_service_snapshot_t snapshot;
+    (void)timer_service_get_snapshot(&snapshot);
+#endif
 }
 
 esp_err_t timer_service_countdown_start(uint32_t duration_ms)
@@ -336,6 +390,7 @@ esp_err_t timer_service_countdown_start(uint32_t duration_ms)
     s_timer.countdown_started_us = s_timer.config.monotonic_time_us();
     ++s_timer.snapshot.generation;
     _timer_unlock();
+    _timer_deadline_changed();
     return ESP_OK;
 }
 
@@ -350,11 +405,14 @@ esp_err_t timer_service_countdown_pause(void)
     if (s_timer.snapshot.countdown_state != TIMER_SERVICE_RUNNING)
     {
         _timer_unlock();
+        _timer_emit_completion();
         return ESP_ERR_INVALID_STATE;
     }
     s_timer.snapshot.countdown_state = TIMER_SERVICE_PAUSED;
     ++s_timer.snapshot.generation;
     _timer_unlock();
+    _timer_deadline_changed();
+    _timer_emit_completion();
     return ESP_OK;
 }
 
@@ -374,6 +432,7 @@ esp_err_t timer_service_countdown_resume(void)
     s_timer.snapshot.countdown_state = TIMER_SERVICE_RUNNING;
     ++s_timer.snapshot.generation;
     _timer_unlock();
+    _timer_deadline_changed();
     return ESP_OK;
 }
 
@@ -389,6 +448,7 @@ esp_err_t timer_service_countdown_reset(void)
     s_timer.snapshot.countdown_remaining_ms = 0U;
     ++s_timer.snapshot.generation;
     _timer_unlock();
+    _timer_deadline_changed();
     return ESP_OK;
 }
 
@@ -513,6 +573,7 @@ esp_err_t timer_service_focus_start(uint32_t work_ms, uint32_t break_ms)
     s_timer.focus_started_us = s_timer.config.monotonic_time_us();
     ++s_timer.snapshot.generation;
     _timer_unlock();
+    _timer_deadline_changed();
     return ESP_OK;
 }
 
@@ -527,11 +588,14 @@ esp_err_t timer_service_focus_pause(void)
     if (s_timer.snapshot.focus_state != TIMER_SERVICE_RUNNING)
     {
         _timer_unlock();
+        _timer_emit_completion();
         return ESP_ERR_INVALID_STATE;
     }
     s_timer.snapshot.focus_state = TIMER_SERVICE_PAUSED;
     ++s_timer.snapshot.generation;
     _timer_unlock();
+    _timer_deadline_changed();
+    _timer_emit_completion();
     return ESP_OK;
 }
 
@@ -551,6 +615,7 @@ esp_err_t timer_service_focus_resume(void)
     s_timer.snapshot.focus_state = TIMER_SERVICE_RUNNING;
     ++s_timer.snapshot.generation;
     _timer_unlock();
+    _timer_deadline_changed();
     return ESP_OK;
 }
 
@@ -569,5 +634,6 @@ esp_err_t timer_service_focus_reset(void)
     s_timer.snapshot.focus_completed_cycles = 0U;
     ++s_timer.snapshot.generation;
     _timer_unlock();
+    _timer_deadline_changed();
     return ESP_OK;
 }
