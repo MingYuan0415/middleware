@@ -2,6 +2,7 @@
 #include "mt_log.h"
 
 #include "imu_service.h"
+#include "imu_motion.h"
 
 #include <stdatomic.h>
 #include <string.h>
@@ -38,6 +39,8 @@ static imu_service_state_t s_state = IMU_SERVICE_STATE_STOPPED;
 static uint32_t s_active_readers;
 static bool s_sensor_disable_required;
 static imu_service_snapshot_t s_snapshot;
+static imu_service_motion_t s_motion;
+static bool s_flip_pending;
 static uint32_t s_next_sequence;
 static imu_service_sample_t s_pending_interrupt_sample;
 static bool s_interrupt_event_pending;
@@ -379,11 +382,29 @@ static void _worker_apply_resume(uint32_t *commands)
     *commands &= ~(IMU_SERVICE_CMD_PAUSE | IMU_SERVICE_CMD_RESUME);
 }
 
+static bool _vibrating(void)
+{
+    return s_ops.vibrating && s_ops.vibrating();
+}
+
+static void _record_motion(imu_motion_event_t event, int64_t now)
+{
+    taskENTER_CRITICAL(&s_snapshot_lock);
+    s_motion.last = event;
+    s_motion.last_us = now;
+    s_motion.raises += event == IMU_MOTION_RAISE;
+    s_motion.shakes += event == IMU_MOTION_SHAKE;
+    s_motion.flips += event == IMU_MOTION_FLIP;
+    s_flip_pending = event == IMU_MOTION_FLIP;
+    taskEXIT_CRITICAL(&s_snapshot_lock);
+}
+
 static void _imu_worker(void *argument)
 {
     SemaphoreHandle_t io_mutex = argument;
     uint32_t commands = 0U;
     const TickType_t period = _sample_period_ticks();
+    imu_motion_detector_t detector = {0};
 
     for (;;)
     {
@@ -413,6 +434,26 @@ static void _imu_worker(void *argument)
             io_mutex) :
                                  ESP_ERR_NOT_FOUND;
         _update_snapshot(available, result == ESP_OK, &sample);
+        if (s_ops.set_wrist_wake)
+        {
+            if (result != ESP_OK || _vibrating())
+            {
+                detector = (imu_motion_detector_t)
+                {
+                    0
+                };
+            }
+            else if (sample.data_ready)
+            {
+                const imu_service_vector_t a = sample.acceleration_mps2;
+                const imu_motion_event_t event = imu_motion_update(
+                                                     &detector, sample.sampled_at_us, a.x, a.y, a.z);
+                if (event != IMU_MOTION_NONE)
+                {
+                    _record_motion(event, sample.sampled_at_us);
+                }
+            }
+        }
         if (result != ESP_OK && available)
         {
             LOG_W("IMU sample failed: 0x%x", result);
@@ -508,6 +549,11 @@ esp_err_t imu_service_init(const imu_service_config_t *config)
 
     taskENTER_CRITICAL(&s_snapshot_lock);
     memset(&s_snapshot, 0, sizeof(s_snapshot));
+    s_motion = (imu_service_motion_t)
+    {
+        0
+    };
+    s_flip_pending = false;
     s_next_sequence = 0U;
     taskEXIT_CRITICAL(&s_snapshot_lock);
     memset(&s_pending_interrupt_sample, 0,
@@ -591,6 +637,82 @@ esp_err_t imu_service_start(const imu_service_config_t *config)
     return imu_service_init(config);
 }
 
+/* The control mutex serializes wake-only I/O with resume and stop.
+ * Continuous sampling and synchronous readers are already quiescent. */
+static esp_err_t _set_wrist_wake(bool enabled)
+{
+    if (s_motion.wrist_armed == enabled)
+    {
+        return ESP_OK;
+    }
+    const esp_err_t result = s_ops.set_wrist_wake(enabled);
+    if (result == ESP_OK)
+    {
+        taskENTER_CRITICAL(&s_snapshot_lock);
+        s_motion.wrist_armed = enabled;
+        s_flip_pending = false;
+        taskEXIT_CRITICAL(&s_snapshot_lock);
+    }
+    return result;
+}
+
+esp_err_t imu_service_set_wrist_wake(bool enabled)
+{
+    if (!s_control_mutex || !s_ops.set_wrist_wake || !s_ops.take_wrist_wake)
+    {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    xSemaphoreTake(s_control_mutex, portMAX_DELAY);
+    const esp_err_t result = imu_service_get_state() == IMU_SERVICE_STATE_PAUSED ?
+                             _set_wrist_wake(enabled) : ESP_ERR_INVALID_STATE;
+    xSemaphoreGive(s_control_mutex);
+    return result;
+}
+
+bool imu_service_take_motion(bool screen_off)
+{
+    if (!s_control_mutex || !s_ops.take_wrist_wake)
+    {
+        return false;
+    }
+    const int64_t now = esp_timer_get_time();
+    if (!screen_off)
+    {
+        taskENTER_CRITICAL(&s_snapshot_lock);
+        const bool flip = s_flip_pending && now - s_motion.last_us < 500000;
+        s_flip_pending = false;
+        taskEXIT_CRITICAL(&s_snapshot_lock);
+        return flip && !_vibrating();
+    }
+
+    xSemaphoreTake(s_control_mutex, portMAX_DELAY);
+    bool raised = false;
+    const bool confirmed = s_motion.wrist_armed &&
+                           s_ops.take_wrist_wake(&raised) == ESP_OK && raised && !_vibrating();
+    if (confirmed)
+    {
+        _record_motion(IMU_MOTION_RAISE, now);
+    }
+    xSemaphoreGive(s_control_mutex);
+    return confirmed;
+}
+
+esp_err_t imu_service_get_motion(imu_service_motion_t *motion)
+{
+    if (!motion)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_ops.set_wrist_wake || imu_service_get_state() == IMU_SERVICE_STATE_STOPPED)
+    {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    taskENTER_CRITICAL(&s_snapshot_lock);
+    *motion = s_motion;
+    taskEXIT_CRITICAL(&s_snapshot_lock);
+    return ESP_OK;
+}
+
 esp_err_t imu_service_stop(uint32_t timeout_ms)
 {
     SemaphoreHandle_t control = s_control_mutex;
@@ -646,7 +768,11 @@ esp_err_t imu_service_stop(uint32_t timeout_ms)
         return result;
     }
 
-    result = _set_sensor_enabled(false);
+    result = _set_wrist_wake(false);
+    if (result == ESP_OK)
+    {
+        result = _set_sensor_enabled(false);
+    }
     if (result != ESP_OK)
     {
         _set_state(IMU_SERVICE_STATE_ERROR);
@@ -829,7 +955,11 @@ esp_err_t imu_service_resume(uint32_t timeout_ms)
     esp_err_t result = ESP_OK;
     if (state != IMU_SERVICE_STATE_RESUME_PENDING)
     {
-        result = _set_sensor_enabled(true);
+        result = _set_wrist_wake(false);
+        if (result == ESP_OK)
+        {
+            result = _set_sensor_enabled(true);
+        }
         if (result != ESP_OK)
         {
             xSemaphoreGive(control);

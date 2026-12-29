@@ -2,7 +2,7 @@
 
 # imu_service
 
-周期采样板载 IMU（QMI8658C），维护最新快照，并经事件总线发布快照、可用性与中断事件。
+周期采样板载 IMU（QMI8658C 或可选的 BMI270），维护最新快照，并经事件总线发布快照、可用性与中断事件。
 
 ## 对外 API
 
@@ -11,10 +11,13 @@
 - `imu_service_register_ops()` / `register_imu_ops()`：启动前注册板级操作表（`read` 必需，其余可选）。
 - `imu_service_init()` / `start()`：创建采样 worker 并开始连续采样。
 - `imu_service_stop()` / `deinit()`：停止 worker；deinit 释放 worker 同步对象并清空操作表。
-- `imu_service_suspend()` / `resume()`：暂停或恢复采样，暂停时可选关闭传感器电源门。
+- `imu_service_suspend()` / `resume()`：暂停或恢复采样，暂停时可选关闭传感器电源门；恢复时重新开始采样。
 - `imu_service_get_state()`：worker 生命周期状态。
 - `imu_service_get_snapshot()`：复制缓存快照，不访问硬件。
 - `imu_service_read()` / `read_sample()`：与 worker 读串行化的同步硬件读取。
+- `imu_service_set_wrist_wake()`：在已暂停的传感器上可选启用或关闭仅唤醒的腕部检测。
+- `imu_service_take_motion()`：活动模式下消费最近一次正面朝上转为朝下的翻转，息屏时消费经确认的腕部事件；马达活动和稳定期间抑制手势。
+- `imu_service_get_motion()`：不访问传感器，复制易失计数器和最新事件；摇晃仅作诊断。
 - 发布 `IMU_SERVICE_MSG` 的 SNAPSHOT_UPDATE、AVAILABILITY_CHANGED、INTERRUPT 子类型。
 
 ## 配置与依赖

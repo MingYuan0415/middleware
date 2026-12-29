@@ -51,6 +51,26 @@ typedef struct imu_service_snapshot
     bool available;               /**< Current hardware availability probe. */
 } imu_service_snapshot_t;
 
+/** @brief Discrete gestures, independent of the raw sample stream. */
+typedef enum
+{
+    IMU_MOTION_NONE,
+    IMU_MOTION_RAISE,
+    IMU_MOTION_FLIP,
+    IMU_MOTION_SHAKE,
+} imu_motion_event_t;
+
+/** @brief Volatile diagnostics since service startup. */
+typedef struct imu_service_motion
+{
+    imu_motion_event_t last;
+    int64_t last_us;
+    uint32_t raises;
+    uint32_t flips;
+    uint32_t shakes;
+    bool wrist_armed;
+} imu_service_motion_t;
+
 /** @brief Product-owned IMU worker configuration. */
 typedef struct imu_service_config
 {
@@ -71,6 +91,9 @@ typedef struct imu_service_imu_ops
     esp_err_t (*read)(imu_service_sample_t *sample); /**< Read one sample. */
     esp_err_t (*set_enabled)(bool enabled); /**< Optional sensor power gate. */
     esp_err_t (*poll_interrupt)(bool *active); /**< Optional EXIO polling. */
+    esp_err_t (*set_wrist_wake)(bool enabled); /**< Optional wake-only sensor mode. */
+    esp_err_t (*take_wrist_wake)(bool *raised); /**< Verify the wake interrupt at its source. */
+    bool (*vibrating)(void); /**< Suppress gestures during motor activity and settling. */
 } imu_service_imu_ops_t;
 
 /** @brief Compatibility alias for callers that name the table simply ops. */
@@ -166,6 +189,15 @@ esp_err_t imu_service_suspend(uint32_t timeout_ms);
  * @return ESP_OK when running; otherwise an ESP-IDF error.
  */
 esp_err_t imu_service_resume(uint32_t timeout_ms);
+
+/** @brief Arm or disarm wrist detection on an already paused sensor. */
+esp_err_t imu_service_set_wrist_wake(bool enabled);
+
+/** @brief Consume one recent flip while sampling or a verified wrist event while paused. */
+bool imu_service_take_motion(bool screen_off);
+
+/** @brief Copy the latest gesture diagnostics without performing sensor I/O. */
+esp_err_t imu_service_get_motion(imu_service_motion_t *motion);
 
 /** @brief Return the current worker state. */
 imu_service_state_t imu_service_get_state(void);

@@ -23,6 +23,7 @@ function(add_imu_service_host_test target source)
         ${source}
         ${IMU_SERVICE_HOST_FAKES}
         "${IMU_SERVICE_DIR}/src/imu_service.c"
+        "${IMU_SERVICE_DIR}/src/imu_motion.c"
     )
     target_include_directories(${target} PRIVATE
         include
@@ -77,6 +78,7 @@ function(add_imu_service_host_test target source)
     set_tests_properties(${target} PROPERTIES TIMEOUT 15)
 endfunction()
 
+add_imu_service_host_test(imu_service_motion_test test_imu_motion.c)
 add_imu_service_host_test(imu_service_lifecycle_test
     test_imu_service_lifecycle.c)
 add_imu_service_host_test(imu_service_init_failure_test

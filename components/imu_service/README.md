@@ -2,7 +2,7 @@
 
 # imu_service
 
-Periodically samples the on-board IMU (QMI8658C), maintains the latest
+Periodically samples the onboard IMU (QMI8658C or optional BMI270), maintains the latest
 snapshot, and publishes snapshot, availability, and interrupt events over the
 event bus.
 
@@ -17,12 +17,20 @@ Public header `include/imu_service.h`:
 - `imu_service_stop()` / `deinit()`: stops the worker; deinit releases the
   worker synchronization objects and clears the ops table.
 - `imu_service_suspend()` / `resume()`: suspends or resumes sampling; while
-  suspended the sensor power gate may optionally be turned off.
+  suspended the sensor power gate may optionally be turned off; resume restores
+  sampling.
 - `imu_service_get_state()`: worker lifecycle state.
 - `imu_service_get_snapshot()`: copies the cached snapshot without accessing
   the hardware.
 - `imu_service_read()` / `read_sample()`: synchronous hardware read serialized
   against the worker read.
+- `imu_service_set_wrist_wake()`: optionally arms or disarms wake-only wrist
+  detection on a paused sensor.
+- `imu_service_take_motion()`: consumes a recent face-up-to-face-down flip in
+  active mode or a verified wrist event in screen-off; motor activity and
+  settling suppress gestures.
+- `imu_service_get_motion()`: copies volatile counters and the latest event
+  without sensor I/O; shake is diagnostic only.
 - Publishes the SNAPSHOT_UPDATE, AVAILABILITY_CHANGED, and INTERRUPT subtypes
   of `IMU_SERVICE_MSG`.
 
