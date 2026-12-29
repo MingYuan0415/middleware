@@ -326,25 +326,19 @@ static void _update_snapshot(bool available, bool valid,
     }
 }
 
-static void _worker_pause(uint32_t *commands)
+static void _worker_pause(uint32_t *commands, imu_motion_detector_t *detector)
 {
     if ((*commands & IMU_SERVICE_CMD_PAUSE) == 0U)
     {
         return;
     }
 
-    /* A resume can arrive before the worker observes a pending pause. Treat
-     * the pair as a canceled pause instead of leaving callers waiting for a
-     * PAUSED acknowledgement that will never be consumed. */
-    if ((*commands & IMU_SERVICE_CMD_RESUME) != 0U)
-    {
-        _set_state(IMU_SERVICE_STATE_RUNNING);
-        xEventGroupClearBits(s_worker_events, IMU_SERVICE_EVENT_PAUSED);
-        xEventGroupSetBits(s_worker_events, IMU_SERVICE_EVENT_RUNNING);
-        *commands &= ~(IMU_SERVICE_CMD_PAUSE | IMU_SERVICE_CMD_RESUME);
-        return;
-    }
-
+    /* End the current gesture even when wrist wake is disabled. A late flip
+     * from this sampling interval must not turn off a freshly woken screen. */
+    memset(detector, 0, sizeof(*detector));
+    taskENTER_CRITICAL(&s_snapshot_lock);
+    s_flip_pending = false;
+    taskEXIT_CRITICAL(&s_snapshot_lock);
     _set_state(IMU_SERVICE_STATE_PAUSED);
     xEventGroupClearBits(s_worker_events, IMU_SERVICE_EVENT_RUNNING);
     xEventGroupSetBits(s_worker_events, IMU_SERVICE_EVENT_PAUSED);
@@ -412,8 +406,9 @@ static void _imu_worker(void *argument)
         {
             break;
         }
+        /* A pending resume cancels a pause that has yet to be observed. */
         _worker_apply_resume(&commands);
-        _worker_pause(&commands);
+        _worker_pause(&commands, &detector);
         if ((commands & IMU_SERVICE_CMD_STOP) != 0U)
         {
             break;
@@ -650,7 +645,6 @@ static esp_err_t _set_wrist_wake(bool enabled)
     {
         taskENTER_CRITICAL(&s_snapshot_lock);
         s_motion.wrist_armed = enabled;
-        s_flip_pending = false;
         taskEXIT_CRITICAL(&s_snapshot_lock);
     }
     return result;

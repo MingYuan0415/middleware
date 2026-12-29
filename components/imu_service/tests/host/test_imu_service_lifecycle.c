@@ -176,7 +176,69 @@ static bool _run_lifecycle_test(void)
     return true;
 }
 
+static esp_err_t _mock_set_wrist_wake(bool enabled)
+{
+    (void)enabled;
+    return ESP_OK;
+}
+
+static esp_err_t _mock_take_wrist_wake(bool *raised)
+{
+    *raised = false;
+    return ESP_OK;
+}
+
+static bool _run_stale_flip_resume_test(void)
+{
+    TEST_CHECK(imu_service_deinit() == ESP_OK);
+    TEST_CHECK(host_freertos_reset());
+    host_event_bus_reset();
+    host_imu_reset();
+    host_timer_reset();
+
+    imu_service_imu_ops_t ops = *host_imu_ops();
+    ops.set_wrist_wake = _mock_set_wrist_wake;
+    ops.take_wrist_wake = _mock_take_wrist_wake;
+    TEST_CHECK(imu_service_register_ops(&ops) == ESP_OK);
+
+    imu_service_config_t config = *test_imu_config();
+    /* The host clock advances one millisecond per sample. */
+    config.sample_rate_hz = 1000U;
+    TEST_CHECK(imu_service_init(&config) == ESP_OK);
+
+    imu_service_sample_t sample =
+    {
+        .acceleration_mps2 = {.z = 9.81F},
+        .data_ready = true,
+    };
+    host_imu_set_sample(&sample);
+    TEST_CHECK(host_imu_wait_for_reads(host_imu_read_count() + 180U, 4000U));
+
+    sample.acceleration_mps2.z = -9.81F;
+    host_imu_set_sample(&sample);
+    TEST_CHECK(host_imu_wait_for_reads(host_imu_read_count() + 600U, 4000U));
+
+    imu_service_motion_t motion;
+    TEST_CHECK(imu_service_get_motion(&motion) == ESP_OK);
+    TEST_CHECK(motion.flips == 1U);
+
+    TEST_CHECK(imu_service_suspend(500U) == ESP_OK);
+    TEST_CHECK(imu_service_set_wrist_wake(false) == ESP_OK);
+    TEST_CHECK(imu_service_resume(500U) == ESP_OK);
+    TEST_CHECK(!imu_service_take_motion(false));
+    TEST_CHECK(imu_service_get_motion(&motion) == ESP_OK);
+    TEST_CHECK(motion.flips == 1U);
+
+    TEST_CHECK(imu_service_stop(500U) == ESP_OK);
+    TEST_CHECK(host_freertos_wait_for_tasks(1000U));
+    TEST_CHECK(imu_service_deinit() == ESP_OK);
+    TEST_CHECK(host_freertos_active_mutex_count() == 0U);
+    TEST_CHECK(host_freertos_active_event_group_count() == 0U);
+    TEST_CHECK(host_freertos_active_task_count() == 0U);
+    return true;
+}
+
 int main(void)
 {
-    return _run_lifecycle_test() ? 0 : 1;
+    return _run_lifecycle_test() && _run_stale_flip_resume_test() ? 0 : 1;
 }
