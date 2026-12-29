@@ -45,6 +45,7 @@ static power_service_power_ops_t s_power_ops;
 static power_service_config_t s_config;
 static power_service_diagnostics_t s_diagnostics;
 static bool s_diagnostics_active;
+static bool s_magnetometer_active;
 static bool s_test_motor;
 static bool s_test_led;
 static uint32_t s_diagnostics_epoch;
@@ -206,20 +207,33 @@ static void _worker_diagnostics(bool *was_active, bool stop)
         return;
     }
     taskENTER_CRITICAL(&s_state_lock);
-    const bool active = !stop && s_diagnostics_active;
+    const bool diagnostics = s_diagnostics_active;
+    const bool active = !stop && (diagnostics || s_magnetometer_active);
     const uint32_t epoch = s_diagnostics_epoch;
-    const bool motor = s_test_motor;
-    const bool led = s_test_led;
+    const bool motor = diagnostics && s_test_motor;
+    const bool led = diagnostics && s_test_led;
+    const int64_t last_sample_us = s_diagnostics.sampled_at_us;
     s_test_motor = false;
     s_test_led = false;
     taskEXIT_CRITICAL(&s_state_lock);
+    /* A telemetry deadline or client handoff can wake us just after a field
+     * read. Leave that sample intact until the next conversion. Pulse and
+     * stop requests always reach the board immediately. */
+    const int64_t poll_us = s_config.irq_poll_interval_ms * 1000LL;
+    if (active && *was_active && !motor && !led && last_sample_us != 0 &&
+            esp_timer_get_time() - last_sample_us < poll_us * 3 / 4)
+    {
+        return;
+    }
     if (active || *was_active)
     {
         power_service_diagnostics_t sample = {0};
         s_power_ops.diagnostics(active, active && motor, active && led,
                                 sample.field_ut, sample.valid);
+        sample.sampled_at_us = active ? esp_timer_get_time() : 0;
         taskENTER_CRITICAL(&s_state_lock);
-        if (epoch == s_diagnostics_epoch)
+        /* A pause clears the cache even if a client changed during I/O. */
+        if (!active || epoch == s_diagnostics_epoch)
         {
             s_diagnostics = active ? sample : (power_service_diagnostics_t)
             {
@@ -351,25 +365,37 @@ static uint32_t _worker_wait_ms(int64_t next_sample_at_ms, bool diagnostics_acti
     return wait_ms == 0U ? 1U : wait_ms;
 }
 
-esp_err_t power_service_diagnostics_enable(bool active)
+static esp_err_t _power_sampling_request(bool *request, bool active)
 {
     TaskHandle_t worker = NULL;
     esp_err_t result = ESP_ERR_NOT_SUPPORTED;
     taskENTER_CRITICAL(&s_state_lock);
     if (s_initialized && s_power_ops.diagnostics != NULL)
     {
-        s_diagnostics_active = active;
-        ++s_diagnostics_epoch;
-        s_test_led = false;
-        s_test_motor = false;
-        memset(s_diagnostics.valid, 0, sizeof(s_diagnostics.valid));
-        if (s_state == POWER_SERVICE_STATE_RUNNING)
-        {
-            /* Pin the worker handle across notification outside the spinlock. */
-            worker = s_worker;
-            atomic_fetch_add(&s_diagnostics_notifications, 1U);
-        }
         result = ESP_OK;
+        if (*request != active)
+        {
+            *request = active;
+            ++s_diagnostics_epoch;
+            if (!s_diagnostics_active)
+            {
+                s_test_led = false;
+                s_test_motor = false;
+            }
+            if (!s_diagnostics_active && !s_magnetometer_active)
+            {
+                s_diagnostics = (power_service_diagnostics_t)
+                {
+                    0
+                };
+            }
+            if (s_state == POWER_SERVICE_STATE_RUNNING)
+            {
+                /* Pin the worker handle across notification outside the spinlock. */
+                worker = s_worker;
+                atomic_fetch_add(&s_diagnostics_notifications, 1U);
+            }
+        }
     }
     taskEXIT_CRITICAL(&s_state_lock);
     if (worker)
@@ -378,6 +404,16 @@ esp_err_t power_service_diagnostics_enable(bool active)
         atomic_fetch_sub(&s_diagnostics_notifications, 1U);
     }
     return result;
+}
+
+esp_err_t power_service_diagnostics_enable(bool active)
+{
+    return _power_sampling_request(&s_diagnostics_active, active);
+}
+
+esp_err_t power_service_magnetometer_enable(bool active)
+{
+    return _power_sampling_request(&s_magnetometer_active, active);
 }
 
 esp_err_t power_service_get_diagnostics(power_service_diagnostics_t *snapshot)
@@ -490,6 +526,7 @@ esp_err_t power_service_register_power_ops(const power_service_power_ops_t *ops)
             0
         };
         s_diagnostics_active = false;
+        s_magnetometer_active = false;
         s_test_led = false;
         s_test_motor = false;
         s_power_ops = *ops;

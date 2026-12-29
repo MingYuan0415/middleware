@@ -20,13 +20,14 @@
 注册的板级操作表可提供 `diagnostics` 回调和 `has_status_led` 标志。
 未初始化或未注册回调时，启用和读取诊断的接口返回 `ESP_ERR_NOT_SUPPORTED`。
 
-- `power_service_diagnostics_enable(active)` 切换采样状态，清除旧样本的有效标志和待处理的自检请求。切换前已开始的采样结果会被丢弃。
-- `power_service_get_diagnostics()` 从缓存复制两组磁场向量（µT）、各自的有效标志和状态灯能力，无需访问总线。
-- `power_service_test_output(false)` 请求振动，传入 `true` 请求状态灯。诊断未激活时返回 `ESP_ERR_INVALID_STATE`，激活后请求不存在的状态灯返回 `ESP_ERR_NOT_SUPPORTED`。
+- `power_service_diagnostics_enable(active)` 控制诊断页采样。`power_service_magnetometer_enable(bool)` 控制指南针采样。两者共享采样线程，重复设置同一状态不改变采样。
+- `power_service_get_diagnostics()` 从缓存复制两组磁场向量（µT）、各传感器有效标志、状态灯能力和以微秒为单位的 `sampled_at_us`，无需访问总线。
+- `power_service_test_output(false)` 请求振动，传入 `true` 请求状态灯。关闭诊断页会取消待处理的自检请求。诊断页未激活或采样暂停时返回 `ESP_ERR_INVALID_STATE`，未配备状态灯时请求状态灯返回 `ESP_ERR_NOT_SUPPORTED`。
 
-没有中断源且诊断未激活时，线程等待下一次电量采样，切换诊断状态会唤醒线程。
-暂停前先取消待处理自检、关闭输出，并清除两组读数的有效标志。暂停期间拒绝自检请求。
-恢复后仅在诊断仍启用时重新采样。
+线程会丢弃请求变更前已开始采集的读数。最后一次释放请求或暂停会使缓存失效并将 `sampled_at_us` 清零。
+没有中断源且两个请求均未激活时，线程等待下一次电量采样，运行期间请求变更会唤醒线程。
+暂停保留两个请求，并在确认暂停前关闭输出、清除两组读数。暂停期间拒绝输出请求。
+恢复后若任一请求仍保持激活则重新开始采样。
 
 ## 配置与依赖
 
@@ -42,5 +43,5 @@
 
 ## 测试边界
 
-- `tests/host` 存在，覆盖快照缓存、可用性边沿、IRQ 路径、诊断采样与自检请求。
+- `tests/host` 存在，覆盖快照缓存、可用性边沿、IRQ 路径、诊断采样与自检请求、诊断页与指南针之间的双向切换、无诊断后端的注册以及暂停与恢复。
 - 宿主不覆盖 PMU I2C、中断线与电池实际电气特性。

@@ -255,6 +255,8 @@ static void _test_unsupported_diagnostics(const power_service_config_t *config)
     power_service_diagnostics_t snapshot = {0};
     assert(power_service_get_diagnostics(NULL) == ESP_ERR_INVALID_ARG);
     assert(power_service_get_diagnostics(&snapshot) == ESP_ERR_NOT_SUPPORTED);
+    assert(power_service_magnetometer_enable(true) == ESP_ERR_NOT_SUPPORTED);
+    assert(power_service_magnetometer_enable(false) == ESP_ERR_NOT_SUPPORTED);
     assert(power_service_diagnostics_enable(true) == ESP_ERR_NOT_SUPPORTED);
     assert(power_service_diagnostics_enable(false) == ESP_ERR_NOT_SUPPORTED);
     assert(power_service_test_output(false) == ESP_ERR_INVALID_STATE);
@@ -262,6 +264,8 @@ static void _test_unsupported_diagnostics(const power_service_config_t *config)
     assert(power_service_deinit() == ESP_OK);
     assert(host_freertos_wait_for_tasks(1000U));
 
+    assert(power_service_magnetometer_enable(true) == ESP_ERR_NOT_SUPPORTED);
+    assert(power_service_magnetometer_enable(false) == ESP_ERR_NOT_SUPPORTED);
     assert(power_service_diagnostics_enable(true) == ESP_ERR_NOT_SUPPORTED);
     assert(power_service_get_diagnostics(&snapshot) == ESP_ERR_NOT_SUPPORTED);
     assert(power_service_test_output(false) == ESP_ERR_INVALID_STATE);
@@ -362,6 +366,8 @@ static void _test_diagnostics_board(const power_service_config_t *config,
                                      memory_order_acquire));
     }
 
+    assert(power_service_magnetometer_enable(true) == ESP_ERR_NOT_SUPPORTED);
+    assert(power_service_magnetometer_enable(false) == ESP_ERR_NOT_SUPPORTED);
     assert(power_service_diagnostics_enable(true) == ESP_ERR_NOT_SUPPORTED);
     assert(power_service_diagnostics_enable(false) == ESP_ERR_NOT_SUPPORTED);
     assert(power_service_get_diagnostics(&snapshot) == ESP_ERR_NOT_SUPPORTED);
@@ -486,6 +492,110 @@ static void _test_diagnostics_wakes_idle_worker(void)
     assert(host_freertos_wait_for_tasks(1000U));
 }
 
+static void _test_magnetometer_shared_owner(void)
+{
+    _reset_diagnostics_observations(false);
+    const power_service_config_t config =
+    {
+        .poll_interval_ms = 60000U,
+        .irq_poll_interval_ms = 10U,
+        .task_priority = 4U,
+    };
+    const power_service_power_ops_t ops =
+    {
+        .is_available = _power_available,
+        .get_info = _power_get_info,
+        .diagnostics = _power_diagnostics,
+        .has_status_led = true,
+    };
+    assert(power_service_register_power_ops(&ops) == ESP_OK);
+    assert(power_service_init(&config) == ESP_OK);
+
+    power_service_diagnostics_t snapshot = {0};
+    assert(power_service_get_diagnostics(&snapshot) == ESP_OK);
+    assert(!snapshot.valid[0] && !snapshot.valid[1]);
+    assert(snapshot.sampled_at_us == 0);
+
+    /* Compass alone samples without enabling motor/LED requests. */
+    assert(power_service_magnetometer_enable(true) == ESP_OK);
+    assert(power_service_magnetometer_enable(true) == ESP_OK);
+    assert(_wait_for_count(&s_diag_active_calls, 2U));
+    assert(power_service_get_diagnostics(&snapshot) == ESP_OK);
+    assert(snapshot.valid[0] || snapshot.valid[1]);
+    assert(snapshot.sampled_at_us > 0);
+    const int64_t first_sampled_at = snapshot.sampled_at_us;
+    const unsigned active_before = atomic_load_explicit(&s_diag_active_calls,
+        memory_order_acquire);
+    assert(_wait_for_count(&s_diag_active_calls, active_before + 2U));
+    assert(power_service_get_diagnostics(&snapshot) == ESP_OK);
+    assert(snapshot.sampled_at_us > first_sampled_at);
+
+    assert(power_service_test_output(false) == ESP_ERR_INVALID_STATE);
+    assert(power_service_test_output(true) == ESP_ERR_INVALID_STATE);
+    assert(atomic_load_explicit(&s_diag_motor_calls, memory_order_acquire) == 0U);
+    assert(atomic_load_explicit(&s_diag_led_calls, memory_order_acquire) == 0U);
+
+    /* Diagnostics may test outputs while both clients are present. */
+    assert(power_service_diagnostics_enable(true) == ESP_OK);
+    assert(power_service_test_output(false) == ESP_OK);
+    assert(_wait_for_count(&s_diag_motor_calls, 1U));
+    const unsigned motors_at_disable = atomic_load_explicit(
+                                           &s_diag_motor_calls, memory_order_acquire);
+    const unsigned leds_at_disable = atomic_load_explicit(
+                                         &s_diag_led_calls, memory_order_acquire);
+    const unsigned inactive_before = atomic_load_explicit(
+                                         &s_diag_inactive_calls, memory_order_acquire);
+    assert(power_service_diagnostics_enable(false) == ESP_OK);
+    assert(power_service_diagnostics_enable(false) == ESP_OK);
+    assert(power_service_test_output(false) == ESP_ERR_INVALID_STATE);
+    assert(power_service_test_output(true) == ESP_ERR_INVALID_STATE);
+
+    const unsigned mag_active_before = atomic_load_explicit(
+                                           &s_diag_active_calls, memory_order_acquire);
+    assert(_wait_for_count(&s_diag_active_calls, mag_active_before + 2U));
+    assert(power_service_get_diagnostics(&snapshot) == ESP_OK);
+    assert(snapshot.valid[0] || snapshot.valid[1]);
+    assert(snapshot.sampled_at_us > 0);
+    assert(atomic_load_explicit(&s_diag_motor_calls, memory_order_acquire) ==
+           motors_at_disable);
+    assert(atomic_load_explicit(&s_diag_led_calls, memory_order_acquire) ==
+           leds_at_disable);
+
+    assert(atomic_load(&s_diag_inactive_calls) == inactive_before);
+
+    /* Compass disable must not stop diagnostics. */
+    assert(power_service_diagnostics_enable(true) == ESP_OK);
+    assert(power_service_magnetometer_enable(false) == ESP_OK);
+    assert(power_service_test_output(false) == ESP_OK);
+    assert(_wait_for_count(&s_diag_motor_calls, motors_at_disable + 1U));
+
+    /* A suspended compass client keeps its request but loses its fix. */
+    assert(power_service_magnetometer_enable(true) == ESP_OK);
+    assert(power_service_diagnostics_enable(false) == ESP_OK);
+    assert(power_service_suspend(500U) == ESP_OK);
+    assert(power_service_get_diagnostics(&snapshot) == ESP_OK);
+    assert(!snapshot.valid[0] && !snapshot.valid[1]);
+    assert(snapshot.sampled_at_us == 0);
+    const unsigned paused_calls = atomic_load_explicit(&s_diag_calls,
+        memory_order_acquire);
+    assert(power_service_resume(500U) == ESP_OK);
+    assert(_wait_for_count(&s_diag_calls, paused_calls + 2U));
+    assert(power_service_get_diagnostics(&snapshot) == ESP_OK);
+    assert(snapshot.sampled_at_us > 0);
+
+    /* Last release stops sampling. */
+    const unsigned stops = atomic_load(&s_diag_inactive_calls);
+    assert(power_service_magnetometer_enable(false) == ESP_OK);
+    assert(power_service_get_diagnostics(&snapshot) == ESP_OK);
+    assert(!snapshot.valid[0] && !snapshot.valid[1] && snapshot.sampled_at_us == 0);
+    assert(_wait_for_count(&s_diag_inactive_calls, stops + 1U));
+
+    assert(power_service_deinit() == ESP_OK);
+    assert(host_freertos_wait_for_tasks(1000U));
+    assert(power_service_magnetometer_enable(true) == ESP_ERR_NOT_SUPPORTED);
+    assert(power_service_magnetometer_enable(false) == ESP_ERR_NOT_SUPPORTED);
+}
+
 int main(void)
 {
     const power_service_config_t config =
@@ -541,6 +651,7 @@ int main(void)
     _test_diagnostics_board(&config, true, true);
     _test_diagnostics_suspend_resume();
     _test_diagnostics_wakes_idle_worker();
+    _test_magnetometer_shared_owner();
     puts("power service IRQ regression passed");
     return 0;
 }

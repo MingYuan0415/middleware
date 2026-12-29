@@ -27,20 +27,24 @@ Boards can register a `diagnostics` callback and a `has_status_led` flag.
 Enabling and reading diagnostics return `ESP_ERR_NOT_SUPPORTED` before
 initialization or when the callback is absent.
 
-- `power_service_diagnostics_enable(active)` changes sampling state, invalidates
-  cached samples and cancels queued tests. The worker discards samples from
-  before the change.
+- `power_service_diagnostics_enable(active)` controls Diagnostics sampling.
+  `power_service_magnetometer_enable(bool)` controls compass sampling. Both
+  requests are idempotent and share worker sampling.
 - `power_service_get_diagnostics()` copies two magnetic field vectors in µT,
-  their individual validity flags and the LED capability without bus access.
+  per-sensor validity flags, the LED capability and `sampled_at_us` in
+  microseconds without bus access.
 - `power_service_test_output(false)` requests a motor pulse. Pass `true` for
-  the LED. An inactive session returns `ESP_ERR_INVALID_STATE`. An active
-  session without an LED returns `ESP_ERR_NOT_SUPPORTED` for an LED request.
+  the LED. Disabling Diagnostics cancels queued tests. Requests return
+  `ESP_ERR_INVALID_STATE` while Diagnostics is inactive or the worker is paused.
+  An active session without an LED returns `ESP_ERR_NOT_SUPPORTED` for an LED request.
 
+The worker discards samples started before a request change. The
+last release or suspension invalidates the cache and clears `sampled_at_us`.
 With no IRQ source the worker sleeps until the next telemetry sample while
-diagnostics are idle. A diagnostics change wakes it. Suspension cancels queued
-tests, turns off the outputs and invalidates both readings before acknowledging
-the pause. Output requests are rejected while paused. Resume restarts sampling
-only if diagnostics are still enabled.
+both requests are inactive. A request change wakes it while running.
+Suspension keeps both requests, turns off the outputs and clears both
+readings before acknowledging the pause. Output requests are rejected while
+paused. Resume restarts sampling if either request remains set.
 
 ## Configuration and Dependencies
 
@@ -59,6 +63,7 @@ only if diagnostics are still enabled.
 ## Test Boundary
 
 - `tests/host` exists and covers the snapshot cache, availability edges, and
-  the IRQ path, diagnostic sampling and output requests.
+  the IRQ path, diagnostic sampling and output requests, both handoffs,
+  registration without a diagnostics backend, and pause/resume.
 - The host does not cover PMU I2C, the interrupt line, or the actual battery
   electrical characteristics.

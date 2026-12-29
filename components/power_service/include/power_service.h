@@ -67,6 +67,7 @@ typedef struct power_service_diagnostics
     float field_ut[2][3]; /**< Sensor, then X/Y/Z. */
     bool valid[2];        /**< Whether this sensor returned a sample. */
     bool has_status_led;  /**< Hardware supports the LED pulse. */
+    int64_t sampled_at_us; /**< Monotonic sample time in microseconds. */
 } power_service_diagnostics_t;
 
 /**
@@ -75,6 +76,13 @@ typedef struct power_service_diagnostics
  * @return ESP_OK on success, ESP_ERR_NOT_SUPPORTED without diagnostic hardware.
  */
 esp_err_t power_service_diagnostics_enable(bool active);
+
+/**
+ * @brief Start or stop foreground magnetometer sampling.
+ * @param active True to request sampling, false to release the request.
+ * @return ESP_OK on success, ESP_ERR_NOT_SUPPORTED without diagnostic hardware.
+ */
+esp_err_t power_service_magnetometer_enable(bool active);
 
 /**
  * @brief Copy cached diagnostic samples without touching the bus.
