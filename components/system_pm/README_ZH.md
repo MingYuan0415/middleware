@@ -12,19 +12,22 @@
 - `system_pm_request_standby()`：排入一次异步待机事务。
 - `system_pm_cancel_standby()`：取消排队中的准备或重试待机恢复。
 - `system_pm_acquire_cpu_max_freq()` / `release_cpu_max_freq()`：获取或释放最高频率 PM 锁。
-- 类型：`system_pm_config_t`、`system_pm_wake_source_t`、`system_pm_wake_event_t`、`system_pm_sleep_hook_t`、`system_pm_commit_guard_t`、`system_pm_wake_reason_t`。
+- 类型：`system_pm_config_t`、`system_pm_wake_source_t`、`system_pm_wake_event_t`、`system_pm_sleep_hook_t`、`system_pm_commit_guard_t`、`system_pm_wake_reason_t`、`system_pm_wake_plan_t`。
+- `system_pm_config_t` 中的 `plan_wake`：可选回调，可收窄授权的 EXT1 GPIO 掩码并设置绝对定时器截止时间（`deadline_us`；为零则保持定时器关闭）。
+- `system_pm_wake_event_t.sleep_us`：成功睡眠经过的时间，单位为微秒。
+- worker 按触发极性为选中的 RTC 输入设置上拉或下拉，使其空闲时保持非触发电平。唤醒后先解除引脚保持并恢复数字 GPIO，再调用共享引脚的可选 `confirm` 回调检查设备锁存状态，最后恢复各外设。事件保留原始 EXT1 掩码，并标明首个确认的唤醒源。
 
 ## 配置与依赖
 
 - Kconfig：`SYSTEM_PM_STANDBY_TASK_STACK`（默认 4096）。
 - `idf_component.yml`：仅 `idf: ">=5.0"`。
-- CMake：`PRIV_REQUIRES mt_log esp_pm esp_driver_gpio esp_hw_support`。
+- CMake：`PRIV_REQUIRES mt_log esp_pm esp_driver_gpio esp_hw_support esp_timer`。
 - 运行时由 `system_pm_config_t` 提供唤醒源、必需 prepare/complete hook、可选唤醒/提交回调与任务优先级。
 
 ## 状态与并发
 
 - 单例；pinned standby worker 任务、互斥锁、临界区与事件组。
-- hook 与唤醒回调在 worker 上下文运行；唤醒回调必须只入队或通知并立即返回。
+- hook 与唤醒回调在 worker 上下文运行；唤醒回调必须只入队或通知并立即返回。可选 `plan_wake` 回调在 prepare 之后于 worker 中运行。
 - commit guard 在睡眠提交点做最终校验，commit callback 只做无阻塞记录。
 
 ## 测试边界

@@ -33,6 +33,7 @@ typedef struct system_pm_wake_source
 {
     int gpio_num;                         /**< RTC-capable GPIO number. */
     system_pm_wake_level_t active_level;  /**< Required active level. */
+    bool (*confirm)(void);               /**< Optional shared-line check on the worker before resume. */
 } system_pm_wake_source_t;
 
 /**
@@ -57,6 +58,7 @@ typedef struct system_pm_wake_event
     int gpio_num;                   /**< Matching GPIO or NONE. */
     uint32_t wakeup_causes;         /**< Raw ESP-IDF wake-cause mask. */
     uint64_t gpio_wakeup_mask;      /**< Raw EXT1 GPIO wake mask. */
+    int64_t sleep_us;               /**< Successfully slept time, excluding peripheral hooks. */
     esp_err_t prepare_result;       /**< Peripheral quiesce result. */
     esp_err_t sleep_result;         /**< Light-sleep entry result. */
     esp_err_t complete_result;      /**< Peripheral recovery result. */
@@ -103,6 +105,13 @@ typedef bool (*system_pm_commit_guard_t)(uint32_t generation, void *context);
  */
 typedef void (*system_pm_commit_callback_t)(uint32_t generation, void *context);
 
+/** @brief Per-request subset of configured pins and an optional monotonic deadline. */
+typedef struct system_pm_wake_plan
+{
+    uint64_t gpio_mask;     /**< Starts with all registered pins. The callback may remove pins. */
+    int64_t deadline_us;    /**< Absolute esp_timer time or zero to leave the timer disabled. */
+} system_pm_wake_plan_t;
+
 /**
  * @brief Complete system light-sleep configuration.
  *
@@ -114,6 +123,7 @@ typedef struct system_pm_config
     size_t wake_source_count;                    /**< Number of valid GPIOs. */
     system_pm_sleep_hook_t prepare_sleep;        /**< Required quiesce hook. */
     system_pm_sleep_hook_t complete_sleep;       /**< Required restore hook. */
+    void (*plan_wake)(system_pm_wake_plan_t *plan, void *context); /**< Optional, after prepare. */
     void *sleep_hook_context;                    /**< Shared hook context. */
     uint32_t prepare_timeout_ms;                 /**< Hook and cancel timeout. */
     system_pm_wake_callback_t wake_callback;     /**< Optional wake callback. */

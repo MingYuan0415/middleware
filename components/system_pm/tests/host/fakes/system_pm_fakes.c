@@ -1,9 +1,11 @@
 #include "system_pm_fakes.h"
 
+#include <assert.h>
 #include <string.h>
 
 #include "esp_pm.h"
 #include "esp_sleep.h"
+#include "esp_timer.h"
 #include "driver/rtc_io.h"
 
 #define SYSTEM_PM_FAKES_MAX_GPIO 49U
@@ -37,8 +39,18 @@ static unsigned s_delete_count;
 static unsigned s_sleep_count;
 static unsigned s_ext1_enable_count;
 static unsigned s_ext1_disable_count;
+static int64_t s_time_us;
+static bool s_timer_enabled;
+static unsigned s_timer_enable_count;
+static unsigned s_timer_disable_count;
+static uint64_t s_last_timer_us;
+static int s_last_disable_source;
 static bool s_rtc_gpios[SYSTEM_PM_FAKES_MAX_GPIO];
 static unsigned s_rtc_gpio_count;
+static uint64_t s_rtc_init_mask;
+static uint64_t s_rtc_pullup_mask;
+static uint64_t s_rtc_pulldown_mask;
+static uint64_t s_rtc_hold_released_mask;
 
 void system_pm_fakes_reset(void)
 {
@@ -59,7 +71,17 @@ void system_pm_fakes_reset(void)
     s_sleep_count = 0U;
     s_ext1_enable_count = 0U;
     s_ext1_disable_count = 0U;
+    s_time_us = INT64_C(1000000);
+    s_timer_enabled = false;
+    s_timer_enable_count = 0U;
+    s_timer_disable_count = 0U;
+    s_last_timer_us = 0U;
+    s_last_disable_source = -1;
     s_rtc_gpio_count = 0U;
+    s_rtc_init_mask = 0U;
+    s_rtc_pullup_mask = 0U;
+    s_rtc_pulldown_mask = 0U;
+    s_rtc_hold_released_mask = 0U;
     memset(s_rtc_gpios, 0, sizeof(s_rtc_gpios));
 }
 
@@ -144,6 +166,31 @@ unsigned system_pm_fakes_ext1_disable_count(void)
     return s_ext1_disable_count;
 }
 
+unsigned system_pm_fakes_timer_enable_count(void)
+{
+    return s_timer_enable_count;
+}
+
+unsigned system_pm_fakes_timer_disable_count(void)
+{
+    return s_timer_disable_count;
+}
+
+uint64_t system_pm_fakes_last_timer_us(void)
+{
+    return s_last_timer_us;
+}
+
+int system_pm_fakes_last_disable_source(void)
+{
+    return s_last_disable_source;
+}
+
+bool system_pm_fakes_timer_active(void)
+{
+    return s_timer_enabled;
+}
+
 unsigned system_pm_fakes_rtc_gpio_count(void)
 {
     return s_rtc_gpio_count;
@@ -168,6 +215,70 @@ bool system_pm_fakes_rtc_gpio_is_valid(int gpio_num)
 {
     return gpio_num >= 0 && (size_t)gpio_num < SYSTEM_PM_FAKES_MAX_GPIO &&
            s_rtc_gpios[gpio_num];
+}
+
+uint64_t system_pm_fakes_rtc_init_mask(void)
+{
+    return s_rtc_init_mask;
+}
+
+static uint64_t _rtc_gpio_bit(gpio_num_t gpio_num)
+{
+    assert(system_pm_fakes_rtc_gpio_is_valid(gpio_num));
+    return UINT64_C(1) << (unsigned)gpio_num;
+}
+
+esp_err_t rtc_gpio_init(gpio_num_t gpio_num)
+{
+    const uint64_t bit = _rtc_gpio_bit(gpio_num);
+
+    assert(s_last_ext1_mask & bit);
+    s_rtc_init_mask |= bit;
+    s_rtc_pullup_mask &= ~bit;
+    s_rtc_pulldown_mask &= ~bit;
+    s_rtc_hold_released_mask &= ~bit;
+    return ESP_OK;
+}
+
+esp_err_t rtc_gpio_deinit(gpio_num_t gpio_num)
+{
+    const uint64_t bit = _rtc_gpio_bit(gpio_num);
+
+    assert((s_rtc_init_mask & bit) != 0U);
+    assert((s_rtc_hold_released_mask & bit) != 0U);
+    s_rtc_init_mask &= ~bit;
+    s_rtc_hold_released_mask &= ~bit;
+    return ESP_OK;
+}
+
+esp_err_t rtc_gpio_pullup_en(gpio_num_t gpio_num)
+{
+    s_rtc_pullup_mask |= _rtc_gpio_bit(gpio_num);
+    return ESP_OK;
+}
+
+esp_err_t rtc_gpio_pullup_dis(gpio_num_t gpio_num)
+{
+    s_rtc_pullup_mask &= ~_rtc_gpio_bit(gpio_num);
+    return ESP_OK;
+}
+
+esp_err_t rtc_gpio_pulldown_en(gpio_num_t gpio_num)
+{
+    s_rtc_pulldown_mask |= _rtc_gpio_bit(gpio_num);
+    return ESP_OK;
+}
+
+esp_err_t rtc_gpio_pulldown_dis(gpio_num_t gpio_num)
+{
+    s_rtc_pulldown_mask &= ~_rtc_gpio_bit(gpio_num);
+    return ESP_OK;
+}
+
+esp_err_t rtc_gpio_hold_dis(gpio_num_t gpio_num)
+{
+    s_rtc_hold_released_mask |= _rtc_gpio_bit(gpio_num);
+    return ESP_OK;
 }
 
 esp_err_t esp_pm_lock_create(esp_pm_lock_type_t lock_type, int arg,
@@ -268,9 +379,52 @@ esp_err_t esp_sleep_disable_ext1_wakeup_io(uint64_t io_mask)
     return ESP_OK;
 }
 
+esp_err_t esp_sleep_enable_timer_wakeup(uint64_t time_in_us)
+{
+    ++s_timer_enable_count;
+    s_last_timer_us = time_in_us;
+    s_timer_enabled = true;
+    return ESP_OK;
+}
+
+esp_err_t esp_sleep_disable_wakeup_source(esp_sleep_wakeup_cause_t source)
+{
+    s_last_disable_source = (int)source;
+    if (source == ESP_SLEEP_WAKEUP_TIMER || source == ESP_SLEEP_WAKEUP_ALL)
+    {
+        ++s_timer_disable_count;
+        s_timer_enabled = false;
+    }
+    return ESP_OK;
+}
+
+int64_t esp_timer_get_time(void)
+{
+    return s_time_us;
+}
+
 esp_err_t esp_light_sleep_start(void)
 {
+    const uint64_t mask = s_last_ext1_mask;
+
+    assert(s_rtc_init_mask == mask);
+    assert((s_rtc_hold_released_mask & mask) == 0U);
+    if (s_last_ext1_mode == (int)ESP_EXT1_WAKEUP_ANY_LOW)
+    {
+        assert((s_rtc_pullup_mask & mask) == mask);
+        assert((s_rtc_pulldown_mask & mask) == 0U);
+    }
+    else
+    {
+        assert(s_last_ext1_mode == (int)ESP_EXT1_WAKEUP_ANY_HIGH);
+        assert((s_rtc_pulldown_mask & mask) == mask);
+        assert((s_rtc_pullup_mask & mask) == 0U);
+    }
     ++s_sleep_count;
+    if (s_light_sleep_result == ESP_OK)
+    {
+        s_time_us += INT64_C(300000);
+    }
     return s_light_sleep_result;
 }
 

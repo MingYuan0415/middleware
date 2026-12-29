@@ -19,13 +19,23 @@ Public header `include/system_pm.h`:
   release the maximum-frequency PM lock.
 - Types: `system_pm_config_t`, `system_pm_wake_source_t`,
   `system_pm_wake_event_t`, `system_pm_sleep_hook_t`,
-  `system_pm_commit_guard_t`, `system_pm_wake_reason_t`.
+  `system_pm_commit_guard_t`, `system_pm_wake_reason_t`,
+  `system_pm_wake_plan_t`.
+- `plan_wake` in `system_pm_config_t`: optional callback that may narrow the
+  authorized EXT1 GPIO mask and set an absolute timer deadline (`deadline_us`;
+  zero leaves the timer disabled).
+- `system_pm_wake_event_t.sleep_us`: elapsed successful sleep time in
+  microseconds.
+- The worker biases selected RTC inputs to the inactive level. It releases
+  the pad holds and restores digital GPIO routing before checking a shared
+  line's optional `confirm` hook and resuming participants. The event retains
+  the raw EXT1 mask and identifies the first confirmed source.
 
 ## Configuration and Dependencies
 
 - Kconfig: `SYSTEM_PM_STANDBY_TASK_STACK` (default 4096).
 - `idf_component.yml`: only `idf: ">=5.0"`.
-- CMake: `PRIV_REQUIRES mt_log esp_pm esp_driver_gpio esp_hw_support`.
+- CMake: `PRIV_REQUIRES mt_log esp_pm esp_driver_gpio esp_hw_support esp_timer`.
 - At runtime `system_pm_config_t` provides the wake source, the required
   prepare/complete hooks, the optional wake/commit callbacks, and the task
   priority.
@@ -35,7 +45,8 @@ Public header `include/system_pm.h`:
 - Singleton; a pinned standby worker task, a mutex, a critical section, and an
   event group.
 - Hooks and wake callbacks run in the worker context; a wake callback must only
-  enqueue or notify and return immediately.
+  enqueue or notify and return immediately. The optional `plan_wake` callback
+  runs in the worker after prepare.
 - The commit guard performs the final validation at the sleep commit point; the
   commit callback only records without blocking.
 

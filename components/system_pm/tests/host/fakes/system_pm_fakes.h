@@ -44,9 +44,21 @@ int system_pm_fakes_last_ext1_mode(void);
 unsigned system_pm_fakes_ext1_enable_count(void);
 /** @brief Count EXT1 disable calls. */
 unsigned system_pm_fakes_ext1_disable_count(void);
+/** @brief Count timer wakeup enables. */
+unsigned system_pm_fakes_timer_enable_count(void);
+/** @brief Count timer wakeup disables. */
+unsigned system_pm_fakes_timer_disable_count(void);
+/** @brief Read the interval of the most recent timer wakeup enable. */
+uint64_t system_pm_fakes_last_timer_us(void);
+/** @brief Read the source of the most recent wakeup-source disable. */
+int system_pm_fakes_last_disable_source(void);
+/** @brief Report whether the timer wakeup source is still enabled. */
+bool system_pm_fakes_timer_active(void);
 /** @brief Count GPIO wake GPIOs the RTC layer accepts. */
 unsigned system_pm_fakes_rtc_gpio_count(void);
 /** @brief Report every GPIO the RTC layer accepts. */
 void system_pm_fakes_set_rtc_gpios(const int *gpios, size_t count);
+/** @brief Read the GPIO mask currently initialized in the RTC domain. */
+uint64_t system_pm_fakes_rtc_init_mask(void);
 
 #endif /* __SYSTEM_PM_HOST_FAKES_H__ */

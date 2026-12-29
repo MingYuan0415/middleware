@@ -21,6 +21,7 @@ static atomic_uint s_complete_calls;
 static atomic_uint s_commit_calls;
 static atomic_uint s_guard_calls;
 static atomic_uint s_wake_calls;
+static atomic_uint s_plan_calls;
 static atomic_uint s_guard_generation;
 static atomic_uint s_commit_generation;
 static atomic_uint s_wake_generation;
@@ -30,9 +31,12 @@ static atomic_int s_wake_gpio;
 static atomic_uint s_wake_prepare_result;
 static atomic_uint s_wake_complete_result;
 static atomic_uint s_wake_sleep_result;
+static atomic_llong s_wake_sleep_us;
 static esp_err_t s_prepare_result;
 static esp_err_t s_complete_result;
 static bool s_guard_result;
+static uint64_t s_plan_mask;
+static int64_t s_plan_deadline;
 
 static void _reset_counters(void)
 {
@@ -41,6 +45,7 @@ static void _reset_counters(void)
     atomic_store(&s_commit_calls, 0U);
     atomic_store(&s_guard_calls, 0U);
     atomic_store(&s_wake_calls, 0U);
+    atomic_store(&s_plan_calls, 0U);
     atomic_store(&s_guard_generation, 0U);
     atomic_store(&s_commit_generation, 0U);
     atomic_store(&s_wake_generation, 0U);
@@ -50,9 +55,13 @@ static void _reset_counters(void)
     atomic_store(&s_wake_prepare_result, 0xFFFFFFFFU);
     atomic_store(&s_wake_complete_result, 0xFFFFFFFFU);
     atomic_store(&s_wake_sleep_result, 0xFFFFFFFFU);
+    atomic_store(&s_wake_sleep_us, -1LL);
     s_prepare_result = ESP_OK;
     s_complete_result = ESP_OK;
     s_guard_result = true;
+    s_plan_mask = (UINT64_C(1) << TEST_WAKE_GPIO) |
+                  (UINT64_C(1) << TEST_WAKE_GPIO_SECOND);
+    s_plan_deadline = 0;
     system_pm_fakes_reset();
 }
 
@@ -72,12 +81,25 @@ static esp_err_t _complete(uint32_t timeout_ms, void *context)
 {
     assert(timeout_ms > 0U);
     assert(context == (void *)&s_prepare_calls);
+    assert(system_pm_fakes_rtc_init_mask() == 0U);
     atomic_fetch_add(&s_complete_calls, 1U);
     while (atomic_load(&s_hold_complete))
     {
         vTaskDelay(1U);
     }
     return s_complete_result;
+}
+
+static void _plan_wake(system_pm_wake_plan_t *plan, void *context)
+{
+    assert(plan != NULL);
+    assert(context == (void *)&s_prepare_calls);
+    assert(atomic_load(&s_prepare_calls) > 0U);
+    atomic_fetch_add(&s_plan_calls, 1U);
+    assert(plan->gpio_mask == ((UINT64_C(1) << TEST_WAKE_GPIO) |
+                               (UINT64_C(1) << TEST_WAKE_GPIO_SECOND)));
+    plan->gpio_mask = s_plan_mask;
+    plan->deadline_us = s_plan_deadline;
 }
 
 static bool _guard(uint32_t generation, void *context)
@@ -105,6 +127,7 @@ static void _wake(const system_pm_wake_event_t *event, void *context)
     atomic_store(&s_wake_prepare_result, (unsigned)event->prepare_result);
     atomic_store(&s_wake_complete_result, (unsigned)event->complete_result);
     atomic_store(&s_wake_sleep_result, (unsigned)event->sleep_result);
+    atomic_store(&s_wake_sleep_us, (long long)event->sleep_us);
     atomic_store(&s_wake_generation, s_commit_generation);
     /* Publish the complete event and the worker's sleep/EXT1 observations. */
     atomic_fetch_add_explicit(&s_wake_calls, 1U, memory_order_release);
@@ -339,13 +362,21 @@ static void _test_high_level_wake_sources(void)
     _deinit_and_wait();
 }
 
+static bool _unrelated_interrupt(void)
+{
+    assert(system_pm_fakes_rtc_init_mask() == 0U);
+    assert(atomic_load(&s_prepare_calls) == atomic_load(&s_complete_calls) + 1U);
+    return false;
+}
+
 static void _test_wake_reason_classification(void)
 {
     const int rtc_gpios[] = {TEST_WAKE_GPIO, TEST_WAKE_GPIO_SECOND};
 
     _reset_counters();
     system_pm_fakes_set_rtc_gpios(rtc_gpios, 2U);
-    const system_pm_config_t config = _config();
+    system_pm_config_t config = _config();
+    config.wake_sources[0].confirm = _unrelated_interrupt;
 
     assert(system_pm_init(&config) == ESP_OK);
 
@@ -371,6 +402,18 @@ static void _test_wake_reason_classification(void)
     assert(_wait_for_count(&s_wake_calls, 4U));
     assert(atomic_load(&s_wake_reason) == SYSTEM_PM_WAKE_REASON_GPIO);
     assert(atomic_load(&s_wake_source_index) == SYSTEM_PM_WAKE_SOURCE_NONE);
+
+    const uint64_t shared = UINT64_C(1) << TEST_WAKE_GPIO;
+    system_pm_fakes_set_wakeup(BIT(ESP_SLEEP_WAKEUP_EXT1), shared);
+    assert(system_pm_request_standby() == ESP_OK);
+    assert(_wait_for_count(&s_wake_calls, 5U));
+    assert(atomic_load(&s_wake_source_index) == SYSTEM_PM_WAKE_SOURCE_NONE);
+
+    system_pm_fakes_set_wakeup(BIT(ESP_SLEEP_WAKEUP_EXT1),
+                               shared | (UINT64_C(1) << TEST_WAKE_GPIO_SECOND));
+    assert(system_pm_request_standby() == ESP_OK);
+    assert(_wait_for_count(&s_wake_calls, 6U));
+    assert(atomic_load(&s_wake_gpio) == TEST_WAKE_GPIO_SECOND);
 
     _deinit_and_wait();
 }
@@ -547,6 +590,85 @@ static void _test_worker_stop_tail(void)
     }
 }
 
+static void _test_wake_plan_timer_and_reduced_mask(void)
+{
+    const int rtc_gpios[] = {TEST_WAKE_GPIO, TEST_WAKE_GPIO_SECOND};
+
+    _reset_counters();
+    system_pm_fakes_set_rtc_gpios(rtc_gpios, 2U);
+    system_pm_fakes_set_wakeup(BIT(ESP_SLEEP_WAKEUP_TIMER), 0U);
+    s_plan_mask = UINT64_C(1) << TEST_WAKE_GPIO;
+    s_plan_deadline = INT64_C(1750000);
+    system_pm_config_t config = _config();
+
+    config.plan_wake = _plan_wake;
+    assert(system_pm_init(&config) == ESP_OK);
+    assert(system_pm_request_standby() == ESP_OK);
+    assert(_wait_for_count(&s_wake_calls, 1U));
+    assert(atomic_load(&s_plan_calls) == 1U);
+    assert(system_pm_fakes_last_ext1_mask() ==
+           (UINT64_C(1) << TEST_WAKE_GPIO));
+    assert(system_pm_fakes_ext1_disable_count() == 1U);
+    assert(system_pm_fakes_timer_enable_count() == 1U);
+    assert(system_pm_fakes_last_timer_us() == 750000U);
+    assert(system_pm_fakes_timer_disable_count() == 1U);
+    assert(system_pm_fakes_last_disable_source() ==
+           (int)ESP_SLEEP_WAKEUP_TIMER);
+    assert(!system_pm_fakes_timer_active());
+    assert(atomic_load(&s_wake_reason) == SYSTEM_PM_WAKE_REASON_TIMER);
+    assert(atomic_load(&s_wake_source_index) == SYSTEM_PM_WAKE_SOURCE_NONE);
+    assert(atomic_load(&s_wake_sleep_us) == 300000LL);
+    _deinit_and_wait();
+}
+
+static void _test_wake_plan_aborted_commit_cleanup(void)
+{
+    const int rtc_gpios[] = {TEST_WAKE_GPIO, TEST_WAKE_GPIO_SECOND};
+
+    _reset_counters();
+    system_pm_fakes_set_rtc_gpios(rtc_gpios, 2U);
+    system_pm_fakes_set_wakeup(BIT(ESP_SLEEP_WAKEUP_EXT1),
+                               UINT64_C(1) << TEST_WAKE_GPIO_SECOND);
+    s_plan_mask = UINT64_C(1) << TEST_WAKE_GPIO;
+    s_plan_deadline = INT64_C(1750000);
+    s_guard_result = false;
+    system_pm_config_t config = _config();
+
+    config.plan_wake = _plan_wake;
+    assert(system_pm_init(&config) == ESP_OK);
+    assert(system_pm_request_standby() == ESP_OK);
+    assert(_wait_for_count(&s_wake_calls, 1U));
+    assert(atomic_load(&s_guard_calls) == 1U);
+    assert(atomic_load(&s_commit_calls) == 0U);
+    assert(system_pm_fakes_sleep_count() == 0U);
+    assert(system_pm_fakes_ext1_enable_count() == 1U);
+    assert(system_pm_fakes_ext1_disable_count() == 1U);
+    assert(system_pm_fakes_timer_enable_count() == 1U);
+    assert(system_pm_fakes_last_timer_us() == 750000U);
+    assert(system_pm_fakes_timer_disable_count() == 1U);
+    assert(!system_pm_fakes_timer_active());
+
+    /* An ordinary standby keeps the full mask and arms no timer. */
+    s_guard_result = true;
+    s_plan_mask = (UINT64_C(1) << TEST_WAKE_GPIO) |
+                  (UINT64_C(1) << TEST_WAKE_GPIO_SECOND);
+    s_plan_deadline = 0;
+    assert(system_pm_request_standby() == ESP_OK);
+    assert(_wait_for_count(&s_wake_calls, 2U));
+    assert(atomic_load(&s_plan_calls) == 2U);
+    assert(system_pm_fakes_sleep_count() == 1U);
+    assert(system_pm_fakes_timer_enable_count() == 1U);
+    assert(system_pm_fakes_timer_disable_count() == 1U);
+    assert(!system_pm_fakes_timer_active());
+    assert(system_pm_fakes_last_ext1_mask() ==
+           ((UINT64_C(1) << TEST_WAKE_GPIO) |
+            (UINT64_C(1) << TEST_WAKE_GPIO_SECOND)));
+    assert(atomic_load(&s_wake_reason) == SYSTEM_PM_WAKE_REASON_GPIO);
+    assert(atomic_load(&s_wake_source_index) == 1);
+    assert(atomic_load(&s_wake_sleep_us) == 300000LL);
+    _deinit_and_wait();
+}
+
 int main(void)
 {
     _deinit_and_wait();
@@ -561,6 +683,8 @@ int main(void)
     _test_cpu_lock_refcount();
     _test_deinit_rejects_committed_sleep();
     _test_worker_stop_tail();
+    _test_wake_plan_timer_and_reduced_mask();
+    _test_wake_plan_aborted_commit_cleanup();
     _deinit_and_wait();
     printf("system_pm host tests passed\n");
     return 0;

@@ -26,6 +26,8 @@ typedef enum
 esp_err_t esp_sleep_enable_ext1_wakeup_io(uint64_t io_mask,
         esp_sleep_ext1_wakeup_mode_t level_mode);
 esp_err_t esp_sleep_disable_ext1_wakeup_io(uint64_t io_mask);
+esp_err_t esp_sleep_enable_timer_wakeup(uint64_t time_in_us);
+esp_err_t esp_sleep_disable_wakeup_source(esp_sleep_wakeup_cause_t source);
 esp_err_t esp_light_sleep_start(void);
 uint32_t esp_sleep_get_wakeup_causes(void);
 uint64_t esp_sleep_get_ext1_wakeup_status(void);
