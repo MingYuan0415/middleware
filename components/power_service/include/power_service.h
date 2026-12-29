@@ -21,6 +21,8 @@ typedef struct power_info
     bool is_charging;            /**< Whether charging is active. */
     bool is_discharging;         /**< Battery discharge confirmed by hardware. */
     bool is_vbus_connected;      /**< Whether an external VBUS is present. */
+    int16_t battery_current_ma;  /**< Signed cell current, positive into the battery. */
+    bool battery_current_valid;  /**< True for a measured current, including zero. */
 } power_info_t;
 
 /**
@@ -31,6 +33,7 @@ typedef struct power_service_snapshot
     power_info_t info;      /**< Most recent successful power sample. */
     int64_t sampled_at_ms;  /**< Monotonic sample time in milliseconds. */
     bool valid;             /**< Whether info contains a current sample. */
+    uint32_t battery_power_mw; /**< Cell power magnitude when valid and current is known. */
 } power_service_snapshot_t;
 
 /** @brief One consumed AXP2101 interrupt-status observation. */

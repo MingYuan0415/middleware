@@ -15,8 +15,10 @@ Public header `include/power_service.h`:
 - `power_service_init()` / `deinit()`: starts or stops the sampling worker.
 - `power_service_suspend()` / `resume()`: suspends or resumes sampling around
   standby.
-- `power_service_get_snapshot()`: copies the cached snapshot (including
-  validity).
+- `power_service_get_snapshot()` copies the cached sample. When the sample and
+  `battery_current_valid` are both valid, `battery_current_ma` is positive into
+  the cell and `battery_power_mw` is the rounded magnitude of cell power.
+  A measured zero current is valid.
 - `power_service_get_info()`: copies the most recent valid power information.
 - Publishes the SNAPSHOT_UPDATE, AVAILABILITY_CHANGED, and IRQ subtypes of
   `POWER_SERVICE_MSG`.
@@ -29,7 +31,8 @@ initialization or when the callback is absent.
 
 - `power_service_diagnostics_enable(active)` controls Diagnostics sampling.
   `power_service_magnetometer_enable(bool)` controls compass sampling. Both
-  requests are idempotent and share worker sampling.
+  requests are idempotent and share worker sampling. Diagnostics limits the
+  battery sample interval to one second while visible.
 - `power_service_get_diagnostics()` copies two magnetic field vectors in µT,
   per-sensor validity flags, the LED capability and `sampled_at_us` in
   microseconds without bus access.

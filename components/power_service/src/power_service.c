@@ -29,6 +29,7 @@ EVENT_BUS_DEFINE_ID(POWER_SERVICE_MSG);
 #define POWER_SERVICE_EVENT_STOPPED BIT2
 #define POWER_SERVICE_FAILURE_LOG_INTERVAL 12U
 #define POWER_SERVICE_IRQ_FAILURE_LOG_INTERVAL 120U
+#define POWER_SERVICE_DIAGNOSTIC_SAMPLE_MS 1000U
 
 typedef enum
 {
@@ -148,7 +149,6 @@ static bool _sample_hardware(power_info_t *info)
     bool sample_valid = false;
     if (_hardware_available())
     {
-        memset(info, 0, sizeof(*info));
         sample_valid = s_power_ops.get_info(info) == ESP_OK;
     }
     return sample_valid;
@@ -175,6 +175,10 @@ static void _update_snapshot(bool sample_valid, const power_info_t *info)
     {
         next.info = *info;
         next.sampled_at_ms = sample_time;
+        const int32_t current = info->battery_current_ma;
+        const uint32_t magnitude = (uint32_t)(current < 0 ? -current : current);
+        next.battery_power_mw = info->battery_current_valid ?
+                                (info->battery_voltage_mv * magnitude + 500U) / 1000U : 0;
     }
     next.valid = sample_valid;
     const bool availability_changed = next.valid != s_snapshot.valid;
@@ -282,7 +286,7 @@ static bool _worker_pause(uint32_t commands, bool *diagnostics_active)
 
 static void _worker_sample(uint32_t *consecutive_failures)
 {
-    power_info_t info;
+    power_info_t info = {0};
     const bool sample_valid = _sample_hardware(&info);
     _update_snapshot(sample_valid, &info);
 
@@ -471,20 +475,25 @@ static void _power_worker(void *context)
     {
         uint32_t consecutive_failures = 0U;
         uint32_t consecutive_irq_failures = 0U;
-        int64_t next_sample_at_ms = 0;
+        int64_t last_sample_ms = -1;
         for (;;)
         {
+            taskENTER_CRITICAL(&s_state_lock);
+            const uint32_t period_ms = s_diagnostics_active &&
+                                       s_config.poll_interval_ms > POWER_SERVICE_DIAGNOSTIC_SAMPLE_MS ?
+                                       POWER_SERVICE_DIAGNOSTIC_SAMPLE_MS : s_config.poll_interval_ms;
+            taskEXIT_CRITICAL(&s_state_lock);
             const int64_t now_ms = esp_timer_get_time() / 1000LL;
-            if (now_ms >= next_sample_at_ms)
+            if (last_sample_ms < 0 || now_ms - last_sample_ms >= period_ms)
             {
                 _worker_sample(&consecutive_failures);
-                next_sample_at_ms = esp_timer_get_time() / 1000LL +
-                                    s_config.poll_interval_ms;
+                last_sample_ms = esp_timer_get_time() / 1000LL;
             }
             _worker_poll_irq(&consecutive_irq_failures);
             _worker_diagnostics(&diagnostics_active, false);
 
             commands = 0;
+            const int64_t next_sample_at_ms = last_sample_ms + period_ms;
             xTaskNotifyWait(0, UINT32_MAX, &commands,
                             _timeout_to_ticks(_worker_wait_ms(next_sample_at_ms, diagnostics_active)));
             if ((commands & POWER_SERVICE_CMD_STOP) != 0 ||

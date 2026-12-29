@@ -11,7 +11,7 @@
 - `power_service_register_power_ops()`：初始化前注册板级操作表（`get_info` 必需，可用性与 IRQ 轮询可选）。
 - `power_service_init()` / `deinit()`：启动或停止采样 worker。
 - `power_service_suspend()` / `resume()`：待机前后暂停或恢复采样。
-- `power_service_get_snapshot()`：复制缓存快照（含有效性）。
+- `power_service_get_snapshot()` 复制缓存快照。快照和 `battery_current_valid` 均有效时，`battery_current_ma` 以流入电芯为正，`battery_power_mw` 为四舍五入后的电芯功率绝对值。实测零电流也有效。
 - `power_service_get_info()`：复制最近一次有效电力信息。
 - 发布 `POWER_SERVICE_MSG` 的 SNAPSHOT_UPDATE、AVAILABILITY_CHANGED、IRQ 子类型。
 
@@ -20,7 +20,7 @@
 注册的板级操作表可提供 `diagnostics` 回调和 `has_status_led` 标志。
 未初始化或未注册回调时，启用和读取诊断的接口返回 `ESP_ERR_NOT_SUPPORTED`。
 
-- `power_service_diagnostics_enable(active)` 控制诊断页采样。`power_service_magnetometer_enable(bool)` 控制指南针采样。两者共享采样线程，重复设置同一状态不改变采样。
+- `power_service_diagnostics_enable(active)` 控制诊断页采样。`power_service_magnetometer_enable(bool)` 控制指南针采样。两者共享采样线程，重复设置同一状态不改变采样。诊断页可见时，电量采样间隔最长为一秒。
 - `power_service_get_diagnostics()` 从缓存复制两组磁场向量（µT）、各传感器有效标志、状态灯能力和以微秒为单位的 `sampled_at_us`，无需访问总线。
 - `power_service_test_output(false)` 请求振动，传入 `true` 请求状态灯。关闭诊断页会取消待处理的自检请求。诊断页未激活或采样暂停时返回 `ESP_ERR_INVALID_STATE`，未配备状态灯时请求状态灯返回 `ESP_ERR_NOT_SUPPORTED`。
 

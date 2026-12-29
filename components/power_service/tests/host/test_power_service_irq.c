@@ -96,9 +96,13 @@ static bool _power_available(void)
 static esp_err_t _power_get_info(power_info_t *info)
 {
     assert(info != NULL);
+    static const int16_t currents[] = {52, -125};
+    const unsigned sample = atomic_load(&s_sample_calls);
     *info = (power_info_t)
     {
         .battery_voltage_mv = 4012U,
+        .battery_current_ma = sample < 2U ? currents[sample] : 0,
+        .battery_current_valid = true,
         .battery_percent = 73,
         .is_charging = true,
         .is_vbus_connected = true,
@@ -627,6 +631,10 @@ int main(void)
            2U);
     assert(s_irq_event.status == TEST_IRQ_STATUS);
     assert(s_irq_event.observed_at_ms > 0);
+    power_service_snapshot_t sample;
+    assert(power_service_get_snapshot(&sample) == ESP_OK && sample.valid);
+    assert(sample.info.battery_current_valid && sample.info.battery_current_ma == 52);
+    assert(sample.battery_power_mw == 209U);
 
     assert(_wait_for_count(&s_sample_calls, 2U));
     assert(atomic_load_explicit(&s_irq_poll_calls, memory_order_acquire) > 3U);
@@ -634,6 +642,8 @@ int main(void)
     assert(power_service_suspend(500U) == ESP_OK);
     const unsigned paused_samples = atomic_load_explicit(
                                         &s_sample_calls, memory_order_acquire);
+    assert(power_service_get_snapshot(&sample) == ESP_OK && sample.valid);
+    assert(sample.info.battery_current_ma == -125 && sample.battery_power_mw == 502U);
     const unsigned paused_polls = atomic_load_explicit(
                                       &s_irq_poll_calls, memory_order_acquire);
     _sleep_ms(30U);
@@ -643,7 +653,13 @@ int main(void)
            paused_polls);
 
     assert(power_service_resume(500U) == ESP_OK);
+    assert(_wait_for_count(&s_sample_calls, paused_samples + 1U));
     assert(_wait_for_count(&s_irq_poll_calls, paused_polls + 1U));
+    assert(power_service_suspend(500U) == ESP_OK);
+    assert(power_service_get_snapshot(&sample) == ESP_OK && sample.valid);
+    assert(sample.info.battery_current_valid && sample.info.battery_current_ma == 0);
+    assert(sample.battery_power_mw == 0U);
+    assert(power_service_resume(500U) == ESP_OK);
     assert(power_service_deinit() == ESP_OK);
     assert(host_freertos_wait_for_tasks(1000U));
     _test_unsupported_diagnostics(&config);
