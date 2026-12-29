@@ -13,6 +13,9 @@
 - `power_service_suspend()` / `resume()`：待机前后暂停或恢复采样。
 - `power_service_get_snapshot()` 复制缓存快照。快照和 `battery_current_valid` 均有效时，`battery_current_ma` 以流入电芯为正，`battery_power_mw` 为四舍五入后的电芯功率绝对值。实测零电流也有效。
 - `power_service_get_info()`：复制最近一次有效电力信息。
+- `power_service_set_display_mode(mode)` / `power_service_record_wake(reason, sleep_us)`：跟踪显示状态变化，息屏时抑制前台磁力计采样，将实测休眠时间计入待机，并记录唤醒来源（含失败）。
+- `power_service_get_stats()`：复制服务生命周期内的内存统计（含当前进行中的显示区间）：各模式时长、有效采样数与有符号电流均值（仅实测采样）、最近唤醒原因及唤醒次数。
+- `power_service_haptic_request(effect, strength)` / `power_service_haptic_busy()`：无需等待硬件即可排队可选马达反馈，并报告马达输出及其稳定间隔。强度为 1–3，取消时忽略；告警在待机后保留；不支持的硬件、无效参数或交互反馈暂停时返回错误。
 - 发布 `POWER_SERVICE_MSG` 的 SNAPSHOT_UPDATE、AVAILABILITY_CHANGED、IRQ 子类型。
 
 ## 可选诊断后端
@@ -22,7 +25,7 @@
 
 - `power_service_diagnostics_enable(active)` 控制诊断页采样。`power_service_magnetometer_enable(bool)` 控制指南针采样。两者共享采样线程，重复设置同一状态不改变采样。诊断页可见时，电量采样间隔最长为一秒。
 - `power_service_get_diagnostics()` 从缓存复制两组磁场向量（µT）、各传感器有效标志、状态灯能力和以微秒为单位的 `sampled_at_us`，无需访问总线。
-- `power_service_test_output(false)` 请求振动，传入 `true` 请求状态灯。关闭诊断页会取消待处理的自检请求。诊断页未激活或采样暂停时返回 `ESP_ERR_INVALID_STATE`，未配备状态灯时请求状态灯返回 `ESP_ERR_NOT_SUPPORTED`。
+- `power_service_test_output(false)` 请求一次独立的限时执行器自检（马达）；传入 `true` 请求状态灯。关闭诊断页会取消待处理的自检请求。诊断页未激活或采样暂停时返回 `ESP_ERR_INVALID_STATE`，未配备所请求的执行器时返回 `ESP_ERR_NOT_SUPPORTED`。
 
 线程会丢弃请求变更前已开始采集的读数。最后一次释放请求或暂停会使缓存失效并将 `sampled_at_us` 清零。
 没有中断源且两个请求均未激活时，线程等待下一次电量采样，运行期间请求变更会唤醒线程。
@@ -40,6 +43,7 @@
 
 - 单例；pinned worker 任务、互斥锁、临界区与事件组。
 - 快照读取不访问 PMU；IRQ 边沿以非合并事件发布。
+- 马达反馈与输出自检排队到 worker，不等待硬件完成。
 
 ## 测试边界
 

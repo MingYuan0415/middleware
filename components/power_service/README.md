@@ -20,6 +20,19 @@ Public header `include/power_service.h`:
   the cell and `battery_power_mw` is the rounded magnitude of cell power.
   A measured zero current is valid.
 - `power_service_get_info()`: copies the most recent valid power information.
+- `power_service_set_display_mode(mode)` / `power_service_record_wake(reason,
+  sleep_us)`: tracks display transitions, suppresses foreground magnetometer
+  work while the screen is off, attributes measured sleep time to standby, and
+  records wake sources including failures.
+- `power_service_get_stats()`: copies in-memory statistics for the service
+  lifetime, including the ongoing display interval: per-mode duration,
+  valid-sample count and signed current average (measured samples only), last
+  wake reason, and wake counts.
+- `power_service_haptic_request(effect, strength)` /
+  `power_service_haptic_busy()`: queues optional motor feedback without waiting
+  for hardware and reports motor output plus its settling interval. Strength is
+  1–3 and ignored for cancellation; alerts survive standby; unsupported
+  hardware, invalid parameters, or paused interaction feedback return an error.
 - Publishes the SNAPSHOT_UPDATE, AVAILABILITY_CHANGED, and IRQ subtypes of
   `POWER_SERVICE_MSG`.
 
@@ -36,10 +49,11 @@ initialization or when the callback is absent.
 - `power_service_get_diagnostics()` copies two magnetic field vectors in µT,
   per-sensor validity flags, the LED capability and `sampled_at_us` in
   microseconds without bus access.
-- `power_service_test_output(false)` requests a motor pulse. Pass `true` for
-  the LED. Disabling Diagnostics cancels queued tests. Requests return
-  `ESP_ERR_INVALID_STATE` while Diagnostics is inactive or the worker is paused.
-  An active session without an LED returns `ESP_ERR_NOT_SUPPORTED` for an LED request.
+- `power_service_test_output(false)` requests an independent bounded actuator
+  self-test with the motor; pass `true` for the LED. Disabling Diagnostics
+  cancels queued tests. Requests return `ESP_ERR_INVALID_STATE` while
+  Diagnostics is inactive or the worker is paused. An active session without
+  the requested actuator returns `ESP_ERR_NOT_SUPPORTED`.
 
 The worker discards samples started before a request change. The
 last release or suspension invalidates the cache and clears `sampled_at_us`.
@@ -62,6 +76,8 @@ paused. Resume restarts sampling if either request remains set.
 - Singleton; pinned worker task, mutex, critical section, and event group.
 - Snapshot reads never access the PMU; IRQ edges are published as
   non-coalesced events.
+- Haptic effects and output self-tests are queued to the worker without waiting
+  for hardware.
 
 ## Test Boundary
 

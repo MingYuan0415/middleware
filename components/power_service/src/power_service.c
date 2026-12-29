@@ -23,13 +23,16 @@ EVENT_BUS_DEFINE_ID(POWER_SERVICE_MSG);
 #define POWER_SERVICE_CMD_PAUSE  BIT1
 #define POWER_SERVICE_CMD_RESUME BIT2
 #define POWER_SERVICE_CMD_STOP   BIT3
-#define POWER_SERVICE_CMD_DIAGNOSTICS (1U << 4)
+#define POWER_SERVICE_CMD_UPDATE (1U << 4)
 #define POWER_SERVICE_EVENT_RUNNING BIT0
 #define POWER_SERVICE_EVENT_PAUSED  BIT1
 #define POWER_SERVICE_EVENT_STOPPED BIT2
 #define POWER_SERVICE_FAILURE_LOG_INTERVAL 12U
 #define POWER_SERVICE_IRQ_FAILURE_LOG_INTERVAL 120U
 #define POWER_SERVICE_DIAGNOSTIC_SAMPLE_MS 1000U
+#define HAPTIC_ALERT_REPEAT_MS 175
+#define HAPTIC_SETTLE_MS 200
+#define HAPTIC_TEST_MS 180
 
 typedef enum
 {
@@ -42,6 +45,17 @@ typedef enum
     POWER_SERVICE_STATE_STOPPING,
 } power_service_state_t;
 
+typedef struct
+{
+    power_haptic_t effect;
+    uint8_t strength;
+    bool pending;
+    int64_t repeat_ms;
+    int64_t end_ms;
+    int64_t test_end_ms;
+} power_haptic_state_t;
+
+static power_haptic_state_t s_haptic;
 static power_service_power_ops_t s_power_ops;
 static power_service_config_t s_config;
 static power_service_diagnostics_t s_diagnostics;
@@ -50,7 +64,7 @@ static bool s_magnetometer_active;
 static bool s_test_motor;
 static bool s_test_led;
 static uint32_t s_diagnostics_epoch;
-static atomic_uint s_diagnostics_notifications;
+static atomic_uint s_worker_notifications;
 static bool s_power_ops_registered;
 static bool s_initialized;
 static TaskHandle_t s_worker;
@@ -58,6 +72,10 @@ static EventGroupHandle_t s_worker_events;
 static SemaphoreHandle_t s_control_mutex;
 static power_service_state_t s_state = POWER_SERVICE_STATE_STOPPED;
 static power_service_snapshot_t s_snapshot;
+static power_service_stats_t s_stats;
+static int64_t s_current_sum[POWER_MODE_COUNT];
+static int64_t s_mode_since_ms;
+static power_mode_t s_mode;
 static power_service_irq_event_t s_pending_irq_event;
 static bool s_irq_event_pending;
 static atomic_bool s_worker_event_tail_complete = true;
@@ -164,7 +182,7 @@ static esp_err_t _poll_hardware_irq(uint32_t *status)
     return s_power_ops.poll_irq(status);
 }
 
-static void _update_snapshot(bool sample_valid, const power_info_t *info)
+static void _update_snapshot(bool sample_valid, const power_info_t *info, power_mode_t mode)
 {
     power_service_snapshot_t next;
     const int64_t sample_time = sample_valid ? esp_timer_get_time() / 1000LL : 0;
@@ -185,6 +203,16 @@ static void _update_snapshot(bool sample_valid, const power_info_t *info)
     s_snapshot = next;
     taskEXIT_CRITICAL(&s_snapshot_lock);
 
+    if (sample_valid && info->battery_current_valid)
+    {
+        taskENTER_CRITICAL(&s_state_lock);
+        if (mode == s_mode)
+        {
+            ++s_stats.modes[mode].samples;
+            s_current_sum[mode] += info->battery_current_ma;
+        }
+        taskEXIT_CRITICAL(&s_state_lock);
+    }
     if (availability_changed)
     {
         _publish_snapshot(POWER_SERVICE_MSG_SUB_TYPE_AVAILABILITY_CHANGED,
@@ -204,6 +232,199 @@ static void _set_worker_state(power_service_state_t state)
     taskEXIT_CRITICAL(&s_state_lock);
 }
 
+/* Pin the worker across the notification outside the spinlock. */
+static TaskHandle_t _pin_worker_locked(void)
+{
+    if (s_state != POWER_SERVICE_STATE_RUNNING)
+    {
+        return NULL;
+    }
+    atomic_fetch_add(&s_worker_notifications, 1U);
+    return s_worker;
+}
+
+static void _notify_update(TaskHandle_t worker)
+{
+    if (worker)
+    {
+        xTaskNotify(worker, POWER_SERVICE_CMD_UPDATE, eSetBits);
+        atomic_fetch_sub(&s_worker_notifications, 1U);
+    }
+}
+
+static void _account_display_time(void)
+{
+    const int64_t now = esp_timer_get_time() / 1000;
+    s_stats.modes[s_mode].duration_ms += now - s_mode_since_ms;
+    s_mode_since_ms = now;
+}
+
+void power_service_set_display_mode(power_mode_t mode)
+{
+    TaskHandle_t worker = NULL;
+    taskENTER_CRITICAL(&s_state_lock);
+    if (s_initialized && (unsigned)mode <= POWER_MODE_SCREEN_OFF && s_mode != mode)
+    {
+        _account_display_time();
+        if (mode == POWER_MODE_SCREEN_OFF || s_mode == POWER_MODE_SCREEN_OFF)
+        {
+            ++s_diagnostics_epoch;
+        }
+        s_mode = mode;
+        worker = _pin_worker_locked();
+    }
+    taskEXIT_CRITICAL(&s_state_lock);
+    _notify_update(worker);
+}
+
+void power_service_record_wake(power_wake_reason_t reason, int64_t sleep_us)
+{
+    if (reason <= POWER_WAKE_NONE || reason >= POWER_WAKE_COUNT)
+    {
+        return;
+    }
+    taskENTER_CRITICAL(&s_state_lock);
+    if (s_initialized)
+    {
+        _account_display_time();
+        ++s_stats.wakes[reason];
+        if (reason != POWER_WAKE_FAILED)
+        {
+            s_stats.last_wake = reason;
+            ++s_stats.wake_count;
+        }
+        /* The display stays off across manual sleep. Move only actual sleep
+         * time out of that interval, excluding preparation and restoration. */
+        uint64_t *off = &s_stats.modes[POWER_MODE_SCREEN_OFF].duration_ms;
+        const uint64_t ms = sleep_us > 0 ? (uint64_t)sleep_us / 1000U : 0;
+        const uint64_t elapsed = ms < *off ? ms : *off;
+        *off -= elapsed;
+        s_stats.modes[POWER_MODE_STANDBY].duration_ms += elapsed;
+    }
+    taskEXIT_CRITICAL(&s_state_lock);
+}
+
+esp_err_t power_service_get_stats(power_service_stats_t *stats)
+{
+    if (!stats)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    int64_t sums[POWER_MODE_COUNT];
+    taskENTER_CRITICAL(&s_state_lock);
+    if (!s_initialized)
+    {
+        taskEXIT_CRITICAL(&s_state_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    _account_display_time();
+    *stats = s_stats;
+    memcpy(sums, s_current_sum, sizeof(sums));
+    taskEXIT_CRITICAL(&s_state_lock);
+    for (unsigned i = 0; i < POWER_MODE_COUNT; ++i)
+    {
+        const uint32_t count = stats->modes[i].samples;
+        if (count)
+        {
+            const int64_t half = count / 2;
+            stats->modes[i].average_ma = (int32_t)((sums[i] + (sums[i] < 0 ? -half : half)) / count);
+        }
+    }
+    return ESP_OK;
+}
+
+esp_err_t power_service_haptic_request(power_haptic_t effect, uint8_t strength)
+{
+    if ((unsigned)effect > POWER_HAPTIC_ALERT ||
+            (effect != POWER_HAPTIC_STOP && (strength < 1 || strength > 3)))
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    TaskHandle_t worker = NULL;
+    esp_err_t result = ESP_OK;
+    const int64_t now = esp_timer_get_time() / 1000;
+    taskENTER_CRITICAL(&s_state_lock);
+    if (!s_initialized || !s_power_ops.motor_pulse)
+    {
+        result = ESP_ERR_NOT_SUPPORTED;
+    }
+    else if (s_state != POWER_SERVICE_STATE_RUNNING &&
+             (effect == POWER_HAPTIC_TAP || effect == POWER_HAPTIC_CONFIRM))
+    {
+        result = ESP_ERR_INVALID_STATE;
+    }
+    else if (effect == POWER_HAPTIC_STOP || effect == POWER_HAPTIC_ALERT ||
+             (!s_haptic.repeat_ms && now >= s_haptic.test_end_ms &&
+              ((!s_haptic.pending && now >= s_haptic.end_ms) || effect > s_haptic.effect ||
+               (effect == s_haptic.effect && strength != s_haptic.strength))))
+    {
+        s_haptic.effect = effect;
+        s_haptic.strength = strength;
+        s_haptic.pending = true;
+        s_haptic.repeat_ms = 0;
+        worker = _pin_worker_locked();
+    }
+    taskEXIT_CRITICAL(&s_state_lock);
+    _notify_update(worker);
+    return result;
+}
+
+bool power_service_haptic_busy(void)
+{
+    const int64_t now = esp_timer_get_time() / 1000;
+    taskENTER_CRITICAL(&s_state_lock);
+    const int64_t end = s_haptic.end_ms > s_haptic.test_end_ms ?
+                        s_haptic.end_ms : s_haptic.test_end_ms;
+    const bool busy = s_haptic.pending || s_haptic.repeat_ms ||
+                      (end > 0 && now < end + HAPTIC_SETTLE_MS);
+    taskEXIT_CRITICAL(&s_state_lock);
+    return busy;
+}
+
+static void _worker_haptic(bool stop)
+{
+    if (!s_power_ops.motor_pulse)
+    {
+        return;
+    }
+    static const uint8_t duty[] = {0, 52, 74, 96};
+    static const uint16_t duration_ms[] = {0, 28, 55, 85};
+    const int64_t now = esp_timer_get_time() / 1000;
+    taskENTER_CRITICAL(&s_state_lock);
+    if (stop)
+    {
+        /* A timer can expire while other standby participants are parking. */
+        const bool alert = s_state != POWER_SERVICE_STATE_STOPPING &&
+                           s_haptic.effect == POWER_HAPTIC_ALERT &&
+                           (s_haptic.pending || s_haptic.repeat_ms);
+        s_haptic.pending = alert;
+        s_haptic.repeat_ms = 0;
+        s_haptic.end_ms = 0;
+        s_haptic.test_end_ms = 0;
+        taskEXIT_CRITICAL(&s_state_lock);
+        (void)s_power_ops.motor_pulse(0, 0);
+        return;
+    }
+    const bool repeat = s_haptic.repeat_ms && now >= s_haptic.repeat_ms;
+    if (!s_haptic.pending && !repeat)
+    {
+        taskEXIT_CRITICAL(&s_state_lock);
+        return;
+    }
+    const power_haptic_t effect = s_haptic.effect;
+    const uint16_t duration = duration_ms[effect];
+    const uint8_t level = duration ? duty[s_haptic.strength] : 0;
+    s_haptic.pending = false;
+    s_haptic.repeat_ms = effect == POWER_HAPTIC_ALERT && !repeat ? now + HAPTIC_ALERT_REPEAT_MS : 0;
+    s_haptic.end_ms = now + duration;
+    const bool testing = now < s_haptic.test_end_ms;
+    taskEXIT_CRITICAL(&s_state_lock);
+    if (!testing && s_power_ops.motor_pulse(level, duration) != ESP_OK)
+    {
+        LOG_W("motor pulse failed");
+    }
+}
+
 static void _worker_diagnostics(bool *was_active, bool stop)
 {
     if (!s_power_ops.diagnostics)
@@ -212,9 +433,14 @@ static void _worker_diagnostics(bool *was_active, bool stop)
     }
     taskENTER_CRITICAL(&s_state_lock);
     const bool diagnostics = s_diagnostics_active;
-    const bool active = !stop && (diagnostics || s_magnetometer_active);
+    const bool active = !stop && s_mode != POWER_MODE_SCREEN_OFF &&
+                        (diagnostics || s_magnetometer_active);
     const uint32_t epoch = s_diagnostics_epoch;
     const bool motor = diagnostics && s_test_motor;
+    if (active && motor)
+    {
+        s_haptic.test_end_ms = esp_timer_get_time() / 1000 + HAPTIC_TEST_MS;
+    }
     const bool led = diagnostics && s_test_led;
     const int64_t last_sample_us = s_diagnostics.sampled_at_us;
     s_test_motor = false;
@@ -260,6 +486,7 @@ static bool _worker_pause(uint32_t commands, bool *diagnostics_active)
     }
     else if (!stop && (commands & POWER_SERVICE_CMD_PAUSE) != 0)
     {
+        _worker_haptic(true);
         _worker_diagnostics(diagnostics_active, true);
         _set_worker_state(POWER_SERVICE_STATE_PAUSED);
         xEventGroupClearBits(s_worker_events, POWER_SERVICE_EVENT_RUNNING);
@@ -284,11 +511,11 @@ static bool _worker_pause(uint32_t commands, bool *diagnostics_active)
     return stop;
 }
 
-static void _worker_sample(uint32_t *consecutive_failures)
+static void _worker_sample(uint32_t *consecutive_failures, power_mode_t mode)
 {
     power_info_t info = {0};
     const bool sample_valid = _sample_hardware(&info);
-    _update_snapshot(sample_valid, &info);
+    _update_snapshot(sample_valid, &info, mode);
 
     if (sample_valid)
     {
@@ -351,6 +578,12 @@ failed:
 
 static uint32_t _worker_wait_ms(int64_t next_sample_at_ms, bool diagnostics_active)
 {
+    taskENTER_CRITICAL(&s_state_lock);
+    if (s_haptic.repeat_ms && s_haptic.repeat_ms < next_sample_at_ms)
+    {
+        next_sample_at_ms = s_haptic.repeat_ms;
+    }
+    taskEXIT_CRITICAL(&s_state_lock);
     const int64_t now_ms = esp_timer_get_time() / 1000LL;
     if (now_ms >= next_sample_at_ms)
     {
@@ -393,20 +626,11 @@ static esp_err_t _power_sampling_request(bool *request, bool active)
                     0
                 };
             }
-            if (s_state == POWER_SERVICE_STATE_RUNNING)
-            {
-                /* Pin the worker handle across notification outside the spinlock. */
-                worker = s_worker;
-                atomic_fetch_add(&s_diagnostics_notifications, 1U);
-            }
+            worker = _pin_worker_locked();
         }
     }
     taskEXIT_CRITICAL(&s_state_lock);
-    if (worker)
-    {
-        xTaskNotify(worker, POWER_SERVICE_CMD_DIAGNOSTICS, eSetBits);
-        atomic_fetch_sub(&s_diagnostics_notifications, 1U);
-    }
+    _notify_update(worker);
     return result;
 }
 
@@ -440,6 +664,7 @@ esp_err_t power_service_get_diagnostics(power_service_diagnostics_t *snapshot)
 
 esp_err_t power_service_test_output(bool led)
 {
+    TaskHandle_t worker = NULL;
     esp_err_t result = ESP_ERR_INVALID_STATE;
     taskENTER_CRITICAL(&s_state_lock);
     if (s_initialized && s_state == POWER_SERVICE_STATE_RUNNING &&
@@ -453,10 +678,12 @@ esp_err_t power_service_test_output(bool led)
         {
             s_test_led |= led;
             s_test_motor |= !led;
+            worker = _pin_worker_locked();
             result = ESP_OK;
         }
     }
     taskEXIT_CRITICAL(&s_state_lock);
+    _notify_update(worker);
     return result;
 }
 
@@ -475,18 +702,21 @@ static void _power_worker(void *context)
     {
         uint32_t consecutive_failures = 0U;
         uint32_t consecutive_irq_failures = 0U;
-        int64_t last_sample_ms = -1;
+        int64_t last_sample_ms = 0;
+        power_mode_t sampled_mode = POWER_MODE_COUNT;
         for (;;)
         {
+            _worker_haptic(false);
             taskENTER_CRITICAL(&s_state_lock);
-            const uint32_t period_ms = s_diagnostics_active &&
-                                       s_config.poll_interval_ms > POWER_SERVICE_DIAGNOSTIC_SAMPLE_MS ?
+            const power_mode_t mode = s_mode;
+            const uint32_t period_ms = s_diagnostics_active && mode != POWER_MODE_SCREEN_OFF ?
                                        POWER_SERVICE_DIAGNOSTIC_SAMPLE_MS : s_config.poll_interval_ms;
             taskEXIT_CRITICAL(&s_state_lock);
             const int64_t now_ms = esp_timer_get_time() / 1000LL;
-            if (last_sample_ms < 0 || now_ms - last_sample_ms >= period_ms)
+            if (sampled_mode != mode || now_ms - last_sample_ms >= period_ms)
             {
-                _worker_sample(&consecutive_failures);
+                _worker_sample(&consecutive_failures, mode);
+                sampled_mode = mode;
                 last_sample_ms = esp_timer_get_time() / 1000LL;
             }
             _worker_poll_irq(&consecutive_irq_failures);
@@ -504,6 +734,7 @@ static void _power_worker(void *context)
         }
     }
 
+    _worker_haptic(true);
     _worker_diagnostics(&diagnostics_active, true);
     taskENTER_CRITICAL(&s_state_lock);
     s_state = POWER_SERVICE_STATE_STOPPED;
@@ -538,6 +769,10 @@ esp_err_t power_service_register_power_ops(const power_service_power_ops_t *ops)
         s_magnetometer_active = false;
         s_test_led = false;
         s_test_motor = false;
+        s_haptic = (power_haptic_state_t)
+        {
+            0
+        };
         s_power_ops = *ops;
         s_power_ops_registered = true;
     }
@@ -603,6 +838,13 @@ esp_err_t power_service_init(const power_service_config_t *config)
     taskEXIT_CRITICAL(&s_snapshot_lock);
     memset(&s_pending_irq_event, 0, sizeof(s_pending_irq_event));
     s_irq_event_pending = false;
+    s_stats = (power_service_stats_t)
+    {
+        0
+    };
+    memset(s_current_sum, 0, sizeof(s_current_sum));
+    s_mode = POWER_MODE_ACTIVE;
+    s_mode_since_ms = esp_timer_get_time() / 1000;
 
     atomic_store_explicit(&s_worker_event_tail_complete, false,
                           memory_order_release);
@@ -686,7 +928,7 @@ esp_err_t power_service_deinit(void)
 
     if (stop_worker)
     {
-        while (atomic_load(&s_diagnostics_notifications) != 0U)
+        while (atomic_load(&s_worker_notifications) != 0U)
         {
             vTaskDelay(1);
         }

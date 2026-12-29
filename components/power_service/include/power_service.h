@@ -36,6 +36,54 @@ typedef struct power_service_snapshot
     uint32_t battery_power_mw; /**< Cell power magnitude when valid and current is known. */
 } power_service_snapshot_t;
 
+/** @brief Device states used for elapsed time and cell current accounting. */
+typedef enum
+{
+    POWER_MODE_ACTIVE,
+    POWER_MODE_DIM,
+    POWER_MODE_SCREEN_OFF,
+    POWER_MODE_STANDBY,
+    POWER_MODE_COUNT,
+} power_mode_t;
+
+/** @brief Physical source of a light-sleep wake or an unsuccessful transaction. */
+typedef enum
+{
+    POWER_WAKE_NONE,
+    POWER_WAKE_KEY,
+    POWER_WAKE_WRIST,
+    POWER_WAKE_TIMER,
+    POWER_WAKE_OTHER,
+    POWER_WAKE_FAILED,
+    POWER_WAKE_COUNT,
+} power_wake_reason_t;
+
+/** @brief Current averages include only actual gauge measurements in this state. */
+typedef struct power_mode_usage
+{
+    uint64_t duration_ms;
+    uint32_t samples;
+    int32_t average_ma;
+} power_mode_usage_t;
+
+/** @brief In-memory statistics for the current service lifetime. */
+typedef struct power_service_stats
+{
+    power_mode_usage_t modes[POWER_MODE_COUNT];
+    power_wake_reason_t last_wake;
+    uint32_t wakes[POWER_WAKE_COUNT];
+    uint32_t wake_count;
+} power_service_stats_t;
+
+/** @brief Track a display transition and suspend foreground sensor work while off. */
+void power_service_set_display_mode(power_mode_t mode);
+
+/** @brief Attribute measured sleep time to standby and record the wake source. */
+void power_service_record_wake(power_wake_reason_t reason, int64_t sleep_us);
+
+/** @brief Copy the current statistics, including the ongoing display interval. */
+esp_err_t power_service_get_stats(power_service_stats_t *stats);
+
 /** @brief One consumed AXP2101 interrupt-status observation. */
 typedef struct power_service_irq_event
 {
@@ -62,7 +110,30 @@ typedef struct power_service_power_ops
     /** Optional worker-only diagnostic sample and momentary output requests. */
     void (*diagnostics)(bool active, bool motor, bool led, float field_ut[2][3], bool valid[2]);
     bool has_status_led; /**< Whether a software-controlled status LED is fitted. */
+    /** Optional bounded pulse. Passing two zeroes cancels the current pulse. */
+    esp_err_t (*motor_pulse)(uint8_t duty_percent, uint16_t duration_ms);
 } power_service_power_ops_t;
+
+/** @brief Motor effects scheduled by the power worker. */
+typedef enum
+{
+    POWER_HAPTIC_STOP,
+    POWER_HAPTIC_TAP,
+    POWER_HAPTIC_CONFIRM,
+    POWER_HAPTIC_ALERT,
+} power_haptic_t;
+
+/**
+ * @brief Queue feedback without waiting for hardware. Alerts survive standby.
+ * @param effect A single tap, confirmation, double alert or cancellation.
+ * @param strength Intensity from 1 to 3, ignored for cancellation.
+ * @return ESP_OK on acceptance, or an error for unsupported hardware, invalid
+ *         parameters or paused interaction feedback.
+ */
+esp_err_t power_service_haptic_request(power_haptic_t effect, uint8_t strength);
+
+/** @brief True during motor output and its short vibration settling interval. */
+bool power_service_haptic_busy(void);
 
 /** @brief Two independent magnetic field samples in microtesla. */
 typedef struct power_service_diagnostics

@@ -600,6 +600,85 @@ static void _test_magnetometer_shared_owner(void)
     assert(power_service_magnetometer_enable(false) == ESP_ERR_NOT_SUPPORTED);
 }
 
+static atomic_uint s_pulses;
+static atomic_uint s_motor_level;
+static atomic_uint s_motor_ms;
+
+static esp_err_t _motor_pulse(uint8_t level, uint16_t ms)
+{
+    assert((level == 0) == (ms == 0));
+    atomic_store(&s_motor_level, level);
+    atomic_store(&s_motor_ms, ms);
+    if (ms)
+    {
+        atomic_fetch_add(&s_pulses, 1U);
+    }
+    return ESP_OK;
+}
+
+static void _test_haptics(const power_service_config_t *config)
+{
+    const power_service_power_ops_t ops =
+    {
+        .get_info = _power_get_info,
+        .motor_pulse = _motor_pulse,
+    };
+    assert(power_service_register_power_ops(&ops) == ESP_OK);
+    assert(power_service_init(config) == ESP_OK);
+    assert(power_service_haptic_request(POWER_HAPTIC_TAP, 0) == ESP_ERR_INVALID_ARG);
+    unsigned previous = 0;
+    for (unsigned strength = 1; strength <= 3; ++strength)
+    {
+        assert(power_service_haptic_request(POWER_HAPTIC_TAP, strength) == ESP_OK);
+        assert(_wait_for_count(&s_pulses, strength));
+        assert(atomic_load(&s_motor_level) > previous);
+        previous = atomic_load(&s_motor_level);
+    }
+    const unsigned tap_ms = atomic_load(&s_motor_ms);
+    assert(power_service_haptic_request(POWER_HAPTIC_CONFIRM, 3) == ESP_OK);
+    assert(_wait_for_count(&s_pulses, 4));
+    assert(atomic_load(&s_motor_ms) > tap_ms && power_service_haptic_busy());
+    assert(power_service_haptic_request(POWER_HAPTIC_ALERT, 2) == ESP_OK);
+    assert(_wait_for_count(&s_pulses, 5));
+    assert(power_service_haptic_request(POWER_HAPTIC_STOP, 0) == ESP_OK);
+    _sleep_ms(230);
+    assert(atomic_load(&s_pulses) == 5 && atomic_load(&s_motor_level) == 0);
+    assert(power_service_suspend(500U) == ESP_OK);
+    assert(power_service_haptic_request(POWER_HAPTIC_TAP, 2) == ESP_ERR_INVALID_STATE);
+    assert(power_service_haptic_request(POWER_HAPTIC_ALERT, 2) == ESP_OK);
+    assert(atomic_load(&s_pulses) == 5);
+    assert(power_service_resume(500U) == ESP_OK);
+    assert(_wait_for_count(&s_pulses, 7));
+    assert(power_service_deinit() == ESP_OK);
+    assert(atomic_load(&s_motor_level) == 0 && !power_service_haptic_busy());
+    assert(host_freertos_wait_for_tasks(1000U));
+}
+
+static void _test_sleep_stats(void)
+{
+    power_service_stats_t stats;
+    assert(power_service_get_stats(&stats) == ESP_OK);
+    assert(stats.modes[POWER_MODE_ACTIVE].samples == 1U);
+    assert(stats.modes[POWER_MODE_ACTIVE].average_ma == 52);
+    assert(stats.modes[POWER_MODE_DIM].samples == 1U);
+    assert(stats.modes[POWER_MODE_DIM].average_ma == -125);
+
+    power_service_set_display_mode(POWER_MODE_SCREEN_OFF);
+    _sleep_ms(30U);
+    power_service_record_wake(POWER_WAKE_KEY, 20000);
+    power_service_record_wake(POWER_WAKE_TIMER, 5000);
+    power_service_record_wake(POWER_WAKE_FAILED, 0);
+    assert(power_service_get_stats(&stats) == ESP_OK);
+    assert(stats.modes[POWER_MODE_STANDBY].duration_ms == 25U);
+    assert(stats.modes[POWER_MODE_STANDBY].samples == 0U);
+    assert(stats.modes[POWER_MODE_SCREEN_OFF].duration_ms >= 5U);
+    assert(stats.wakes[POWER_WAKE_KEY] == 1U);
+    assert(stats.wakes[POWER_WAKE_TIMER] == 1U);
+    assert(stats.wakes[POWER_WAKE_FAILED] == 1U);
+    assert(stats.wake_count == 2U);
+    assert(stats.last_wake == POWER_WAKE_TIMER);
+}
+
 int main(void)
 {
     const power_service_config_t config =
@@ -635,6 +714,7 @@ int main(void)
     assert(power_service_get_snapshot(&sample) == ESP_OK && sample.valid);
     assert(sample.info.battery_current_valid && sample.info.battery_current_ma == 52);
     assert(sample.battery_power_mw == 209U);
+    power_service_set_display_mode(POWER_MODE_DIM);
 
     assert(_wait_for_count(&s_sample_calls, 2U));
     assert(atomic_load_explicit(&s_irq_poll_calls, memory_order_acquire) > 3U);
@@ -644,6 +724,7 @@ int main(void)
                                         &s_sample_calls, memory_order_acquire);
     assert(power_service_get_snapshot(&sample) == ESP_OK && sample.valid);
     assert(sample.info.battery_current_ma == -125 && sample.battery_power_mw == 502U);
+    _test_sleep_stats();
     const unsigned paused_polls = atomic_load_explicit(
                                       &s_irq_poll_calls, memory_order_acquire);
     _sleep_ms(30U);
@@ -668,6 +749,7 @@ int main(void)
     _test_diagnostics_suspend_resume();
     _test_diagnostics_wakes_idle_worker();
     _test_magnetometer_shared_owner();
+    _test_haptics(&config);
     puts("power service IRQ regression passed");
     return 0;
 }
