@@ -1,4 +1,5 @@
 #include "camera_service.h"
+#include "camera_capabilities.h"
 #ifdef MT_CAMERA_PROBE
     #include "camera_probe.h"
 #endif
@@ -431,7 +432,6 @@ static esp_err_t _camera_stream(const struct bsp_camera_ops *ops)
         (void)ppa_unregister_client(scaler);
     }
 #endif
-#if MT_CAMERA_SQUARE
     /* A power action can interrupt an exposure. Never replay that shutter
      * request on rollback. The page offers Retry for an interrupted shot. */
     taskENTER_CRITICAL(&s_lock);
@@ -442,7 +442,6 @@ static esp_err_t _camera_stream(const struct bsp_camera_ops *ops)
         s_status.error = ESP_ERR_INVALID_STATE;
     }
     taskEXIT_CRITICAL(&s_lock);
-#endif
     return ops->stop();
 }
 
@@ -528,7 +527,18 @@ void camera_service_resume(void)
     taskEXIT_CRITICAL(&s_lock);
 }
 
-#if MT_CAMERA_SQUARE
+camera_service_capabilities_t camera_service_get_capabilities(void)
+{
+    taskENTER_CRITICAL(&s_lock);
+    const bool has_light = s_ops != NULL && s_ops->set_light != NULL;
+    const uint32_t max_fps = s_ops != NULL ? s_ops->max_fps : 0U;
+    taskEXIT_CRITICAL(&s_lock);
+
+    /* Only the UYVY converter supports mirroring in both PPA and CPU paths. */
+    return camera_preview_capabilities(bsp_hal_get_camera_left_connector(), max_fps,
+                                       SRC_FORMAT == BSP_CAMERA_PIXEL_FORMAT_UYVY, has_light);
+}
+
 static bool _camera_can_control(uint32_t session)
 {
     return session != 0U && session == s_session && s_status.state == CAMERA_SERVICE_STREAMING &&
@@ -539,17 +549,22 @@ static bool _camera_can_control(uint32_t session)
 esp_err_t camera_service_request_flash(uint32_t session)
 {
     taskENTER_CRITICAL(&s_lock);
-    bool accepted = _camera_can_control(session) && s_ops->set_light != NULL;
+    const bool supported = s_ops != NULL && s_ops->set_light != NULL;
+    const bool accepted = supported && _camera_can_control(session);
     if (accepted)
     {
         s_flash_requested = true;
     }
     taskEXIT_CRITICAL(&s_lock);
-    return accepted ? ESP_OK : ESP_ERR_INVALID_STATE;
+    return !supported ? ESP_ERR_NOT_SUPPORTED : accepted ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
 esp_err_t camera_service_set_mirror(uint32_t session, bool enabled)
 {
+    if (SRC_FORMAT != BSP_CAMERA_PIXEL_FORMAT_UYVY)
+    {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
     taskENTER_CRITICAL(&s_lock);
     bool accepted = _camera_can_control(session);
     if (accepted && s_mirror != enabled)
@@ -567,7 +582,6 @@ esp_err_t camera_service_set_mirror(uint32_t session, bool enabled)
     taskEXIT_CRITICAL(&s_lock);
     return accepted ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
-#endif
 
 esp_err_t camera_service_init(const struct bsp_camera_ops *ops)
 {

@@ -23,6 +23,7 @@ extern void fake_sd_set_ui_thread(void);
 extern void fake_sd_block_usage(sd_storage_service_usage_kind_t kind, bool block);
 extern void fake_sd_wait_usage(void);
 extern unsigned s_fake_audio_starts;
+extern esp_err_t s_fake_audio_stop_error;
 
 static void _delay(void)
 {
@@ -144,6 +145,110 @@ static void _write_empty_wav(const char *path)
     assert(file != NULL);
     assert(fwrite(wav, 1U, sizeof(wav), file) == sizeof(wav));
     assert(fclose(file) == 0);
+}
+
+static void _test_delete_batch(const char *volume, recorder_service_file_t *files)
+{
+    for (unsigned i = 0U; i < 5U; ++i)
+    {
+        char path[RECORDER_SERVICE_PATH_BYTES];
+        const int length = snprintf(path, sizeof(path), "%s/MicroTech/Recordings/batch_%u.wav", volume, i);
+        assert(length > 0 && (size_t)length < sizeof(path));
+        _write_empty_wav(path);
+    }
+    fake_sd_mutate(false);
+    _wait_count(files, 5U);
+    const recorder_service_target_t *targets[] = {&files[0].target, &files[1].target, &files[2].target};
+    uint32_t operation = 0U;
+    assert(recorder_service_delete_batch(NULL, 1U, &operation) == ESP_ERR_INVALID_ARG);
+    assert(recorder_service_delete_batch(targets, 1U, NULL) == ESP_ERR_INVALID_ARG);
+    assert(recorder_service_delete_batch(targets, 0U, &operation) == ESP_ERR_INVALID_ARG);
+    assert(recorder_service_delete_batch(targets, RECORDER_SERVICE_MAX_FILES + 1U, &operation) == ESP_ERR_INVALID_ARG);
+    const recorder_service_target_t *invalid[] = {targets[0], NULL};
+    assert(recorder_service_delete_batch(invalid, 2U, &operation) == ESP_ERR_INVALID_ARG);
+    invalid[1] = targets[0];
+    assert(recorder_service_delete_batch(invalid, 2U, &operation) == ESP_ERR_INVALID_ARG);
+    recorder_service_target_t mixed = *targets[1];
+    invalid[1] = &mixed;
+    ++mixed.generation;
+    assert(recorder_service_delete_batch(invalid, 2U, &operation) == ESP_ERR_INVALID_ARG);
+    mixed = *targets[1];
+    ++mixed.revision;
+    assert(recorder_service_delete_batch(invalid, 2U, &operation) == ESP_ERR_INVALID_ARG);
+
+    /* Replace a selected file before lease acquisition, then update the caller's
+     * copies to the new epoch. Only the original selection was admitted. */
+    for (unsigned variant = 0U; variant < 2U; ++variant)
+    {
+        fake_sd_block_usage(SD_STORAGE_SERVICE_USAGE_MAINTENANCE, true);
+        assert(recorder_service_delete_batch(targets, 2U, &operation) == ESP_OK);
+        fake_sd_wait_usage();
+        assert(unlink(targets[0]->name) == 0);
+        _write_empty_wav(targets[0]->name);
+        fake_sd_mutate(variant != 0U);
+        sd_storage_service_snapshot_t storage;
+        assert(sd_storage_service_get_snapshot(&storage) == ESP_OK);
+        for (size_t index = 0U; index < 2U; ++index)
+        {
+            files[index].target.generation = storage.generation;
+            files[index].target.revision = storage.revision;
+        }
+        fake_sd_block_usage(SD_STORAGE_SERVICE_USAGE_MAINTENANCE, false);
+        const recorder_service_snapshot_t done = _settled();
+        assert(done.operation_id == operation && done.last_error == ESP_ERR_INVALID_STATE);
+        assert(done.deleted_count == 0U);
+        assert(access(targets[0]->name, F_OK) == 0 && access(targets[1]->name, F_OK) == 0);
+        assert(fake_sd_leases(SD_STORAGE_SERVICE_USAGE_MAINTENANCE) == 0U);
+        _wait_count(files, 5U);
+    }
+
+    fake_sd_block_usage(SD_STORAGE_SERVICE_USAGE_MAINTENANCE, true);
+    uint32_t cancel_id;
+    assert(recorder_service_delete_batch(targets, 2U, &cancel_id) == ESP_OK);
+    fake_sd_wait_usage();
+    recorder_service_cancel_delete_batch(cancel_id);
+    fake_sd_block_usage(SD_STORAGE_SERVICE_USAGE_MAINTENANCE, false);
+    const recorder_service_snapshot_t canceled = _settled();
+    assert(canceled.operation_id == cancel_id && canceled.last_error == ESP_ERR_INVALID_STATE);
+    assert(canceled.deleted_count == 0U);
+    assert(access(targets[0]->name, F_OK) == 0 && access(targets[1]->name, F_OK) == 0);
+
+    _command(recorder_service_play(targets[0]), ESP_OK);
+    assert(_settled().state == RECORDER_SERVICE_PLAYING);
+    const uint32_t revision = sd_storage_service_content_revision();
+    assert(recorder_service_delete(targets[0]) == ESP_ERR_INVALID_STATE);
+    s_fake_audio_stop_error = ESP_FAIL;
+    assert(recorder_service_delete_batch(targets, 2U, &operation) == ESP_OK);
+    const recorder_service_snapshot_t failed_stop = _settled();
+    assert(failed_stop.operation_id == operation && failed_stop.last_error == ESP_FAIL);
+    assert(failed_stop.deleted_count == 0U && failed_stop.content_revision == revision);
+    assert(access(targets[0]->name, F_OK) == 0 && access(targets[1]->name, F_OK) == 0);
+    s_fake_audio_stop_error = ESP_OK;
+    _command(recorder_service_play(targets[0]), ESP_OK);
+    fake_sd_block_usage(SD_STORAGE_SERVICE_USAGE_MAINTENANCE, true);
+    assert(recorder_service_delete_batch(targets, 2U, &operation) == ESP_OK);
+    fake_sd_wait_usage();
+    recorder_service_cancel_delete_batch(cancel_id);
+    fake_sd_block_usage(SD_STORAGE_SERVICE_USAGE_MAINTENANCE, false);
+    const recorder_service_snapshot_t deleted = _settled();
+    assert(deleted.operation_id == operation && deleted.last_error == ESP_OK);
+    assert(deleted.deleted_count == 2U && deleted.state == RECORDER_SERVICE_IDLE);
+    assert(fake_sd_leases(SD_STORAGE_SERVICE_USAGE_SESSION) == 0U);
+    assert(fake_sd_leases(SD_STORAGE_SERVICE_USAGE_MAINTENANCE) == 0U);
+    assert(sd_storage_service_content_revision() == revision + 1U);
+    assert(access(targets[0]->name, F_OK) != 0 && access(targets[1]->name, F_OK) != 0);
+    assert(access(targets[2]->name, F_OK) == 0);
+    _wait_count(files, 3U);
+
+    /* A failed second removal must publish the first and leave the third alone. */
+    assert(unlink(targets[1]->name) == 0);
+    assert(recorder_service_delete_batch(targets, 3U, &operation) == ESP_OK);
+    const recorder_service_snapshot_t partial = _settled();
+    assert(partial.operation_id == operation && partial.last_error == ESP_FAIL);
+    assert(partial.deleted_count == 1U && partial.content_revision == revision + 2U);
+    assert(access(targets[0]->name, F_OK) != 0 && access(targets[2]->name, F_OK) == 0);
+    assert(fake_sd_leases(SD_STORAGE_SERVICE_USAGE_MAINTENANCE) == 0U);
+    _wait_count(files, 1U);
 }
 
 int main(void)
@@ -361,6 +466,7 @@ int main(void)
         .revision = storage.revision,
     };
     _command(recorder_service_play(&unowned), ESP_ERR_INVALID_ARG);
+    _test_delete_batch(other, files);
     _command(recorder_service_start(), ESP_OK);
     assert(recorder_service_deinit() == ESP_OK);
 

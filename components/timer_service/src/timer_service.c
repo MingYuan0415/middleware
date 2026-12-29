@@ -17,6 +17,7 @@ typedef struct timer_service_runtime
     int64_t stopwatch_started_us;
     int64_t focus_started_us;
     uint64_t stopwatch_accumulated_ms;
+    uint64_t stopwatch_lap_offset_ms;
     uint32_t focus_work_ms;
     uint32_t focus_break_ms;
     bool completion_pending;
@@ -431,6 +432,34 @@ esp_err_t timer_service_stopwatch_pause(void)
     return ESP_OK;
 }
 
+esp_err_t timer_service_stopwatch_lap(void)
+{
+    if (_timer_require_initialized() != ESP_OK)
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+    _timer_lock();
+    if (s_timer.snapshot.stopwatch_state != TIMER_SERVICE_RUNNING)
+    {
+        _timer_unlock();
+        return ESP_ERR_INVALID_STATE;
+    }
+    _timer_update_locked(s_timer.config.monotonic_time_us());
+    const uint64_t elapsed_ms = s_timer.snapshot.stopwatch_elapsed_ms;
+    const uint64_t lap_ms = elapsed_ms - s_timer.stopwatch_lap_offset_ms;
+    s_timer.stopwatch_lap_offset_ms = elapsed_ms;
+    ++s_timer.snapshot.stopwatch_lap_count;
+    s_timer.snapshot.stopwatch_last_lap_ms = lap_ms;
+    if (s_timer.snapshot.stopwatch_lap_count == 1U ||
+            lap_ms < s_timer.snapshot.stopwatch_fastest_lap_ms)
+    {
+        s_timer.snapshot.stopwatch_fastest_lap_ms = lap_ms;
+    }
+    ++s_timer.snapshot.generation;
+    _timer_unlock();
+    return ESP_OK;
+}
+
 esp_err_t timer_service_stopwatch_reset(void)
 {
     if (_timer_require_initialized() != ESP_OK)
@@ -440,7 +469,11 @@ esp_err_t timer_service_stopwatch_reset(void)
     _timer_lock();
     s_timer.snapshot.stopwatch_state = TIMER_SERVICE_IDLE;
     s_timer.snapshot.stopwatch_elapsed_ms = 0U;
+    s_timer.snapshot.stopwatch_lap_count = 0U;
+    s_timer.snapshot.stopwatch_last_lap_ms = 0U;
+    s_timer.snapshot.stopwatch_fastest_lap_ms = 0U;
     s_timer.stopwatch_accumulated_ms = 0U;
+    s_timer.stopwatch_lap_offset_ms = 0U;
     ++s_timer.snapshot.generation;
     _timer_unlock();
     return ESP_OK;

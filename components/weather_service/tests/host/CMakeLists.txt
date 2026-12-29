@@ -58,6 +58,14 @@ function(add_weather_host_test name target)
     set_tests_properties(${name} PROPERTIES TIMEOUT 120)
 endfunction()
 
+add_executable(weather_service_alerts_test
+    weather_service_alerts_test.c
+    "${WEATHER_DIR}/src/weather_service_alerts.c")
+target_include_directories(weather_service_alerts_test PRIVATE
+    include
+    "${WEATHER_DIR}/include")
+configure_weather_host_target(weather_service_alerts_test)
+
 add_executable(weather_service_parse_cache_test
     weather_service_parse_cache_test.c
     "${WEATHER_DIR}/src/weather_service_parse.c"
@@ -116,6 +124,7 @@ add_test(NAME weather_cjson_hooks_ownership COMMAND
     ${CMAKE_COMMAND}
     -DMT_ROOT=${MT_ROOT}
     -P ${CMAKE_CURRENT_LIST_DIR}/check_cjson_hooks.cmake)
+add_weather_host_test(weather_service_alerts weather_service_alerts_test)
 add_weather_host_test(weather_service_parse_cache
     weather_service_parse_cache_test)
 add_weather_host_test(weather_service_worker weather_service_worker_test)

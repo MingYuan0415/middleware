@@ -31,6 +31,12 @@
   `library_truncated` 在锁内与索引一同复制。`max_duration_ms` 在空闲时给出可录时长，
   开录后固定为本次上限。即使下次可录时长发生变化，UI 也能通过 `limit_reached`
   判断本次是否达到上限自动停止。
+- `recorder_service_delete_batch()` 接受 1 至 `RECORDER_SERVICE_MAX_FILES` 个不同目标。
+  服务在受理时复制目标，要求挂载代次和内容修订号一致。整批共用一个非零 `operation_id`，
+  快照中的 `deleted_count` 和 `last_error` 分别给出已删除数量和处理结果。
+  `recorder_service_cancel_delete_batch()` 按此 ID 取消剩余操作。
+- `recorder_service_target_is_current()` 检查存储是否就绪、已发布索引是否有效，以及两者的
+  挂载代次和内容修订号是否均与所选目标一致。
 
 `recorder_service_snapshot_t.name`、`recorder_service_file_t.target.name` 和播放/删除命令均保存
 完整文件路径，容量为 `RECORDER_SERVICE_PATH_BYTES` 字节（含结尾 NUL）；路径拼接超出该容量的
@@ -112,7 +118,10 @@
   不停止对方流。
 - 占用：目录准备、文件创建、录制、暂停、关闭、WAV finalize 与索引刷新，以及
   播放从打开到关闭，全程持有 `sd_storage_service` 的业务使用权（SESSION）；
-  删除取独占维护权。因此录音/播放期间可以浏览，但删除、卸载与格式化会被拒绝。
+  录音和播放期间允许浏览，卸载与格式化会被拒绝。单文件删除在播放期间拒绝执行。
+  批量删除先停止播放，录音或暂停录音期间拒绝受理。整批删除共用一份独占维护租约，
+  每次删除前复核原始版本，首次失败或取消后停止。只要已删除文件，即使整批只完成一部分，
+  服务也会统一更新一次内容修订号并重建一次索引。
   播放取得 SESSION、删除取得 MAINTENANCE 后，先核对目标 generation 与租约、
   当前 SD generation / revision；过期目标在打开或删除之前失败并释放租约，
   不会触碰同路径的新文件。`ESP_OK` 仅表示命令接受，须等待同一 `operation_id`
@@ -175,6 +184,7 @@
   确定性租约 barrier 覆盖播放/删除接受后发生 revision 变化或同路径重挂载替换：
   原目标终态失败、替换文件逐字节保留、不启动音频且释放 SESSION / MAINTENANCE；
   同时覆盖当前目标的成功播放/删除及索引元数据与快照 epoch 对应。
+  批量删除测试覆盖同路径替换、重新挂载、取消、停止播放的成功与失败路径，以及部分删除后的索引更新。
   扫描缓冲 OOM 回归检查索引失效、ACCESS 释放、介质保持可用与后续恢复。
   `recorder_service_library_test` 覆盖上限截断标记、按修改时间倒序发布、
   删除至上限后清除截断标记，以及同一秒内两次录音仍取得不同文件名。

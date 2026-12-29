@@ -44,6 +44,12 @@ Public header `include/recorder_service.h`:
   for the available time when idle and the fixed limit during a take.
   `limit_reached` identifies an automatic stop even if the next take has a
   different limit.
+- `recorder_service_delete_batch()` copies 1 to `RECORDER_SERVICE_MAX_FILES`
+  distinct targets from one generation and revision. One nonzero `operation_id`
+  identifies the batch. The snapshot reports `deleted_count` and `last_error`.
+  `recorder_service_cancel_delete_batch()` cancels remaining work for that ID.
+- `recorder_service_target_is_current()` checks that storage is ready, the
+  published index is valid and both match the target's generation and revision.
 
 `recorder_service_snapshot_t.name`, `recorder_service_file_t.target.name`, and
 the playback/delete commands all store a full file path with a capacity of
@@ -163,8 +169,13 @@ entries themselves are rejected.
 - Occupancy: directory preparation, file creation, recording, pause, close,
   WAV finalize, and index refresh, as well as playback from open to close, hold
   the `sd_storage_service` business usage right (SESSION) throughout; deletion
-  takes the exclusive maintenance right. Therefore browsing works during
-  recording/playback, but deletion, unmount, and format are rejected.
+  takes the exclusive maintenance right. Recording and playback allow browsing
+  and block unmount and format. Single-file deletion rejects active playback.
+  Batch deletion stops playback first and rejects active or paused recording.
+  One MAINTENANCE lease covers the entire batch. The worker rechecks the original
+  version before each removal and stops at the first error or cancellation.
+  If any files were removed, it advances the content revision and refreshes the
+  index once, including after partial success.
   After playback acquires SESSION and deletion acquires MAINTENANCE, they first
   verify the target generation and lease plus the current SD generation /
   revision; a stale target fails before the open or delete and releases the
@@ -273,7 +284,8 @@ direction); keeping the index in PSRAM preserves that internal DMA headroom.
   failure, the replacement file is preserved byte for byte, no audio starts, and
   SESSION / MAINTENANCE is released; they also cover successful
   playback/deletion of the current target and the index metadata matching the
-  snapshot epoch.
+  snapshot epoch. Batch deletion tests cover same-path replacement, remount,
+  cancellation, success during playback, and partial failure.
   The scan buffer OOM regression checks index invalidation, ACCESS release, the
   medium staying usable, and later recovery.
   `recorder_service_library_test` covers the limit truncation flag, publication

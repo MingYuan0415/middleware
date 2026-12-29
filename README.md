@@ -19,12 +19,13 @@ builds with ESP-IDF 6.1.x.
 | `app_storage` | Per-application file storage under an injected root: strict names, CRC-protected envelopes, `fsync` + `rename` replacement and interrupted-temp recovery | `freertos`, `vfs` (private) |
 | `power_service` | Samples the board power backend through the ops table, polls optional interrupts, caches snapshots, publishes state/IRQ events, and exposes optional diagnostics for two magnetic sensors, a motor, and the V1.0 LED | `event_bus`; `mt_log`, `esp_timer` (private) |
 | `imu_service` | Periodically samples the QMI8658C adapter, caches a three-axis snapshot with sequence, and publishes state/interrupt events | `event_bus`; `mt_log`, `esp_timer` (private) |
+| [`compass_service`](components/compass_service/README.md) | Pairs cached IMU and magnetic samples for six-face calibration, tilt compensation and dual-sensor magnetic bearings | `esp_timer`, `heap`, `imu_service`, `power_service` (private) |
 | `audio_service` | Manages BSP ES8311/NS4150B full-duplex PCM, volume, mute, and PA lifecycle under an exclusive lease | `bsp`; `freertos`, `mt_log` (private) |
 | `camera_service` | Triple-buffered preview, 320x480 RGB565 on P4 and 480x480 RGB565 on ESP32-S31 ESP-Mosaico | `bsp`, `freertos`, `heap`, `esp_driver_ppa` (private) |
 | `photo_service` | Photo indexing, image decoding and PNG saves (SD on P4, `DCIM` on internal MicroTech media on ESP32-S31) | `freertos`, `heap`, `sd_storage_service`, `vfs`, `espressif__libpng`, `espressif__esp_new_jpeg` (private) |
 | `sd_storage_service` | Board-neutral mount owner for one storage volume through board-level mount adapters, without binding to SDSPI/SDMMC implementations. Exposes phase/generation snapshots, capacity queries, and formatting, and coordinates consumers with generation-validated ACCESS/SESSION/MAINTENANCE usage rights | `freertos`, `mt_log` (private) |
 | `file_service` | Dedicated worker executes asynchronous storage control and UTF-8 file browsing; 4 sessions, 16-entry batches, PSRAM-first bounded pool at init, slot reference queue, copied results, deletion with generation/revision and maintenance confirmation | `sd_storage_service`; `fatfs`, `freertos`, `heap`, `mt_log` (private) |
-| `timer_service` | Maintains countdown, stopwatch, and focus phases on monotonic time; provides a thread-safe snapshot, completion callbacks, and a command state machine | `esp_common`, `freertos` |
+| `timer_service` | Tracks countdown, stopwatch laps and focus phases on monotonic time and provides thread-safe snapshots and completion callbacks | `esp_common`, `freertos` |
 | `recorder_service` | Exclusive recording audio session and WAV files on the mounted volume; dedicated worker performs recording, playback, deletion, and finalize; scanning holds ACCESS, recording/playback hold SESSION, capacity, generation, and content revision all come from the storage service, and the UI only reads the cache | `audio_service`, `sd_storage_service`; `esp_timer`, `mt_log` (private) |
 | `system_pm` | Serially executes peripheral sleep hooks, ESP32 light sleep, and wake resume, and manages the CPU maximum frequency lock | `mt_log` and ESP-IDF PM/GPIO/hardware support components (private) |
 | `time_service` | Maintains the configured local time zone (product default `CST-8`), RTC/calendar alarm bridging, clock trustworthiness, and system-level asynchronous SNTP sync | `event_bus`, `nv_storage`, network stack, etc. (private) |
@@ -37,7 +38,7 @@ builds with ESP-IDF 6.1.x.
 | [`device_link_network`](components/device_link_network/README.md) | Multiplexes phone TCP connections over authenticated Stream and owns receive windows and channel requests | `ble_runtime`, FreeRTOS |
 | [`network_http`](components/network_http/README.md) | Owns the ESP HTTP client and device-side TLS transport for phone requests | `device_link_network`, ESP HTTP client, mbedTLS |
 | [`network_service`](components/network_service/README.md) | Selects Wi-Fi or authorized phone sharing per HTTP request and tracks route generations | `network_http`, `time_service`, ESP HTTP client |
-| `weather_service` | Restores a phone location from NVS or uses IP inference. Publishes immutable weather snapshots and caches IP results in A/B files. | `event_bus`, NVS, HTTP, cJSON, FreeRTOS, heap |
+| `weather_service` | Restores a phone location from NVS or uses IP inference. Publishes immutable snapshots, computes alert phases and caches IP results in A/B files. | `event_bus`, NVS, HTTP, cJSON, FreeRTOS, heap |
 | `music_service` | Owns QQ Music QR login, personal/recommended/collected playlist catalog, song URL/lyrics/cover acquisition, a bounded editable playback queue, and MP3/AAC/FLAC streaming playback through the exclusive `audio_service` lease; publishes immutable snapshots and a small player status | `event_bus`; HTTP, cJSON, esp_audio_codec, esp_new_jpeg, NVS, audio_service, time_service and FreeRTOS (private) |
 | `chore_service` | Single background chore worker: any task may submit one-shot or periodic jobs (fixed slot pool, cooperative cancellation, no catch-up after suspend), used for short bounded work that is inconvenient to run on the GUI worker or in the calling context; LVGL calls and long blocking are forbidden | `mt_log`, `esp_timer`, `freertos`, `heap` (private) |
 | `device_link` | Device Link 1.1 fixed-binary codec and single-slot operation engine; does not own NimBLE | none |
@@ -188,6 +189,10 @@ and the UI dispatcher have stopped.
 - `camera_service_init(ops)`/`camera_service_deinit()` are called by the
   runtime (the BSP ops table must outlive deinit); `camera_service_start()`/
   `camera_service_stop()` are called by UI and must not overlap lifecycle calls.
+  `camera_service_get_capabilities()` reports the expansion connector, mirror
+  support, fill light and polling intervals. The capture rate determines the
+  polling schedule. The UYVY converter supports mirroring and the BSP's
+  optional `set_light` operation enables flash.
   On P4 the worker crops the central 640x960 area of each 1280x960 RGB565 frame and
   averages each 2x2 block per channel to produce a 320x480 preview. P4 uses
   blocking PPA scaling on packed input and falls back to software for padded
@@ -211,7 +216,9 @@ and the UI dispatcher have stopped.
   return it with `camera_service_release_preview(session, &view)`. Deinit never
   force-releases a borrowed slot: on stop/borrow failure it keeps the session and
   returns the error so runtime stop can block and retry before BSP release.
-- `photo_service.h` accepts one background job at a time. Saves copy the
+- `photo_service_relative_path()` validates a visible image filename and builds
+  its volume-relative path under `PHOTO_DIRECTORY`. The photo service accepts
+  one background job at a time. Saves copy the
   preview and acquire a SESSION lease. Loads acquire an ACCESS lease.
   `photo_service_retain()` takes another reference to a completed job, and
   poll results stay valid until the last reference is released. The worker
@@ -236,9 +243,10 @@ and the UI dispatcher have stopped.
   Large images scale down proportionally and small images keep their size.
   When both dimensions halve, non-interlaced opaque 8-bit RGB PNGs use
   the same 2x2 RGB565 averaging as the camera preview.
-- `recorder_service`'s public start/pause/resume/stop/play/delete only accept
-  the command and return immediately; the actual file system and audio I/O run
-  serially on the Recorder's dedicated worker. Recording or playback main loops
+- `recorder_service` accepts recording, playback and deletion commands
+  asynchronously. Its worker holds a single maintenance lease for a batch
+  and rechecks the original volume generation and revision before each removal.
+  Recording or playback main loops
   must not be submitted to `chore_service`; Chore is only for short, clearly
   bounded indexing, capacity, and metadata tasks.
 

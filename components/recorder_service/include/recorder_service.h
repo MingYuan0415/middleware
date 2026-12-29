@@ -82,6 +82,7 @@ typedef struct recorder_service_snapshot
     uint32_t generation;
     uint32_t operation_id;
     bool operation_pending;
+    size_t deleted_count; /**< Files removed by this operation, including partial success. */
     recorder_service_state_t state;
     uint32_t duration_ms;
     uint32_t playback_position_ms;
@@ -121,6 +122,22 @@ typedef struct recorder_service_file
 } recorder_service_file_t;
 
 /**
+ * @brief Check whether a selected target still belongs to the mounted, published index epoch.
+ * @param snapshot Latest recorder and storage state.
+ * @param target Identity copied from the recording list.
+ * @return True when both the mount and the content revision match.
+ */
+static inline bool recorder_service_target_is_current(const recorder_service_snapshot_t *snapshot,
+        const recorder_service_target_t *target)
+{
+    return snapshot->storage_ready && snapshot->index_valid &&
+           target->generation == snapshot->storage_generation &&
+           target->revision == snapshot->content_revision &&
+           target->generation == snapshot->index_generation &&
+           target->revision == snapshot->index_revision;
+}
+
+/**
  * @brief Initialize the recorder control service.
  *
  * The service initializes without a mounted card: recording is simply not
@@ -157,6 +174,23 @@ esp_err_t recorder_service_play(const recorder_service_target_t *target);
 esp_err_t recorder_service_stop_playback(void);
 /** @brief Queue deletion; ESP_OK is admission, not terminal success. */
 esp_err_t recorder_service_delete(const recorder_service_target_t *target);
+/**
+ * @brief Stop playback and delete one selection under a single maintenance lease.
+ *
+ * The worker checks the original volume version before each removal. It stops
+ * at the first error or cancellation and republishes the surviving files once.
+ * @param targets Borrowed pointers to distinct targets from one index, copied on admission.
+ * @param count Number of targets, from one to RECORDER_SERVICE_MAX_FILES.
+ * @param operation_id Receives the accepted operation's nonzero snapshot ID.
+ * @return ESP_OK on admission. Read deleted_count and last_error for completion.
+ */
+esp_err_t recorder_service_delete_batch(const recorder_service_target_t *const *targets,
+                                        size_t count, uint32_t *operation_id);
+/**
+ * @brief Cancel unstarted removals in a pending batch. Stale requests are ignored.
+ * @param operation_id Identifier returned by recorder_service_delete_batch().
+ */
+void recorder_service_cancel_delete_batch(uint32_t operation_id);
 
 #ifdef __cplusplus
 }

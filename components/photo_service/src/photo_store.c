@@ -153,9 +153,7 @@ static esp_err_t _photo_check_mount(const sd_storage_service_usage_t *usage,
     {
         return ESP_ERR_INVALID_STATE;
     }
-    const int length = snprintf(dir_path, dir_bytes, "%s/DCIM",
-                                snapshot.mount_path);
-    if (length < 0 || (size_t)length >= dir_bytes)
+    if (!_photo_path(dir_path, dir_bytes, snapshot.mount_path, PHOTO_DIRECTORY))
     {
         return ESP_ERR_INVALID_SIZE;
     }
@@ -200,6 +198,30 @@ static int _photo_entry_stat(const char *dir_path, const struct dirent *entry,
         return errno == ENOENT ? 1 : -1;
     }
     return S_ISREG(info->st_mode) ? 0 : 1;
+}
+
+esp_err_t photo_service_relative_path(const char *name, char *path,
+                                      size_t capacity)
+{
+    if (path == NULL)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (capacity == 0U)
+    {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    if (name == NULL || !_photo_visible_image_name(name))
+    {
+        path[0] = '\0';
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!_photo_path(path, capacity, PHOTO_DIRECTORY, name))
+    {
+        path[0] = '\0';
+        return ESP_ERR_INVALID_SIZE;
+    }
+    return ESP_OK;
 }
 
 esp_err_t photo_store_save(const sd_storage_service_usage_t *usage,

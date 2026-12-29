@@ -19,6 +19,7 @@ static DIR *_test_opendir(const char *path);
 static struct dirent *_test_readdir(DIR *directory);
 static int _test_fflush(FILE *file);
 static FILE *_test_fopen(const char *path, const char *mode);
+static int _test_remove(const char *path);
 static esp_err_t _test_storage_snapshot(sd_storage_service_snapshot_t *snapshot);
 static void *_test_calloc(size_t count, size_t size);
 static bool s_fail_scan_allocation;
@@ -27,12 +28,14 @@ static bool s_fail_scan_allocation;
 #define readdir _test_readdir
 #define fflush _test_fflush
 #define fopen _test_fopen
+#define remove _test_remove
 #define sd_storage_service_get_snapshot _test_storage_snapshot
 #include "../../src/recorder_service.c"
 #undef opendir
 #undef readdir
 #undef fflush
 #undef fopen
+#undef remove
 #undef sd_storage_service_get_snapshot
 #undef calloc
 
@@ -65,6 +68,25 @@ static bool s_old_paused;
 static unsigned s_old_snapshots;
 static bool s_replace_on_unlock;
 static unsigned s_file_opens;
+static bool s_cancel_after_removal;
+
+static int _test_remove(const char *path)
+{
+    const int result = remove(path);
+    if (result == 0 && s_recorder.pending_batch_id != 0U)
+    {
+        assert(fake_sd_leases(SD_STORAGE_SERVICE_USAGE_MAINTENANCE) == 1U);
+        if (s_cancel_after_removal)
+        {
+            recorder_service_cancel_delete_batch(s_recorder.pending_batch_id);
+        }
+        else
+        {
+            fake_sd_mutate(false);
+        }
+    }
+    return result;
+}
 
 static FILE *_test_fopen(const char *path, const char *mode)
 {
@@ -157,6 +179,30 @@ static void _assert_mounted(bool mounted)
     sd_storage_service_snapshot_t snapshot;
     assert(sd_storage_service_get_snapshot(&snapshot) == ESP_OK);
     assert(snapshot.mounted == mounted);
+}
+
+/* Interrupt a two-item batch exactly after the first filesystem mutation. */
+static void _test_batch_interruption(bool cancel)
+{
+    assert(_recorder_start_now() == ESP_OK);
+    _recorder_finish(ESP_OK, 0);
+    assert(s_recorder.file_count == 2U);
+    recorder_service_target_t targets[] = {s_index_files[0].target, s_index_files[1].target};
+    const recorder_command_t batch =
+    {
+        .type = RECORDER_COMMAND_DELETE_BATCH, .operation_id = 1U,
+        .targets = targets, .target_count = 2U,
+    };
+    s_cancel_after_removal = cancel;
+    s_recorder.pending_batch_id = batch.operation_id;
+    s_recorder.snapshot.deleted_count = 0U;
+    assert(_recorder_delete_now(&batch) == ESP_ERR_INVALID_STATE);
+    s_recorder.pending_batch_id = 0U;
+    assert(s_recorder.snapshot.deleted_count == 1U);
+    assert(s_recorder.index_valid && s_recorder.file_count == 1U);
+    assert(strcmp(s_index_files[0].target.name, targets[1].name) == 0);
+    assert(s_recorder.index_revision == targets[0].revision + (cancel ? 1U : 2U));
+    assert(fake_sd_leases(SD_STORAGE_SERVICE_USAGE_MAINTENANCE) == 0U);
 }
 
 int main(void)
@@ -267,6 +313,8 @@ int main(void)
     assert(files[0].target.generation == expected_generation);
     assert(files[0].target.revision == expected_revision);
     _recorder_refresh_index(NULL);
+    _test_batch_interruption(false);
+    _test_batch_interruption(true);
     /* A different consumer keeps its generation while startup rolls back. */
     audio_service_lease_t background = {0};
     assert(audio_service_acquire(AUDIO_SERVICE_SESSION_PLAYBACK, &background) == ESP_OK);

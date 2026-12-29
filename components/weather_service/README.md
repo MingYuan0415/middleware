@@ -27,6 +27,12 @@ Public header `include/weather_service.h`:
 - `weather_service_display_acquire()` also accepts a previous-location flag.
   Release every acquired snapshot with `weather_service_snapshot_release()`.
 - `weather_service_is_available()`: whether the public API is available.
+- `weather_service_alert_window()` uses UTC seconds. A warning becomes active
+  at its start time (or issue time if absent) and ends at its expiry time.
+- `weather_service_alert_summary()` returns each phase in dataset order, the
+  active count, a borrowed pointer to the first active warning and the next
+  transition time (`next_change`, zero if unknown). The count excludes cancelled
+  and expired warnings and datasets marked unavailable, stale or expired.
 - Publishes the SNAPSHOT subtype of `WEATHER_SERVICE_MSG` (coalescible UI
   notification).
 

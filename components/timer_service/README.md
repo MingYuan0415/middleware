@@ -12,12 +12,14 @@ Public header `include/timer_service.h`:
 - `timer_service_init()` / `deinit()`: initialize or stop the service; the
   configuration provides `monotonic_time_us` and an optional completion
   callback.
-- `timer_service_get_snapshot()`: reads the unified snapshot (state of the three
-  timers, remaining or elapsed time, focus work/break durations, and focus
-  cycle count).
+- `timer_service_get_snapshot()` reports timer states, remaining or elapsed
+  time, focus work/break durations and cycle count. Stopwatch fields include
+  `stopwatch_lap_count`, `stopwatch_last_lap_ms` and `stopwatch_fastest_lap_ms`.
 - `timer_service_countdown_start()` / `pause()` / `resume()` / `reset()`:
   countdown control.
-- `timer_service_stopwatch_start()` / `pause()` / `reset()`: stopwatch control.
+- `timer_service_stopwatch_start()` starts or resumes the stopwatch.
+  `timer_service_stopwatch_lap()` records a lap while running. Pausing preserves
+  lap history and excludes paused time from the current lap. Reset clears all laps.
 - `timer_service_focus_start()` / `pause()` / `resume()` / `reset()`: focus
   cycle control.
 - Completion event type `timer_service_completion_event_t` (countdown or focus

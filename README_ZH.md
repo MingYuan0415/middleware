@@ -14,12 +14,13 @@
 | `app_storage` | 在注入根目录下提供按应用隔离的文件存储：严格名称校验、带 CRC 信封、`fsync`+`rename` 原子替换与临时文件恢复 | `freertos`、`vfs`（私有） |
 | `power_service` | 通过板级 ops 表采样电源后端，轮询可选中断，缓存快照并发布状态/IRQ 事件，并提供两路磁传感器、电机和 V1.0 LED 的可选诊断 | `event_bus`；`mt_log`、`esp_timer`（私有） |
 | `imu_service` | 周期采样 QMI8658C 适配器，缓存带 sequence 的三轴快照并发布状态/中断事件 | `event_bus`；`mt_log`、`esp_timer`（私有） |
+| [`compass_service`](components/compass_service/README_ZH.md) | 配对 IMU 与磁力计缓存样本，完成六面校准、倾角补偿与双磁力计方位角计算 | `esp_timer`、`heap`、`imu_service`、`power_service`（私有） |
 | `audio_service` | 以独占租约管理 BSP ES8311/NS4150B 全双工 PCM、音量、静音和 PA 生命周期 | `bsp`；`freertos`、`mt_log`（私有） |
 | `camera_service` | 三缓冲预览，P4 为 320x480 RGB565，ESP32-S31 ESP-Mosaico 为 480x480 RGB565 | `bsp`、`freertos`、`heap`、`esp_driver_ppa`（私有） |
 | `photo_service` | 照片索引、图像解码与 PNG 保存（P4 存至 SD，ESP32-S31 存至内置 MicroTech 介质的 `DCIM`） | `freertos`、`heap`、`sd_storage_service`、`vfs`、`espressif__libpng`、`espressif__esp_new_jpeg`（私有） |
 | `sd_storage_service` | 通过板级适配器管理单个存储卷的生命周期，不绑定 SDSPI/SDMMC 实现。公开阶段/代际快照、容量查询、格式化，并以代际校验的 ACCESS/SESSION/MAINTENANCE 使用权协调消费者 | `freertos`、`mt_log`（私有） |
 | `file_service` | 专属 worker 执行异步存储控制与 UTF-8 文件浏览；4 个会话、16 项批次、初始化时 PSRAM 优先有界池、槽引用队列、复制结果、带代次/修订号的删除与维护确认 | `sd_storage_service`；`fatfs`、`freertos`、`heap`、`mt_log`（私有） |
-| `timer_service` | 以单调时间维护倒计时、秒表和专注阶段，提供线程安全 snapshot、完成回调与命令状态机 | `esp_common`、`freertos` |
+| `timer_service` | 以单调时间维护倒计时、秒表分段和专注阶段，提供线程安全快照和完成回调 | `esp_common`、`freertos` |
 | `recorder_service` | 独占录音音频会话和 SD WAV 文件；专属 worker 执行录音、播放、删除和 finalize；扫描持 ACCESS，录音/播放持 SESSION，容量、代次及内容修订均来自 SD owner，UI 只读缓存 | `audio_service`、`sd_storage_service`；`esp_timer`、`mt_log`（私有） |
 | `system_pm` | 串行执行外设休眠钩子、ESP32 轻睡眠与唤醒恢复，并管理 CPU 最高频率锁 | `mt_log` 和 ESP-IDF PM/GPIO/硬件支持组件（私有） |
 | `time_service` | 维护配置的本地时区（产品默认 `CST-8`）、RTC/日历 alarm 桥接、时钟可信度和系统级异步 SNTP 同步 | `event_bus`、`nv_storage`、网络栈等（私有） |
@@ -32,7 +33,7 @@
 | [`device_link_network`](components/device_link_network/README_ZH.md) | 在已认证的 Stream 上复用手机 TCP 连接，管理接收窗口和通道请求 | `ble_runtime`、FreeRTOS |
 | [`network_http`](components/network_http/README_ZH.md) | 管理 ESP HTTP 客户端和手机出口的设备端 TLS 传输 | `device_link_network`、ESP HTTP 客户端、mbedTLS |
 | [`network_service`](components/network_service/README_ZH.md) | 为每次 HTTP 请求选择 Wi-Fi 或已授权的手机共享，跟踪路由代次 | `network_http`、`time_service`、ESP HTTP 客户端 |
-| `weather_service` | 从 NVS 恢复手机位置或使用 IP 定位，发布不可变快照并对 IP 结果执行 A/B 缓存。 | `event_bus`、NVS、HTTP、cJSON、FreeRTOS、heap |
+| `weather_service` | 从 NVS 恢复手机位置或使用 IP 定位，发布不可变快照，计算预警阶段并对 IP 结果执行 A/B 缓存。 | `event_bus`、NVS、HTTP、cJSON、FreeRTOS、heap |
 | `music_service` | 负责 QQ 音乐扫码登录、个人/推荐/收藏歌单、歌曲 URL/歌词/封面获取，以及有界可编辑播放队列与通过 `audio_service` 独占租约播放 MP3/AAC/FLAC 流；发布不可变快照与小体积播放状态 | `event_bus`；HTTP、cJSON、esp_audio_codec、esp_new_jpeg、NVS、audio_service、time_service 与 FreeRTOS（私有） |
 | `chore_service` | 单一后台杂活 worker：任意任务可提交一次性或周期 job（固定槽位池、协作式取消、挂起后不追补），用于不便在 GUI worker 或调用上下文执行的短时有界工作；禁止 LVGL 调用与长阻塞 | `mt_log`、`esp_timer`、`freertos`、`heap`（私有） |
 | `device_link` | Device Link 1.1 fixed-binary 编解码与单 slot 操作引擎；不拥有 NimBLE | 无 |
@@ -84,6 +85,8 @@ idf_component_register(SRCS "app.c" REQUIRES connectivity_manager event_bus)
 - `chore_service` 的 job 是短时有界回调：运行在单 worker 上，串行执行；`run` 须主动轮询取消令牌并及时返回，不得调用 LVGL、发起同步 HTTP 或无限等待。`submit` 成功后参数所有权转移给服务，`release` 在完成、取消或关闭后于 worker 上恰好执行一次；`cancel` 是协作式静默等待（返回即保证 `release` 已执行），拒绝 worker 自身调用。周期 job 从完成时刻固定延迟调度，挂起期间到期不追补，唤醒后最多立即补一次。`suspend`/`resume` 遵循仓库 PAUSE/RESUME 握手（超时回滚），整笔事务由独立生命周期锁串行，杜绝相反命令合并与 ack 互擦；停机会用 STOPPED 位唤醒在途挂起/恢复等待者，不会死锁。job 类 API 可在任意任务调用且与 `deinit` 并发安全：进程生命周期的接纳门先原子关闭、排空在途调用，新实例以新 epoch 重开接纳并沿用单调槽位代际，旧句柄永不指向新实例；仅 init 与并发 deinit 要求调用方串行化。休眠协调中该服务最先挂起、最后恢复。
 - 运行时调用 `camera_service_init(ops)` 和 `camera_service_deinit()`，BSP 操作表必须在此期间保持有效。
   UI 调用 `camera_service_start()` 和 `camera_service_stop()`，与初始化和反初始化错开执行。
+  `camera_service_get_capabilities()` 返回扩展插槽、镜像和补光能力以及轮询间隔。
+  服务按采集帧率选择轮询间隔。UYVY 转换支持镜像，补光取决于 BSP 的 `set_light` 操作。
   P4 从 1280x960 RGB565 帧中央裁出 640x960 区域，对每个 2x2 像素块按通道求平均，生成 320x480 预览。
   ESP-Mosaico 从 640x480 UYVY 帧中央裁出 480x480 区域，逆时针旋转 270 度后垂直翻转，按 BT.601 有限范围转换为 RGB565。
   两款产品都使用阻塞式 PPA，行尾有填充或硬件不可用时由 CPU 处理。
@@ -94,7 +97,8 @@ idf_component_register(SRCS "app.c" REQUIRES connectivity_manager event_bus)
   在 LVGL 定时器内，首次以 `camera_preview_t view = {0}` 调用 `camera_service_acquire_preview(session, &view)`。
   后续传回同一个 `view` 交换帧，返回 `ESP_ERR_NOT_FOUND` 时原 `view` 仍然有效。
   用 `camera_service_release_preview(session, &view)` 归还帧。停流失败或仍有借帧时，反初始化会保留会话并返回错误，运行时在释放 BSP 前重试。
-- `photo_service.h` 同时只接收一个后台任务。保存时获取 SESSION 租约并复制预览帧，加载时获取 ACCESS 租约。
+- `photo_service_relative_path()` 校验可见图片文件名，生成 `PHOTO_DIRECTORY` 下相对于挂载点的路径。
+  照片服务同时只接收一个后台任务。保存时获取 SESSION 租约并复制预览帧，加载时获取 ACCESS 租约。
 `photo_service_retain()` 为已完成任务增加一次引用，轮询结果在最后一个引用释放前有效。后台任务在发布结果前释放存储卷租约。
 已接收的保存任务在调用方释放后继续执行。编码器逐行将 RGB565 展开为 RGB888。后台任务将无损 PNG
 写入独占临时文件，同步并关闭后以空闲文件名发布（如 `DCIM/IMG00001.PNG`），再递增内容修订号。
@@ -106,7 +110,8 @@ idf_component_register(SRCS "app.c" REQUIRES connectivity_manager event_bus)
 支持 PNG 与基线 JPEG（`.jpg`、`.jpeg`、`.png` 扩展名不区分大小写），文件名最长 255 字节。
 解码限制为每个文件 4 MiB、单边 2048 像素、总计 2,097,152 像素。大图等比缩小，小图保持原尺寸。
 非隔行、无透明度的 8 位 RGB PNG 在宽高恰好各缩小一半时，采用与相机预览相同的 2x2 RGB565 均值算法。
-- `recorder_service` 的公开 start/pause/resume/stop/play/delete 只接纳命令并立即返回；实际文件系统和音频 I/O 在 Recorder 专属 worker 串行执行。不得把录音或播放主循环提交到 `chore_service`；Chore 仅用于短时、有明确上限的索引、容量和元数据任务。
+- `recorder_service` 异步受理录音、播放和删除命令。专属 worker 在同一维护租约下
+  完成批量删除，每次删除前核对原始挂载代次和内容修订号。不得把录音或播放主循环提交到 `chore_service`；Chore 仅用于短时、有明确上限的索引、容量和元数据任务。
 
 显示 TE 同步不属于 middleware 服务 API。BSP 通过 `bsp_display_port_t.te` 导出 GPIO13 上升沿、所选 SPI 频率（项目经验默认 40 MHz；80 MHz 为超规格实验）、4 data lines 和当前 16 bpp 物理参数；`layers/app_manager` 仅在 `te.enabled` 为 true 时启用 TE sync，并补充 adapter 默认 13/1 ms、66% 刷新窗口；当前 S3 profile 关闭 TE。
 

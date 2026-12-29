@@ -58,6 +58,9 @@ typedef struct timer_service_snapshot
     uint32_t countdown_remaining_ms;
     timer_service_state_t stopwatch_state;
     uint64_t stopwatch_elapsed_ms;
+    uint32_t stopwatch_lap_count;
+    uint64_t stopwatch_last_lap_ms;
+    uint64_t stopwatch_fastest_lap_ms;
     timer_service_state_t focus_state;
     timer_service_focus_phase_t focus_phase;
     uint32_t focus_remaining_ms;
@@ -77,6 +80,14 @@ esp_err_t timer_service_countdown_reset(void);
 
 esp_err_t timer_service_stopwatch_start(void);
 esp_err_t timer_service_stopwatch_pause(void);
+/**
+ * @brief Record a stopwatch lap and update the last and fastest lap times.
+ *
+ * @return ESP_OK on success.
+ * @return ESP_ERR_INVALID_STATE if the timer service is uninitialized or the
+ *         stopwatch is not running.
+ */
+esp_err_t timer_service_stopwatch_lap(void);
 esp_err_t timer_service_stopwatch_reset(void);
 
 esp_err_t timer_service_focus_start(uint32_t work_ms, uint32_t break_ms);

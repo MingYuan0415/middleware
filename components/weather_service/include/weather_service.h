@@ -209,6 +209,52 @@ typedef struct weather_service_alerts
     weather_service_alert_t items[WEATHER_SERVICE_MAX_ALERTS];
 } weather_service_alerts_t;
 
+/** @brief Display phase of one weather alert. */
+typedef enum weather_service_alert_phase
+{
+    WEATHER_SERVICE_ALERT_UNKNOWN = 0,
+    WEATHER_SERVICE_ALERT_UPCOMING,
+    WEATHER_SERVICE_ALERT_ACTIVE,
+    WEATHER_SERVICE_ALERT_ENDED,
+    WEATHER_SERVICE_ALERT_CANCELLED,
+} weather_service_alert_phase_t;
+
+/** @brief Alert phase and its next half-open interval boundary. */
+typedef struct weather_service_alert_window
+{
+    weather_service_alert_phase_t phase;
+    int64_t next_change;
+} weather_service_alert_window_t;
+
+/** @brief Per-item phases and active warnings at a single instant. */
+typedef struct weather_service_alert_summary
+{
+    const weather_service_alert_t *first; /**< Borrowed first active warning, or NULL. */
+    unsigned count; /**< Number of active warnings. */
+    int64_t next_change; /**< Earliest future start or expiry, or zero. */
+    weather_service_alert_phase_t phases[WEATHER_SERVICE_MAX_ALERTS]; /**< In dataset order. */
+} weather_service_alert_summary_t;
+
+/**
+ * @brief Resolve one warning on the half-open interval from start (or issue) to expiry.
+ * @param alert Borrowed alert item.
+ * @param meta Dataset freshness metadata.
+ * @param now Current UTC epoch seconds.
+ * @return Resolved phase and next transition time, or zero when unknown.
+ */
+weather_service_alert_window_t weather_service_alert_window(
+    const weather_service_alert_t *alert,
+    const weather_service_dataset_meta_t *meta, int64_t now);
+
+/**
+ * @brief Summarize active warnings and the next start or expiry in the borrowed dataset.
+ * @param alerts Borrowed alert dataset, or NULL.
+ * @param now Current UTC epoch seconds.
+ * @return Active count, borrowed first active item, and next transition time.
+ */
+weather_service_alert_summary_t weather_service_alert_summary(
+    const weather_service_alerts_t *alerts, int64_t now);
+
 /** @brief Immutable service-owned weather snapshot. */
 typedef struct weather_service_snapshot
 {

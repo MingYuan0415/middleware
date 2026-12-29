@@ -1,6 +1,7 @@
 idf_component_register(
     SRCS
         "src/weather_service.c"
+        "src/weather_service_alerts.c"
         "src/weather_service_cache.c"
         "src/weather_service_parse.c"
         "src/weather_service_port.c"

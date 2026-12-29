@@ -396,6 +396,23 @@ esp_err_t connectivity_manager_cancel(
     connectivity_manager_operation_id_t operation_id);
 
 /**
+ * @brief Decode and validate one encoded connectivity status snapshot.
+ *
+ * Rejects null pointers, size mismatches, invalid boolean representations,
+ * out-of-range enumerations, zero generations, terminal snapshots without an
+ * operation identity, and unterminated SSID buffers. The payload may be
+ * unaligned and may alias @p status.
+ *
+ * @param payload points to the encoded snapshot bytes.
+ * @param size is the encoded snapshot byte count.
+ * @param status receives the validated snapshot on success.
+ * @return true when the payload is a valid snapshot; false otherwise.
+ */
+bool connectivity_manager_decode_status(
+    const void *payload, size_t size,
+    connectivity_manager_status_snapshot_t *status);
+
+/**
  * @brief Read the cached global connectivity snapshot.
  *
  * @param snapshot receives a password-free immutable copy.

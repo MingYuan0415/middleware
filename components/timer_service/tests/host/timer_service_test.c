@@ -67,6 +67,61 @@ static void _test_timer_snapshot_precision(void)
     assert(timer_service_focus_reset() == ESP_OK);
 }
 
+static void _test_timer_stopwatch_laps(void)
+{
+    timer_service_snapshot_t snapshot;
+
+    assert(timer_service_stopwatch_lap() == ESP_ERR_INVALID_STATE);
+    assert(timer_service_stopwatch_start() == ESP_OK);
+    assert(timer_service_get_snapshot(&snapshot) == ESP_OK);
+    const uint32_t generation = snapshot.generation;
+    assert(snapshot.stopwatch_lap_count == 0U);
+    assert(snapshot.stopwatch_last_lap_ms == 0U);
+    assert(snapshot.stopwatch_fastest_lap_ms == 0U);
+
+    s_now_us += 10000000;
+    assert(timer_service_stopwatch_lap() == ESP_OK);
+    assert(timer_service_get_snapshot(&snapshot) == ESP_OK);
+    assert(snapshot.generation == generation + 1U);
+    assert(snapshot.stopwatch_elapsed_ms == 10000U);
+    assert(snapshot.stopwatch_lap_count == 1U);
+    assert(snapshot.stopwatch_last_lap_ms == 10000U);
+    assert(snapshot.stopwatch_fastest_lap_ms == 10000U);
+
+    s_now_us += 5000000;
+    assert(timer_service_stopwatch_lap() == ESP_OK);
+    assert(timer_service_get_snapshot(&snapshot) == ESP_OK);
+    assert(snapshot.stopwatch_lap_count == 2U);
+    assert(snapshot.stopwatch_last_lap_ms == 5000U);
+    assert(snapshot.stopwatch_fastest_lap_ms == 5000U);
+
+    s_now_us += 2000000;
+    assert(timer_service_stopwatch_pause() == ESP_OK);
+    assert(timer_service_stopwatch_lap() == ESP_ERR_INVALID_STATE);
+    s_now_us += 8000000;
+    assert(timer_service_stopwatch_start() == ESP_OK);
+    s_now_us += 4000000;
+    assert(timer_service_stopwatch_lap() == ESP_OK);
+    assert(timer_service_get_snapshot(&snapshot) == ESP_OK);
+    assert(snapshot.stopwatch_elapsed_ms == 21000U);
+    assert(snapshot.stopwatch_lap_count == 3U);
+    assert(snapshot.stopwatch_last_lap_ms == 6000U);
+    assert(snapshot.stopwatch_fastest_lap_ms == 5000U);
+
+    assert(timer_service_stopwatch_reset() == ESP_OK);
+    assert(timer_service_get_snapshot(&snapshot) == ESP_OK);
+    assert(snapshot.stopwatch_elapsed_ms == 0U);
+    assert(snapshot.stopwatch_lap_count == 0U);
+    assert(snapshot.stopwatch_last_lap_ms == 0U);
+    assert(snapshot.stopwatch_fastest_lap_ms == 0U);
+    assert(timer_service_stopwatch_start() == ESP_OK);
+    s_now_us += 1000000;
+    assert(timer_service_stopwatch_lap() == ESP_OK);
+    assert(timer_service_get_snapshot(&snapshot) == ESP_OK);
+    assert(snapshot.stopwatch_lap_count == 1U && snapshot.stopwatch_last_lap_ms == 1000U);
+    assert(timer_service_stopwatch_reset() == ESP_OK);
+}
+
 int main(void)
 {
     const timer_service_config_t config =
@@ -136,6 +191,7 @@ int main(void)
     assert(timer_service_focus_reset() == ESP_OK);
     assert(timer_service_deinit() == ESP_OK);
     assert(timer_service_get_snapshot(&snapshot) == ESP_ERR_INVALID_STATE);
+    assert(timer_service_stopwatch_lap() == ESP_ERR_INVALID_STATE);
 
     /* Zero-length inputs are rejected instead of arming an instantly complete
      * or endlessly looping interval. */
@@ -157,6 +213,7 @@ int main(void)
     assert(snapshot.countdown_state == TIMER_SERVICE_PAUSED);
     assert(timer_service_countdown_reset() == ESP_OK);
     _test_timer_snapshot_precision();
+    _test_timer_stopwatch_laps();
     assert(timer_service_deinit() == ESP_OK);
     return 0;
 }

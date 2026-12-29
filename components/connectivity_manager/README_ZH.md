@@ -103,6 +103,9 @@ Wi-Fi 策略 worker 持有已保存网络列表，执行限时自动恢复或前
   只有一个终态，包括存储和射频失败路径。
 - `connectivity_manager_get_status()` / `get_scan_snapshot()` / `get_profiles()`：
   读取不含密码的不可变状态、扫描或已保存网络快照。
+- `connectivity_manager_decode_status()` 可读取未对齐的状态事件，将有效快照复制到调用方缓冲区。
+  它检查指针、负载大小、布尔值、枚举范围、非零代次、终态操作 ID 和各 SSID 的 NUL 结尾。
+  校验失败返回 `false`。
 - 通过 `EVENT_BUS_DECLARE_ID(CONNECTIVITY_MANAGER_MSG)` 发布状态、扫描和网络列表事件。
 
 ## 已保存网络

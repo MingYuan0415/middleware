@@ -239,6 +239,29 @@ static void _photo_remove_tree(const char *path)
     }
 }
 
+static void test_relative_path(void)
+{
+    char path[64] = "old";
+    assert(photo_service_relative_path(NULL, path, sizeof(path)) == ESP_ERR_INVALID_ARG);
+    assert(path[0] == '\0');
+    assert(photo_service_relative_path("a.PNG", NULL, sizeof(path)) == ESP_ERR_INVALID_ARG);
+    assert(photo_service_relative_path("MiXeD.JpEg", path, sizeof(path)) == ESP_OK);
+    assert(strcmp(path, "DCIM/MiXeD.JpEg") == 0);
+    assert(photo_service_relative_path("a.PNG", path, sizeof("DCIM/a.PNG")) == ESP_OK);
+    assert(strcmp(path, "DCIM/a.PNG") == 0);
+    assert(photo_service_relative_path("", path, sizeof(path)) == ESP_ERR_INVALID_ARG);
+    assert(photo_service_relative_path(".hidden.png", path, sizeof(path)) == ESP_ERR_INVALID_ARG);
+    assert(photo_service_relative_path("notes.txt", path, sizeof(path)) == ESP_ERR_INVALID_ARG);
+    assert(path[0] == '\0');
+    assert(photo_service_relative_path("../evil.png", path, sizeof(path)) == ESP_ERR_INVALID_ARG);
+    assert(photo_service_relative_path("dir/evil.png", path, sizeof(path)) == ESP_ERR_INVALID_ARG);
+    assert(path[0] == '\0');
+    assert(photo_service_relative_path("a.PNG", path, sizeof("DCIM/a.PNG") - 1U) ==
+           ESP_ERR_INVALID_SIZE);
+    assert(path[0] == '\0');
+    assert(photo_service_relative_path("a.PNG", path, 0U) == ESP_ERR_INVALID_SIZE);
+}
+
 static void test_no_card_and_arguments(void)
 {
     static const uint16_t pixels[PIXEL_COUNT];
@@ -955,6 +978,7 @@ int main(void)
     };
     assert(sd_storage_service_register_mount_ops(&ops) == ESP_OK);
 
+    test_relative_path();
     test_no_card_and_arguments();
     test_save_roundtrip_and_inflight_lease();
     test_pending_release_and_unmount();

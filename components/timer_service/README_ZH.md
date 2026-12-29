@@ -9,9 +9,12 @@
 公共头 `include/timer_service.h`：
 
 - `timer_service_init()` / `deinit()`：初始化或停止服务；配置提供 `monotonic_time_us` 与可选完成回调。
-- `timer_service_get_snapshot()`：读取统一快照（三种计时器状态、剩余或已用时间、专注工作/休息时长与周期数）。
+- `timer_service_get_snapshot()` 返回三种计时器的状态、剩余或已用时间、专注工作与休息时长及周期数。
+  秒表还提供分段数 `stopwatch_lap_count`、最近分段用时 `stopwatch_last_lap_ms`
+  和最快分段用时 `stopwatch_fastest_lap_ms`。
 - `timer_service_countdown_start()` / `pause()` / `resume()` / `reset()`：倒计时控制。
-- `timer_service_stopwatch_start()` / `pause()` / `reset()`：秒表控制。
+- `timer_service_stopwatch_start()` 启动或继续秒表。运行时调用 `timer_service_stopwatch_lap()`
+  记录分段。暂停保留分段记录，暂停时间从当前分段用时中扣除。重置清空全部分段。
 - `timer_service_focus_start()` / `pause()` / `resume()` / `reset()`：专注周期控制。
 - 完成事件类型 `timer_service_completion_event_t`（倒计时或专注周期）。
 

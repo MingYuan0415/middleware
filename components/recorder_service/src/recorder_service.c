@@ -67,6 +67,7 @@ typedef enum recorder_command_type
     RECORDER_COMMAND_PLAY,
     RECORDER_COMMAND_STOP_PLAYBACK,
     RECORDER_COMMAND_DELETE,
+    RECORDER_COMMAND_DELETE_BATCH,
     RECORDER_COMMAND_REFRESH_INDEX,
     RECORDER_COMMAND_SHUTDOWN,
 } recorder_command_type_t;
@@ -75,7 +76,12 @@ typedef struct recorder_command
 {
     recorder_command_type_t type;
     uint32_t operation_id;
-    recorder_service_target_t target;
+    size_t target_count;
+    union
+    {
+        recorder_service_target_t target;
+        recorder_service_target_t *targets; /**< Owned by the worker when target_count exceeds one. */
+    };
 } recorder_command_t;
 
 /** @brief Fixed capture format of the WAV files this service writes. */
@@ -185,6 +191,7 @@ typedef struct recorder_runtime
     uint32_t accumulated_duration_ms;
     bool stop_requested;
     bool stopping;
+    uint32_t pending_batch_id;
     atomic_bool task_running;
     bool scan_active;
     bool playback;
@@ -288,15 +295,6 @@ static esp_err_t _recorder_volume_path(const char *relative_path, char *out,
     return ESP_OK;
 }
 
-/**
- * @brief Whether a target names one direct child of the recording directory.
- *
- * The basename must not contain a separator, so nothing can escape the
- * directory, and "." / ".." are rejected as entries. A filename merely
- * containing two dots in the middle ("memo..2.wav") is legitimate: scanning
- * lists it, so play and delete must accept it too. Rejecting it outright left
- * such rows visible but permanently inoperable.
- */
 /**
  * @brief Whether a target names one direct child of the recording directory.
  *
@@ -1712,8 +1710,21 @@ esp_err_t recorder_service_deinit(void)
     }
     _recorder_lock();
     s_recorder.stopping = true;
+    bool pending = s_recorder.snapshot.operation_pending;
     _recorder_unlock();
     const int64_t deadline = esp_timer_get_time() + 5000000LL;
+    /* An admitted command may still be transferring its targets to the queue. */
+    while (pending)
+    {
+        if (esp_timer_get_time() >= deadline)
+        {
+            return ESP_ERR_TIMEOUT;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10U));
+        _recorder_lock();
+        pending = s_recorder.snapshot.operation_pending;
+        _recorder_unlock();
+    }
     if (s_recorder.command_queue != NULL)
     {
         if (!s_recorder.command_shutdown_sent)
@@ -2198,6 +2209,15 @@ static esp_err_t _recorder_stop_now(void)
     return result;
 }
 
+static bool _recorder_target_current(const recorder_service_target_t *target,
+                                     const sd_storage_service_usage_t *usage)
+{
+    sd_storage_service_snapshot_t storage;
+    return target->generation == usage->generation &&
+           sd_storage_service_get_snapshot(&storage) == ESP_OK && storage.mounted &&
+           target->generation == storage.generation && target->revision == storage.revision;
+}
+
 static esp_err_t _recorder_play_now(const recorder_service_target_t *target)
 {
     if (!s_initialized ||
@@ -2225,13 +2245,7 @@ static esp_err_t _recorder_play_now(const recorder_service_target_t *target)
     {
         return usage_result;
     }
-    sd_storage_service_snapshot_t storage = {0};
-    const bool target_current = sd_storage_service_get_snapshot(&storage) == ESP_OK &&
-                                storage.mounted &&
-                                target->generation == s_recorder.usage.generation &&
-                                target->generation == storage.generation &&
-                                target->revision == storage.revision;
-    if (!target_current)
+    if (!_recorder_target_current(target, &s_recorder.usage))
     {
         _recorder_usage_release(false, ESP_ERR_INVALID_STATE);
         return ESP_ERR_INVALID_STATE;
@@ -2329,66 +2343,94 @@ static esp_err_t _recorder_stop_playback_now(void)
     return result;
 }
 
-static esp_err_t _recorder_delete_now(const recorder_service_target_t *target)
+static esp_err_t _recorder_delete_now(const recorder_command_t *command)
 {
-    if (!s_initialized ||
-            memchr(target->name, '\0', sizeof(target->name)) == NULL)
-    {
-        return ESP_ERR_INVALID_ARG;
-    }
+    const bool batch = command->type == RECORDER_COMMAND_DELETE_BATCH;
+    const recorder_service_target_t *targets = command->target_count > 1U ?
+        command->targets : &command->target;
     _recorder_lock();
-    const bool busy = s_recorder.snapshot.state == RECORDER_SERVICE_RECORDING ||
-                      s_recorder.snapshot.state == RECORDER_SERVICE_PAUSED ||
-                      s_recorder.snapshot.state == RECORDER_SERVICE_PLAYING;
+    const recorder_service_state_t state = s_recorder.snapshot.state;
+    const bool cancelled = batch && s_recorder.pending_batch_id != command->operation_id;
     _recorder_unlock();
-    if (busy)
+    if (cancelled || state == RECORDER_SERVICE_RECORDING || state == RECORDER_SERVICE_PAUSED)
     {
         return ESP_ERR_INVALID_STATE;
     }
-    /* Deletion is a maintenance operation: it becomes visible as "busy" to the
-     * storage service so an unmount or format cannot race it. */
+    if (state == RECORDER_SERVICE_PLAYING)
+    {
+        const esp_err_t stop = batch ? _recorder_stop_playback_now() : ESP_ERR_INVALID_STATE;
+        if (stop != ESP_OK)
+        {
+            return stop;
+        }
+    }
+
+    /* The maintenance lease excludes other writers. Publish one content change
+     * after the last successful removal, even on cancellation or partial failure. */
     sd_storage_service_usage_t usage = {0};
-    const esp_err_t usage_result = sd_storage_service_usage_acquire(
-                                       SD_STORAGE_SERVICE_USAGE_MAINTENANCE,
-                                       &usage);
-    if (usage_result != ESP_OK)
+    esp_err_t result = sd_storage_service_usage_acquire(SD_STORAGE_SERVICE_USAGE_MAINTENANCE, &usage);
+    if (result != ESP_OK)
     {
-        return usage_result;
+        return result;
     }
-    sd_storage_service_snapshot_t storage = {0};
-    const bool target_current = sd_storage_service_get_snapshot(&storage) == ESP_OK &&
-                                storage.mounted &&
-                                target->generation == usage.generation &&
-                                target->generation == storage.generation &&
-                                target->revision == storage.revision;
-    if (!target_current)
+    if (!_recorder_target_current(targets, &usage))
     {
-        (void)sd_storage_service_usage_release(&usage);
-        return ESP_ERR_INVALID_STATE;
+        result = ESP_ERR_INVALID_STATE;
     }
-    if (_recorder_prepare_directory(false) != ESP_OK ||
-            !_recorder_path_is_owned(target->name))
+    else if (_recorder_prepare_directory(false) != ESP_OK)
     {
-        (void)sd_storage_service_usage_release(&usage);
-        return ESP_ERR_INVALID_ARG;
+        result = ESP_ERR_INVALID_ARG;
     }
-    errno = 0;
-    const esp_err_t result = remove(target->name) == 0 ? ESP_OK : ESP_FAIL;
-    if (result == ESP_OK)
+    for (size_t i = 0U; result == ESP_OK && i < command->target_count; ++i)
     {
+        if (!_recorder_path_is_owned(targets[i].name))
+        {
+            result = ESP_ERR_INVALID_ARG;
+        }
+    }
+
+    size_t removed = 0U;
+    bool medium_eio = false;
+    while (result == ESP_OK && removed < command->target_count)
+    {
+        const recorder_service_target_t *target = &targets[removed];
         _recorder_lock();
+        const bool stop = s_recorder.stopping ||
+                          (batch && s_recorder.pending_batch_id != command->operation_id);
+        _recorder_unlock();
+        if (stop || !_recorder_target_current(target, &usage))
+        {
+            result = ESP_ERR_INVALID_STATE;
+            break;
+        }
+        if (remove(target->name) != 0)
+        {
+            medium_eio = errno == EIO;
+            result = ESP_FAIL;
+            break;
+        }
+        ++removed;
+        _recorder_lock();
+        s_recorder.snapshot.deleted_count = removed;
         if (strcmp(s_recorder.snapshot.name, target->name) == 0)
         {
             s_recorder.snapshot.name[0] = '\0';
             s_recorder.snapshot.duration_ms = 0U;
             s_recorder.snapshot.bytes = 0U;
-            ++s_recorder.snapshot.generation;
         }
+        ++s_recorder.snapshot.generation;
         _recorder_unlock();
-        (void)sd_storage_service_note_content_change(&usage);
+    }
+    if (removed != 0U)
+    {
+        const esp_err_t changed = sd_storage_service_note_content_change(&usage);
+        if (result == ESP_OK)
+        {
+            result = changed;
+        }
         _recorder_refresh_index(&usage);
     }
-    else if (errno == EIO)
+    if (medium_eio)
     {
         (void)sd_storage_service_usage_report_fault(&usage, result);
     }
@@ -2403,7 +2445,9 @@ static void _recorder_command_complete(const recorder_command_t *command,
     if (s_recorder.snapshot.operation_id == command->operation_id)
     {
         s_recorder.snapshot.operation_pending = false;
-        if (result != ESP_OK || s_recorder.snapshot.state != RECORDER_SERVICE_ERROR)
+        s_recorder.pending_batch_id = 0U;
+        if (result != ESP_OK || s_recorder.snapshot.state != RECORDER_SERVICE_ERROR ||
+                command->type == RECORDER_COMMAND_DELETE_BATCH)
         {
             s_recorder.snapshot.last_error = result;
         }
@@ -2470,7 +2514,8 @@ static void _recorder_command_task(void *argument)
                 result = _recorder_stop_playback_now();
                 break;
             case RECORDER_COMMAND_DELETE:
-                result = _recorder_delete_now(&command.target);
+            case RECORDER_COMMAND_DELETE_BATCH:
+                result = _recorder_delete_now(&command);
                 break;
             case RECORDER_COMMAND_REFRESH_INDEX:
                 /* Housekeeping has no user operation result. Index publication
@@ -2488,6 +2533,10 @@ static void _recorder_command_task(void *argument)
 #ifdef ESP_PLATFORM
         _recorder_stream_reap();
 #endif
+        if (command.target_count > 1U)
+        {
+            free(command.targets);
+        }
         _recorder_command_complete(&command, result);
     }
 #ifdef ESP_PLATFORM
@@ -2501,29 +2550,18 @@ static void _recorder_command_task(void *argument)
 #endif
 }
 
-static esp_err_t _recorder_submit_command(recorder_command_type_t type,
-        const recorder_service_target_t *target)
+static esp_err_t _recorder_enqueue(recorder_command_t *command)
 {
-    if (!s_initialized || s_recorder.command_queue == NULL)
-    {
-        return ESP_ERR_INVALID_STATE;
-    }
-    if ((type == RECORDER_COMMAND_PLAY || type == RECORDER_COMMAND_DELETE) &&
-            (target == NULL ||
-             memchr(target->name, '\0', sizeof(target->name)) == NULL))
-    {
-        return ESP_ERR_INVALID_ARG;
-    }
-    recorder_command_t command =
-    {
-        .type = type,
-    };
+    const recorder_command_type_t type = command->type;
     _recorder_lock();
     if (s_recorder.stopping || s_recorder.snapshot.operation_pending ||
             s_recorder.command_task == NULL ||
             ((type == RECORDER_COMMAND_START || type == RECORDER_COMMAND_PLAY ||
               type == RECORDER_COMMAND_DELETE) &&
-             atomic_load_explicit(&s_recorder.task_running, memory_order_acquire)))
+             atomic_load_explicit(&s_recorder.task_running, memory_order_acquire)) ||
+            (type == RECORDER_COMMAND_DELETE_BATCH &&
+             (s_recorder.snapshot.state == RECORDER_SERVICE_RECORDING ||
+              s_recorder.snapshot.state == RECORDER_SERVICE_PAUSED)))
     {
         _recorder_unlock();
         return ESP_ERR_INVALID_STATE;
@@ -2533,25 +2571,39 @@ static esp_err_t _recorder_submit_command(recorder_command_type_t type,
     {
         ++s_next_operation_id;
     }
-    command.operation_id = s_next_operation_id;
-    if (target != NULL)
-    {
-        command.target = *target;
-    }
-    s_recorder.snapshot.operation_id = command.operation_id;
+    command->operation_id = s_next_operation_id;
+    s_recorder.pending_batch_id = type == RECORDER_COMMAND_DELETE_BATCH ? command->operation_id : 0U;
+    s_recorder.snapshot.operation_id = command->operation_id;
     s_recorder.snapshot.operation_pending = true;
+    s_recorder.snapshot.deleted_count = 0U;
     ++s_recorder.snapshot.generation;
     _recorder_unlock();
-    if (xQueueSend(s_recorder.command_queue, &command, 0U) != pdTRUE)
+    if (xQueueSend(s_recorder.command_queue, command, 0U) != pdTRUE)
     {
-        _recorder_lock();
-        s_recorder.snapshot.operation_pending = false;
-        s_recorder.snapshot.last_error = ESP_ERR_NO_MEM;
-        ++s_recorder.snapshot.generation;
-        _recorder_unlock();
+        _recorder_command_complete(command, ESP_ERR_NO_MEM);
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
+}
+
+static esp_err_t _recorder_submit_command(recorder_command_type_t type,
+        const recorder_service_target_t *target)
+{
+    if (!s_initialized || s_recorder.command_queue == NULL)
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+    recorder_command_t command = {.type = type};
+    if (type == RECORDER_COMMAND_PLAY || type == RECORDER_COMMAND_DELETE)
+    {
+        if (target == NULL || memchr(target->name, '\0', sizeof(target->name)) == NULL)
+        {
+            return ESP_ERR_INVALID_ARG;
+        }
+        command.target = *target;
+        command.target_count = 1U;
+    }
+    return _recorder_enqueue(&command);
 }
 
 esp_err_t recorder_service_start(void)
@@ -2587,4 +2639,71 @@ esp_err_t recorder_service_stop_playback(void)
 esp_err_t recorder_service_delete(const recorder_service_target_t *target)
 {
     return _recorder_submit_command(RECORDER_COMMAND_DELETE, target);
+}
+
+esp_err_t recorder_service_delete_batch(const recorder_service_target_t *const *targets,
+                                        size_t count, uint32_t *operation_id)
+{
+    if (!s_initialized || s_recorder.command_queue == NULL)
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (targets == NULL || operation_id == NULL || count == 0U || count > RECORDER_SERVICE_MAX_FILES)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    for (size_t i = 0U; i < count; ++i)
+    {
+        const recorder_service_target_t *target = targets[i];
+        if (target == NULL || target->name[0] == '\0' ||
+                memchr(target->name, '\0', sizeof(target->name)) == NULL ||
+                target->generation != targets[0]->generation || target->revision != targets[0]->revision)
+        {
+            return ESP_ERR_INVALID_ARG;
+        }
+        for (size_t previous = 0U; previous < i; ++previous)
+        {
+            if (strcmp(target->name, targets[previous]->name) == 0)
+            {
+                return ESP_ERR_INVALID_ARG;
+            }
+        }
+    }
+    recorder_command_t command = {.type = RECORDER_COMMAND_DELETE_BATCH, .target_count = count};
+    if (count == 1U)
+    {
+        command.target = *targets[0];
+    }
+    else
+    {
+        command.targets = malloc(count * sizeof(*command.targets));
+        if (command.targets == NULL)
+        {
+            return ESP_ERR_NO_MEM;
+        }
+        for (size_t i = 0U; i < count; ++i)
+        {
+            command.targets[i] = *targets[i];
+        }
+    }
+    const esp_err_t result = _recorder_enqueue(&command);
+    if (result == ESP_OK)
+    {
+        *operation_id = command.operation_id;
+    }
+    else if (count > 1U)
+    {
+        free(command.targets);
+    }
+    return result;
+}
+
+void recorder_service_cancel_delete_batch(uint32_t operation_id)
+{
+    _recorder_lock();
+    if (s_recorder.pending_batch_id == operation_id)
+    {
+        s_recorder.pending_batch_id = 0U;
+    }
+    _recorder_unlock();
 }

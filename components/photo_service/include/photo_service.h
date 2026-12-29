@@ -1,6 +1,7 @@
 #ifndef __PHOTO_SERVICE_H__
 #define __PHOTO_SERVICE_H__
 
+#include <stddef.h>
 #include <stdint.h>
 #include "esp_err.h"
 
@@ -8,6 +9,7 @@
 extern "C" {
 #endif
 
+#define PHOTO_DIRECTORY "DCIM"
 #define PHOTO_NAME_BYTES 256U
 #if MT_CAMERA_SQUARE
 #define PHOTO_CAPTURE_WIDTH 480U
@@ -44,6 +46,21 @@ uint32_t photo_service_generation(void);
 
 /** @brief Return the current media content revision without performing I/O. */
 uint32_t photo_service_revision(void);
+
+/**
+ * @brief Build a validated path relative to the media mount directory.
+ *
+ * The name must be a single visible image file name without path separators.
+ * A failed call leaves the destination empty when it has usable capacity and
+ * never returns a truncated path.
+ *
+ * @param name Exact image file name inside PHOTO_DIRECTORY.
+ * @param path Destination buffer receiving "DCIM/name" on success.
+ * @param capacity Destination buffer size in bytes.
+ * @return ESP_OK on success; ESP_ERR_INVALID_ARG for a null argument or an
+ *         invalid name; ESP_ERR_INVALID_SIZE when capacity is insufficient.
+ */
+esp_err_t photo_service_relative_path(const char *name, char *path, size_t capacity);
 
 /** @brief Copy a PHOTO_CAPTURE_WIDTH x PHOTO_CAPTURE_HEIGHT RGB565 preview for asynchronous PNG publication.
  * The caller supplies an empty job slot. ESP_ERR_TIMEOUT means another job is busy.

@@ -364,7 +364,6 @@ static esp_err_t fake_release_frame(bsp_camera_frame_t *frame)
     return err;
 }
 
-#if MT_CAMERA_SQUARE
 static esp_err_t _test_set_light(bool enabled)
 {
     pthread_mutex_lock(&g_cam.mu);
@@ -378,7 +377,11 @@ static esp_err_t _test_set_light(bool enabled)
     pthread_mutex_unlock(&g_cam.mu);
     return ESP_OK;
 }
-#endif
+
+const char *bsp_hal_get_camera_left_connector(void)
+{
+    return "TEST";
+}
 
 static struct bsp_camera_ops g_ops =
 {
@@ -511,6 +514,13 @@ static void stop_session(uint32_t session)
 static void test_init_contract(void)
 {
     reset_fake();
+    /* The connection hint must survive a missing camera and an absent ops table. */
+    const camera_service_capabilities_t capabilities = camera_service_get_capabilities();
+    assert(strcmp(capabilities.left_connector, "TEST") == 0);
+    assert(!capabilities.flash);
+    assert(capabilities.mirror == (MT_CAMERA_SQUARE != 0));
+    assert(capabilities.initial_poll_ms == 15U);
+    assert(capabilities.next_frame_ms == 15U && capabilities.retry_frame_ms == 15U);
     struct bsp_camera_ops incomplete = g_ops;
     incomplete.is_available = NULL;
     assert(camera_service_init(NULL) == ESP_ERR_INVALID_ARG);
@@ -520,7 +530,14 @@ static void test_init_contract(void)
     assert(camera_service_init(&incomplete) == ESP_ERR_INVALID_ARG);
     assert(camera_service_init(&g_ops) == ESP_OK);
     assert(camera_service_init(&g_ops) == ESP_OK);
+    assert(!camera_service_get_capabilities().flash);
+    assert(camera_service_request_flash(0U) == ESP_ERR_NOT_SUPPORTED);
+#if !MT_CAMERA_SQUARE
+    assert(camera_service_set_mirror(0U, true) == ESP_ERR_NOT_SUPPORTED);
+#endif
     struct bsp_camera_ops other = g_ops;
+    other.set_light = _test_set_light;
+    other.max_fps = 30U;
     assert(camera_service_init(&other) == ESP_ERR_INVALID_STATE);
 
     g_cam.available = false;
@@ -531,6 +548,18 @@ static void test_init_contract(void)
     assert(camera_service_get_status(&st) == ESP_OK && st.state == CAMERA_SERVICE_IDLE);
     assert(camera_service_deinit() == ESP_OK);
     assert(camera_service_get_status(&st) == ESP_OK && st.state == CAMERA_SERVICE_UNAVAILABLE);
+
+    /* Run both converters with the same frame rate and an optional light. */
+    assert(camera_service_init(&other) == ESP_OK);
+    const camera_service_capabilities_t paced = camera_service_get_capabilities();
+    assert(paced.flash && paced.mirror == (MT_CAMERA_SQUARE != 0));
+    assert(paced.next_frame_ms == 32U && paced.retry_frame_ms == 4U);
+    assert(camera_service_deinit() == ESP_OK);
+    other.max_fps = 45U;
+    assert(camera_service_init(&other) == ESP_OK);
+    const camera_service_capabilities_t fast = camera_service_get_capabilities();
+    assert(fast.next_frame_ms == 15U && fast.retry_frame_ms == 15U);
+    assert(camera_service_deinit() == ESP_OK);
 
     assert(camera_service_init(&g_ops) == ESP_OK);
     g_cam.available = true;
@@ -948,6 +977,7 @@ static void _test_flash_and_mirror(void)
     struct bsp_camera_ops ops = g_ops;
     ops.set_light = _test_set_light;
     assert(camera_service_init(&ops) == ESP_OK);
+    assert(camera_service_get_capabilities().flash);
     const uint32_t session = start_session();
     wait_status(CAMERA_SERVICE_STREAMING, ESP_OK);
     assert(camera_service_request_flash(session + 1U) == ESP_ERR_INVALID_STATE);

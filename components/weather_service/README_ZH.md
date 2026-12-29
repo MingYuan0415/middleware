@@ -18,6 +18,11 @@
 - `weather_service_display_acquire()` 可同时返回上次位置标记。每次成功获取快照后，
   均需调用 `weather_service_snapshot_release()` 释放引用。
 - `weather_service_is_available()`：公开 API 是否可用。
+- `weather_service_alert_window()` 按 UTC 秒判断预警阶段。预警在开始时刻生效，
+  到期时立即失效。缺少开始时间时使用发布时间。
+- `weather_service_alert_summary()` 按数据集顺序返回各条预警的阶段、生效数量、
+  首条生效预警的借用指针与下次变化时间（`next_change`，未知时为零）。
+  已解除或过期的预警，以及不可用、陈旧或已过期的数据集均不计入生效数量。
 - 发布 `WEATHER_SERVICE_MSG` 的 SNAPSHOT 子类型（可合并 UI 通知）。
 
 ## 手机位置

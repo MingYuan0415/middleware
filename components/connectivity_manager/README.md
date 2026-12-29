@@ -156,6 +156,10 @@ Public header `include/connectivity_manager.h`:
 - `connectivity_manager_get_status()` / `get_scan_snapshot()` /
   `get_profiles()`: read the immutable state, scan, or saved-network snapshot;
   none contains a password.
+- `connectivity_manager_decode_status()` accepts unaligned event bytes and copies
+  a valid status into caller storage. It checks pointers, payload size, booleans,
+  enums, a nonzero generation, a terminal operation ID and NUL termination of
+  all SSIDs. Invalid input returns `false`.
 - Publishes status, scan, and saved-network snapshot events through
   `EVENT_BUS_DECLARE_ID(CONNECTIVITY_MANAGER_MSG)`.
 

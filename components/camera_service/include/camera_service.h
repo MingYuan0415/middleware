@@ -33,6 +33,17 @@ typedef struct camera_service_status
     esp_err_t error;
 } camera_service_status_t;
 
+/** @brief Preview controls, board connection and suggested polling intervals. */
+typedef struct camera_service_capabilities
+{
+    const char *left_connector; /**< Static expansion socket label, or NULL for a ribbon cable. */
+    bool mirror; /**< Both conversion paths support mirrored output. */
+    bool flash; /**< The camera backend supplies a controllable fill light. */
+    uint32_t initial_poll_ms; /**< Until the first frame of a new session. */
+    uint32_t next_frame_ms; /**< After a successful preview acquisition. */
+    uint32_t retry_frame_ms; /**< While waiting for a subsequent frame. */
+} camera_service_capabilities_t;
+
 typedef struct camera_preview
 {
     const uint16_t *pixels;
@@ -102,15 +113,26 @@ esp_err_t camera_service_suspend(uint32_t timeout_ms);
 /** @brief Reopen admission and resume a parked worker after a cancelled shutdown. */
 void camera_service_resume(void);
 
-#if MT_CAMERA_SQUARE
-/** @brief Mirror subsequent square previews and their saved pixels horizontally. */
+/**
+ * @brief Read the preview contract without starting a session.
+ * @return Board connection and timing even when the camera is unavailable.
+ */
+camera_service_capabilities_t camera_service_get_capabilities(void);
+
+/**
+ * @brief Mirror subsequent previews and their saved pixels horizontally.
+ * @param session Active streaming session.
+ * @param enabled Whether to mirror subsequent frames.
+ * @return ESP_OK, ESP_ERR_NOT_SUPPORTED, or ESP_ERR_INVALID_STATE for a stale or busy session.
+ */
 esp_err_t camera_service_set_mirror(uint32_t session, bool enabled);
 
-/** @brief Request one illuminated preview. Completion is indicated by view.flash.
- * A second request before delivery is rejected. The capture worker owns the LED.
+/**
+ * @brief Request one illuminated preview. Completion is indicated by view.flash.
+ * @param session Active streaming session. The capture worker owns the LED.
+ * @return ESP_OK, ESP_ERR_NOT_SUPPORTED, or ESP_ERR_INVALID_STATE for a stale or busy session.
  */
 esp_err_t camera_service_request_flash(uint32_t session);
-#endif
 
 /**
  * @brief Query current state and last error. Safe to call from UI task.
