@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 /**
- * @brief Encode the fixed 320x480 RGB565 preview as a lossless RGB PNG.
+ * @brief Encode the product's RGB565 preview as a lossless RGB PNG.
  *
  * @param pixels points to the packed RGB565 little-endian preview pixels.
  * @param data receives a malloc'd PNG buffer owned by the caller.

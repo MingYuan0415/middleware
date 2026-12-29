@@ -216,7 +216,8 @@ and the UI dispatcher have stopped.
   `photo_service_retain()` takes another reference to a completed job, and
   poll results stay valid until the last reference is released. The worker
   releases the media lease before publishing the result. An accepted save
-  continues after release. The worker writes a lossless PNG to an exclusive
+  continues after release. The encoder expands RGB565 to RGB888 one row at a
+  time. The worker writes the lossless PNG to an exclusive
   temporary file, syncs and closes it, publishes it under an unused name such as
   `DCIM/IMG00001.PNG`, then advances the content revision. Numbering wraps
   after 99999. ESP-Mosaico saves the 480x480 PNG in `DCIM` on the internal

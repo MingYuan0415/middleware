@@ -699,6 +699,11 @@ static void test_png_fit_alpha_and_limit(void)
     assert(pixels[0] == 0x8000U && pixels[1] == 0U);
     free(pixels);
 
+    assert(photo_codec_exact(encoded, size, 640, 2, &pixels, &width, &height) == ESP_OK);
+    assert(width == 640U && height == 2U);
+    assert(pixels[0] == 0x8000U && pixels[2] == 0U);
+    free(pixels);
+
     image.width = 2049U;
     size = sizeof(encoded);
     assert(png_image_write_to_memory(&image, encoded, &size, 0, rgba, 0, NULL));
@@ -756,6 +761,35 @@ static void test_rgb_png_half_filter(void)
     free(pixels);
 }
 
+static void test_palette_png_exact(void)
+{
+    const uint8_t colormap[] =
+    {
+        255, 0, 0,   0, 255, 0,   0, 0, 255,   0, 0, 0,
+    };
+    const uint8_t indices[] = {0, 1, 2, 3, 0, 1};
+    png_image image =
+    {
+        .version = PNG_IMAGE_VERSION,
+        .format = PNG_FORMAT_RGB_COLORMAP,
+        .colormap_entries = 4U,
+        .width = 3U,
+        .height = 2U,
+    };
+    uint8_t encoded[2048];
+    png_alloc_size_t size = sizeof(encoded);
+    assert(png_image_write_to_memory(&image, encoded, &size, 0, indices, 0, colormap));
+
+    uint16_t *pixels = NULL;
+    uint16_t width = 0U;
+    uint16_t height = 0U;
+    assert(photo_codec_exact(encoded, size, 3, 2, &pixels, &width, &height) == ESP_OK);
+    assert(width == 3U && height == 2U);
+    assert(pixels[0] == 0xF800U && pixels[1] == 0x07E0U && pixels[2] == 0x001FU);
+    assert(pixels[3] == 0x0000U && pixels[4] == 0xF800U && pixels[5] == 0x07E0U);
+    free(pixels);
+}
+
 static void test_interlaced_png_sampling(void)
 {
     FILE *file = tmpfile();
@@ -800,6 +834,18 @@ static void test_interlaced_png_sampling(void)
         }
     }
     free(pixels);
+    pixels = NULL;
+    assert(photo_codec_exact(bytes, size, 31, 23, &pixels, &width, &height) == ESP_OK);
+    assert(width == 31 && height == 23);
+    for (unsigned y = 0; y < height; ++y)
+    {
+        for (unsigned x = 0; x < width; ++x)
+        {
+            assert(pixels[y * width + x] == ((x << 11) | (y << 5) | 31U));
+        }
+    }
+    free(pixels);
+    pixels = NULL;
     assert(photo_codec_fit(bytes, size - 8U, 17, 17, &pixels, &width, &height) ==
            ESP_ERR_INVALID_RESPONSE);
     assert(pixels == NULL);
@@ -830,6 +876,72 @@ static void test_jpeg_decode(void)
     assert(pixels == NULL && width == 88U && height == 31U);
 }
 
+static void test_photo_codec_encode_rgb_png(void)
+{
+    const size_t count = (size_t)PHOTO_CAPTURE_WIDTH * PHOTO_CAPTURE_HEIGHT;
+    uint16_t *pixels = malloc(count * sizeof(*pixels));
+    uint8_t *data = NULL;
+    size_t size = 0U;
+    assert(pixels != NULL);
+
+    for (size_t i = 0U; i < count; ++i)
+    {
+        uint32_t x = (uint32_t)i * 2654435761U;
+        x ^= x >> 15U;
+        pixels[i] = (uint16_t)(x & 0xFFFFU);
+    }
+    pixels[0] = 0x0000U;
+    pixels[1] = 0xFFFFU;
+    pixels[2] = 0xF800U;
+    pixels[3] = 0x07E0U;
+    pixels[4] = 0x001FU;
+    pixels[count - 1U] = 0xF81FU;
+
+    data = (uint8_t *)pixels;
+    size = 123U;
+    assert(photo_codec_encode(NULL, &data, &size) == ESP_ERR_INVALID_ARG);
+    assert(data == NULL && size == 0U);
+    assert(photo_codec_encode(pixels, NULL, &size) == ESP_ERR_INVALID_ARG);
+    assert(photo_codec_encode(pixels, &data, NULL) == ESP_ERR_INVALID_ARG);
+    assert(data == NULL);
+
+    assert(photo_codec_encode(pixels, &data, &size) == ESP_OK);
+    assert(data != NULL && size > 0U);
+
+    png_image image =
+    {
+        .version = PNG_IMAGE_VERSION,
+    };
+    assert(png_image_begin_read_from_memory(&image, data, size) != 0);
+    assert(image.width == PHOTO_CAPTURE_WIDTH && image.height == PHOTO_CAPTURE_HEIGHT);
+    assert(image.format == PNG_FORMAT_RGB);
+    uint8_t *rgb = malloc(PNG_IMAGE_SIZE(image));
+    assert(rgb != NULL);
+    assert(png_image_finish_read(&image, NULL, rgb, 0, NULL) != 0);
+    for (size_t i = 0U; i < count; ++i)
+    {
+        const uint8_t r5 = (uint8_t)(pixels[i] >> 11U);
+        const uint8_t g6 = (uint8_t)((pixels[i] >> 5U) & 0x3FU);
+        const uint8_t b5 = (uint8_t)(pixels[i] & 0x1FU);
+        assert(rgb[3U * i] == (uint8_t)((r5 << 3U) | (r5 >> 2U)));
+        assert(rgb[3U * i + 1U] == (uint8_t)((g6 << 2U) | (g6 >> 4U)));
+        assert(rgb[3U * i + 2U] == (uint8_t)((b5 << 3U) | (b5 >> 2U)));
+    }
+
+    png_image_free(&image);
+    free(rgb);
+    uint16_t *decoded = NULL;
+    uint16_t width = 0U;
+    uint16_t height = 0U;
+    assert(photo_codec_exact(data, size, PHOTO_CAPTURE_WIDTH, PHOTO_CAPTURE_HEIGHT,
+                             &decoded, &width, &height) == ESP_OK);
+    assert(width == PHOTO_CAPTURE_WIDTH && height == PHOTO_CAPTURE_HEIGHT);
+    assert(memcmp(decoded, pixels, count * sizeof(*pixels)) == 0);
+    free(decoded);
+    free(data);
+    free(pixels);
+}
+
 int main(void)
 {
     const sd_storage_service_mount_ops_t ops =
@@ -854,8 +966,10 @@ int main(void)
     test_failed_save_cleanup();
     test_png_fit_alpha_and_limit();
     test_rgb_png_half_filter();
+    test_palette_png_exact();
     test_interlaced_png_sampling();
     test_jpeg_decode();
+    test_photo_codec_encode_rgb_png();
 
     assert(sd_storage_service_deinit() == ESP_OK);
     for (size_t i = 0U; i < s_root_count; ++i)

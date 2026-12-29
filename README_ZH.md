@@ -96,7 +96,7 @@ idf_component_register(SRCS "app.c" REQUIRES connectivity_manager event_bus)
   用 `camera_service_release_preview(session, &view)` 归还帧。停流失败或仍有借帧时，反初始化会保留会话并返回错误，运行时在释放 BSP 前重试。
 - `photo_service.h` 同时只接收一个后台任务。保存时获取 SESSION 租约并复制预览帧，加载时获取 ACCESS 租约。
 `photo_service_retain()` 为已完成任务增加一次引用，轮询结果在最后一个引用释放前有效。后台任务在发布结果前释放存储卷租约。
-已接收的保存任务在调用方释放后继续执行。后台任务将无损 PNG
+已接收的保存任务在调用方释放后继续执行。编码器逐行将 RGB565 展开为 RGB888。后台任务将无损 PNG
 写入独占临时文件，同步并关闭后以空闲文件名发布（如 `DCIM/IMG00001.PNG`），再递增内容修订号。
 编号超过 99999 后从头寻找空号。ESP-Mosaico 将 480x480 PNG 写入内置 MicroTech 卷的 `DCIM` 目录。相册仅扫描 `DCIM` 下的第一层可见文件，按修改时间降序排列，
 时间相同时按文件名字节序降序排列。加载时校验索引的挂载代次和内容修订号，按文件名直接读取，

@@ -10,6 +10,7 @@
 #include "esp_jpeg_common.h"
 #include "esp_jpeg_dec.h"
 #include "png.h"
+#include "zlib.h"
 
 #define PHOTO_MAX_DIMENSION 2048U
 #define PHOTO_MAX_PIXELS (2U * 1024U * 1024U)
@@ -20,6 +21,13 @@ typedef struct photo_png_memory
     size_t size;
     size_t offset;
 } photo_png_memory_t;
+
+typedef struct photo_png_writer
+{
+    uint8_t *data;
+    size_t capacity;
+    size_t written;
+} photo_png_writer_t;
 
 static bool _photo_png_signature(const uint8_t *data, size_t size)
 {
@@ -104,6 +112,11 @@ static void _photo_png_read(png_structp png_ptr, png_bytep out,
     }
     memcpy(out, memory->data + memory->offset, (size_t)length);
     memory->offset += (size_t)length;
+}
+
+static inline uint16_t _photo_rgb565(uint32_t red, uint32_t green, uint32_t blue)
+{
+    return (uint16_t)(((red & 0xF8U) << 8) | ((green & 0xFCU) << 3) | (blue >> 3));
 }
 
 static void _photo_half_rgb_row(const uint8_t *top_row, const uint8_t *bottom_row,
@@ -213,6 +226,8 @@ static esp_err_t _photo_decode_png(const uint8_t *data, size_t size,
         err = ESP_ERR_INVALID_RESPONSE;
         goto exit;
     }
+    const bool full_rgb = !interlaced && !has_alpha &&
+                          out_width == png_width && out_height == png_height;
     const bool half_rgb = !interlaced && !has_alpha && bit_depth == 8 &&
                           color_type == PNG_COLOR_TYPE_RGB &&
                           out_width * 2U == png_width &&
@@ -234,6 +249,17 @@ static esp_err_t _photo_decode_png(const uint8_t *data, size_t size,
         for (uint32_t y = 0U; y < png_height; ++y)
         {
             png_read_row(png_ptr, row, NULL);
+            if (full_rgb)
+            {
+                /* The transformed row is already opaque RGB888 at the output size. */
+                const uint8_t *src = row;
+                uint16_t *dst = out + (size_t)y * out_width;
+                for (uint32_t x = 0U; x < out_width; ++x, src += 3)
+                {
+                    dst[x] = _photo_rgb565(src[0], src[1], src[2]);
+                }
+                continue;
+            }
             if (half_rgb)
             {
                 png_bytep bottom_row = row + row_bytes;
@@ -268,10 +294,7 @@ static esp_err_t _photo_decode_png(const uint8_t *data, size_t size,
                     const uint32_t red = (uint32_t)pixel[0] * alpha / 255U;
                     const uint32_t green = (uint32_t)pixel[1] * alpha / 255U;
                     const uint32_t blue = (uint32_t)pixel[2] * alpha / 255U;
-                    out[(size_t)out_y * out_width + out_x] =
-                        (uint16_t)(((red & 0xF8U) << 8) |
-                                   ((green & 0xFCU) << 3) |
-                                   (blue >> 3));
+                    out[(size_t)out_y * out_width + out_x] = _photo_rgb565(red, green, blue);
                 }
             }
         }
@@ -480,14 +503,72 @@ exit:
     return err;
 }
 
+static void _photo_png_write(png_structp png_ptr, png_bytep bytes, png_size_t length)
+{
+    photo_png_writer_t *writer = png_get_io_ptr(png_ptr);
+    if (writer == NULL || writer->written > writer->capacity ||
+            length > writer->capacity - writer->written)
+    {
+        png_error(png_ptr, "PNG output exceeds buffer");
+        return;
+    }
+    memcpy(writer->data + writer->written, bytes, length);
+    writer->written += length;
+}
+
+static esp_err_t _photo_encode_rows(const uint16_t *pixels, uint8_t *row,
+                                    photo_png_writer_t *writer)
+{
+    png_structp png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    if (png_ptr == NULL)
+    {
+        return ESP_ERR_NO_MEM;
+    }
+    png_infop info_ptr = png_create_info_struct(png_ptr);
+    if (info_ptr == NULL)
+    {
+        png_destroy_write_struct(&png_ptr, NULL);
+        return ESP_ERR_NO_MEM;
+    }
+    if (setjmp(png_jmpbuf(png_ptr)) != 0)
+    {
+        png_destroy_write_struct(&png_ptr, &info_ptr);
+        return ESP_FAIL;
+    }
+    png_set_write_fn(png_ptr, writer, _photo_png_write, NULL);
+    png_set_IHDR(png_ptr, info_ptr, PHOTO_CAPTURE_WIDTH, PHOTO_CAPTURE_HEIGHT,
+                 8, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT,
+                 PNG_FILTER_TYPE_DEFAULT);
+    png_set_sRGB(png_ptr, info_ptr, PNG_sRGB_INTENT_PERCEPTUAL);
+    /* Adjacent pixels tend to share channel values. Code their differences
+     * without spending time searching noisy frames for repeated strings. */
+    png_set_filter(png_ptr, PNG_FILTER_TYPE_BASE, PNG_FILTER_SUB);
+    png_set_compression_level(png_ptr, 1);
+    png_set_compression_strategy(png_ptr, Z_HUFFMAN_ONLY);
+    png_write_info(png_ptr, info_ptr);
+
+    for (size_t y = 0U; y < PHOTO_CAPTURE_HEIGHT; ++y)
+    {
+        for (size_t x = 0U; x < PHOTO_CAPTURE_WIDTH; ++x)
+        {
+            const uint16_t pixel = pixels[y * PHOTO_CAPTURE_WIDTH + x];
+            const uint8_t red = (uint8_t)(pixel >> 11);
+            const uint8_t green = (pixel >> 5) & 0x3FU;
+            const uint8_t blue = pixel & 0x1FU;
+            row[3U * x] = (uint8_t)((red << 3) | (red >> 2));
+            row[3U * x + 1U] = (uint8_t)((green << 2) | (green >> 4));
+            row[3U * x + 2U] = (uint8_t)((blue << 3) | (blue >> 2));
+        }
+        png_write_row(png_ptr, row);
+    }
+    png_write_end(png_ptr, info_ptr);
+    png_destroy_write_struct(&png_ptr, &info_ptr);
+    return ESP_OK;
+}
+
 esp_err_t photo_codec_encode(const uint16_t *pixels, uint8_t **data,
                              size_t *size)
 {
-    esp_err_t err = ESP_OK;
-    png_image png;
-    uint8_t *rgb = NULL;
-    uint8_t *png_data = NULL;
-
     if (data == NULL || size == NULL)
     {
         return ESP_ERR_INVALID_ARG;
@@ -499,54 +580,33 @@ esp_err_t photo_codec_encode(const uint16_t *pixels, uint8_t **data,
         return ESP_ERR_INVALID_ARG;
     }
 
-    memset(&png, 0, sizeof(png));
-    png.version = PNG_IMAGE_VERSION;
-    png.width = PHOTO_CAPTURE_WIDTH;
-    png.height = PHOTO_CAPTURE_HEIGHT;
-    png.format = PNG_FORMAT_RGB;
-    png.flags = PNG_IMAGE_FLAG_FAST;
-    const size_t pixel_count =
-        (size_t)PHOTO_CAPTURE_WIDTH * PHOTO_CAPTURE_HEIGHT;
-    const size_t rgb_size = PNG_IMAGE_SIZE(png);
-    rgb = malloc(rgb_size);
-    if (rgb == NULL)
+    /* Keep both allocations in the caller of setjmp so that a libpng error
+     * can unwind without invalidating their ownership. */
+    const png_image image =
     {
-        err = ESP_ERR_NO_MEM;
-        goto exit;
-    }
-    for (size_t index = 0U; index < pixel_count; ++index)
+        .width = PHOTO_CAPTURE_WIDTH,
+        .height = PHOTO_CAPTURE_HEIGHT,
+        .format = PNG_FORMAT_RGB,
+    };
+    photo_png_writer_t writer = {.capacity = PNG_IMAGE_PNG_SIZE_MAX(image)};
+    writer.data = malloc(writer.capacity);
+    uint8_t *row = malloc(PNG_IMAGE_ROW_STRIDE(image));
+    if (writer.data == NULL || row == NULL)
     {
-        const uint16_t pixel = pixels[index];
-        const uint8_t red = (uint8_t)((pixel >> 11) & 0x1FU);
-        const uint8_t green = (uint8_t)((pixel >> 5) & 0x3FU);
-        const uint8_t blue = (uint8_t)(pixel & 0x1FU);
-        rgb[index * 3U] = (uint8_t)((red << 3) | (red >> 2));
-        rgb[index * 3U + 1U] = (uint8_t)((green << 2) | (green >> 4));
-        rgb[index * 3U + 2U] = (uint8_t)((blue << 3) | (blue >> 2));
+        free(writer.data);
+        free(row);
+        return ESP_ERR_NO_MEM;
     }
-
-    const size_t capacity = (size_t)PNG_IMAGE_PNG_SIZE_MAX(png);
-    png_data = malloc(capacity);
-    if (png_data == NULL)
+    const esp_err_t result = _photo_encode_rows(pixels, row, &writer);
+    free(row);
+    if (result != ESP_OK)
     {
-        err = ESP_ERR_NO_MEM;
-        goto exit;
+        free(writer.data);
+        return result;
     }
-    png_alloc_size_t written = (png_alloc_size_t)capacity;
-    if (!png_image_write_to_memory(&png, png_data, &written, 0, rgb, 0, NULL) ||
-            written == 0U || (size_t)written > capacity)
-    {
-        err = ESP_FAIL;
-        goto exit;
-    }
-    *data = png_data;
-    *size = (size_t)written;
-    png_data = NULL;
-
-exit:
-    free(png_data);
-    free(rgb);
-    return err;
+    *data = writer.data;
+    *size = writer.written;
+    return ESP_OK;
 }
 
 static esp_err_t _photo_codec_decode(const uint8_t *data, size_t size,
