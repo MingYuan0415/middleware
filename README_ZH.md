@@ -14,6 +14,7 @@
 | `app_storage` | 在注入根目录下提供按应用隔离的文件存储：严格名称校验、带 CRC 信封、`fsync`+`rename` 原子替换与临时文件恢复 | `freertos`、`vfs`（私有） |
 | `power_service` | 通过板级 ops 表采样电源后端，轮询可选中断，缓存快照并发布状态/IRQ 事件，并提供两路磁传感器、电机和 V1.0 LED 的可选诊断 | `event_bus`；`mt_log`、`esp_timer`（私有） |
 | `imu_service` | 周期采样 QMI8658C 适配器，缓存带 sequence 的三轴快照并发布状态/中断事件 | `event_bus`；`mt_log`、`esp_timer`（私有） |
+| [`battery_service`](components/battery_service/README_ZH.md) | 执行省电与提醒策略，保存 24 小时趋势及近 7 天的屏幕状态与应用使用时长 | `power_service`，私有依赖包含存储、后台任务、计时、时间和平台服务 |
 | [`compass_service`](components/compass_service/README_ZH.md) | 配对 IMU 与磁力计缓存样本，完成六面校准、倾角补偿与双磁力计方位角计算 | `esp_timer`、`heap`、`imu_service`、`power_service`（私有） |
 | `audio_service` | 以独占租约管理 BSP ES8311/NS4150B 全双工 PCM、音量、静音和 PA 生命周期 | `bsp`；`freertos`、`mt_log`（私有） |
 | `camera_service` | 三缓冲预览，P4 为 320x480 RGB565，ESP32-S31 ESP-Mosaico 为 480x480 RGB565 | `bsp`、`freertos`、`heap`、`esp_driver_ppa`（私有） |

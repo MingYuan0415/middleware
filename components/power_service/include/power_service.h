@@ -11,6 +11,44 @@
 extern "C" {
 #endif
 
+/** @brief Charger phase when reported by a PMU. */
+typedef enum
+{
+    POWER_CHARGE_UNKNOWN,
+    POWER_CHARGE_TRICKLE,
+    POWER_CHARGE_PRECHARGE,
+    POWER_CHARGE_CONSTANT_CURRENT,
+    POWER_CHARGE_CONSTANT_VOLTAGE,
+    POWER_CHARGE_COMPLETE,
+    POWER_CHARGE_STOPPED,
+} power_charge_phase_t;
+
+/** @brief Optional fuel gauge words, normalized by the hardware adapter. */
+typedef enum
+{
+    POWER_GAUGE_REMAINING_MAH,
+    POWER_GAUGE_FULL_MAH,
+    POWER_GAUGE_AVERAGE_MA,
+    POWER_GAUGE_EMPTY_MIN,
+    POWER_GAUGE_FULL_MIN,
+    POWER_GAUGE_AVERAGE_MW,
+    POWER_GAUGE_INTERNAL_DECIC,
+    POWER_GAUGE_CYCLES,
+    POWER_GAUGE_HEALTH_PERCENT,
+    POWER_GAUGE_DESIGN_MAH,
+    POWER_GAUGE_COUNT,
+} power_gauge_metric_t;
+
+/** @brief Independent validity bits distinguish a missing measurement from zero. */
+typedef struct power_gauge_snapshot
+{
+    bool supported;
+    bool default_profile; /**< The gauge reports the board's known unmatched factory profile. */
+    uint32_t valid_mask;
+    int32_t values[POWER_GAUGE_COUNT];
+    int64_t sampled_at_ms;
+} power_gauge_snapshot_t;
+
 /**
  * @brief Power information returned by the board PMU.
  */
@@ -23,6 +61,13 @@ typedef struct power_info
     bool is_vbus_connected;      /**< Whether an external VBUS is present. */
     int16_t battery_current_ma;  /**< Signed cell current, positive into the battery. */
     bool battery_current_valid;  /**< True for a measured current, including zero. */
+    bool battery_full;           /**< Hardware-confirmed full state. */
+    bool pmu_present;            /**< PMU supports charger and supply diagnostics. */
+    bool pmu_temperature_valid;  /**< The PMU die temperature is in range. */
+    int16_t pmu_temperature_decic; /**< PMU die temperature in tenths of a degree C. */
+    uint16_t system_voltage_mv;  /**< System rail voltage in millivolts. */
+    uint16_t vbus_voltage_mv;    /**< VBUS voltage in millivolts when connected. */
+    power_charge_phase_t charge_phase;
 } power_info_t;
 
 /**
@@ -35,6 +80,42 @@ typedef struct power_service_snapshot
     bool valid;             /**< Whether info contains a current sample. */
     uint32_t battery_power_mw; /**< Cell power magnitude when valid and current is known. */
 } power_service_snapshot_t;
+
+/**
+ * @brief Test one reading in a completed gauge cache.
+ * @param gauge Cached gauge snapshot.
+ * @param metric Requested reading.
+ * @return True when the requested word is available.
+ */
+static inline bool power_gauge_valid(const power_gauge_snapshot_t *gauge, power_gauge_metric_t metric)
+{
+    return gauge && gauge->supported && (unsigned)metric < POWER_GAUGE_COUNT &&
+           (gauge->valid_mask & (1U << (unsigned)metric)) != 0;
+}
+
+/**
+ * @brief Query gauge time to charge or discharge.
+ * @param sample Basic sample defining the current direction.
+ * @param gauge Cached extended readings.
+ * @return Estimated minutes, or zero if unavailable.
+ */
+static inline uint16_t power_service_estimate_minutes(const power_service_snapshot_t *sample,
+        const power_gauge_snapshot_t *gauge)
+{
+    if (!sample || !sample->valid || sample->info.battery_percent < 0 ||
+            sample->info.battery_full || sample->info.is_charging == sample->info.is_discharging)
+    {
+        return 0;
+    }
+    const power_gauge_metric_t metric = sample->info.is_charging ?
+                                        POWER_GAUGE_FULL_MIN : POWER_GAUGE_EMPTY_MIN;
+    if (!power_gauge_valid(gauge, metric))
+    {
+        return 0;
+    }
+    const int32_t minutes = gauge->values[metric];
+    return minutes > 0 && minutes < UINT16_MAX ? (uint16_t)minutes : 0;
+}
 
 /** @brief Device states used for elapsed time and cell current accounting. */
 typedef enum
@@ -97,6 +178,8 @@ typedef struct power_service_config
     uint32_t poll_interval_ms;     /**< Regular telemetry sampling period. */
     uint32_t irq_poll_interval_ms; /**< PMU interrupt polling period. */
     uint32_t task_priority;        /**< FreeRTOS worker priority. */
+    /** Optional synchronous cache observer on the power worker, without service locks. */
+    void (*observe)(const power_service_snapshot_t *snapshot);
 } power_service_config_t;
 
 /**
@@ -112,7 +195,26 @@ typedef struct power_service_power_ops
     bool has_status_led; /**< Whether a software-controlled status LED is fitted. */
     /** Optional bounded pulse. Passing two zeroes cancels the current pulse. */
     esp_err_t (*motor_pulse)(uint8_t duty_percent, uint16_t duration_ms);
+    /** Read one optional gauge word. Only the power worker calls this. */
+    esp_err_t (*read_gauge)(power_gauge_metric_t metric, int32_t *value);
+    uint16_t gauge_default_mah; /**< Unmatched factory design capacity, or zero if not applicable. */
 } power_service_power_ops_t;
+
+/** @brief Request a fresh basic and gauge sample without doing I/O in the caller. */
+void power_service_refresh(void);
+
+/**
+ * @brief Select 1 s basic and 5 s extended sampling while a battery page is visible.
+ * @param active True on resume, false on pause.
+ */
+void power_service_battery_enable(bool active);
+
+/**
+ * @brief Copy the extended cache without performing any bus transactions.
+ * @param snapshot Output cache with supported false for hardware without a fuel gauge.
+ * @return ESP_OK on success, ESP_ERR_INVALID_ARG for NULL or ESP_ERR_INVALID_STATE before startup.
+ */
+esp_err_t power_service_get_gauge(power_gauge_snapshot_t *snapshot);
 
 /** @brief Motor effects scheduled by the power worker. */
 typedef enum

@@ -30,6 +30,9 @@ EVENT_BUS_DEFINE_ID(POWER_SERVICE_MSG);
 #define POWER_SERVICE_FAILURE_LOG_INTERVAL 12U
 #define POWER_SERVICE_IRQ_FAILURE_LOG_INTERVAL 120U
 #define POWER_SERVICE_DIAGNOSTIC_SAMPLE_MS 1000U
+#define GAUGE_FOREGROUND_MS 5000
+#define GAUGE_BACKGROUND_MS 30000
+#define GAUGE_DESIGN_MS 3600000
 #define HAPTIC_ALERT_REPEAT_MS 175
 #define HAPTIC_SETTLE_MS 200
 #define HAPTIC_TEST_MS 180
@@ -72,6 +75,9 @@ static EventGroupHandle_t s_worker_events;
 static SemaphoreHandle_t s_control_mutex;
 static power_service_state_t s_state = POWER_SERVICE_STATE_STOPPED;
 static power_service_snapshot_t s_snapshot;
+static power_gauge_snapshot_t s_gauge;
+static bool s_battery_active;
+static bool s_refresh;
 static power_service_stats_t s_stats;
 static int64_t s_current_sum[POWER_MODE_COUNT];
 static int64_t s_mode_since_ms;
@@ -201,8 +207,18 @@ static void _update_snapshot(bool sample_valid, const power_info_t *info, power_
     next.valid = sample_valid;
     const bool availability_changed = next.valid != s_snapshot.valid;
     s_snapshot = next;
+    if (!sample_valid || info->battery_percent < 0)
+    {
+        s_gauge.valid_mask = 0;
+        s_gauge.sampled_at_ms = 0;
+        s_gauge.default_profile = false;
+    }
     taskEXIT_CRITICAL(&s_snapshot_lock);
 
+    if (s_config.observe)
+    {
+        s_config.observe(&next);
+    }
     if (sample_valid && info->battery_current_valid)
     {
         taskENTER_CRITICAL(&s_state_lock);
@@ -269,6 +285,7 @@ void power_service_set_display_mode(power_mode_t mode)
         if (mode == POWER_MODE_SCREEN_OFF || s_mode == POWER_MODE_SCREEN_OFF)
         {
             ++s_diagnostics_epoch;
+            s_refresh = true;
         }
         s_mode = mode;
         worker = _pin_worker_locked();
@@ -644,6 +661,56 @@ esp_err_t power_service_magnetometer_enable(bool active)
     return _power_sampling_request(&s_magnetometer_active, active);
 }
 
+void power_service_refresh(void)
+{
+    TaskHandle_t worker = NULL;
+    taskENTER_CRITICAL(&s_state_lock);
+    if (s_initialized)
+    {
+        s_refresh = true;
+        worker = _pin_worker_locked();
+    }
+    taskEXIT_CRITICAL(&s_state_lock);
+    _notify_update(worker);
+}
+
+void power_service_battery_enable(bool active)
+{
+    TaskHandle_t worker = NULL;
+    taskENTER_CRITICAL(&s_state_lock);
+    if (s_initialized && active != s_battery_active)
+    {
+        s_battery_active = active;
+        s_refresh |= active;
+        worker = _pin_worker_locked();
+    }
+    taskEXIT_CRITICAL(&s_state_lock);
+    _notify_update(worker);
+}
+
+esp_err_t power_service_get_gauge(power_gauge_snapshot_t *snapshot)
+{
+    if (!snapshot)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    taskENTER_CRITICAL(&s_state_lock);
+    const bool ready = s_initialized;
+    taskEXIT_CRITICAL(&s_state_lock);
+    if (!ready)
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+    taskENTER_CRITICAL(&s_snapshot_lock);
+    *snapshot = s_gauge;
+    taskEXIT_CRITICAL(&s_snapshot_lock);
+    if (esp_timer_get_time() / 1000 - snapshot->sampled_at_ms > 2 * GAUGE_BACKGROUND_MS)
+    {
+        snapshot->valid_mask = 0;
+    }
+    return ESP_OK;
+}
+
 esp_err_t power_service_get_diagnostics(power_service_diagnostics_t *snapshot)
 {
     if (snapshot == NULL)
@@ -687,6 +754,89 @@ esp_err_t power_service_test_output(bool led)
     return result;
 }
 
+typedef struct gauge_scan
+{
+    power_gauge_snapshot_t sample;
+    unsigned index;
+    int64_t design_ms;
+} gauge_scan_t;
+
+/* Yield to actuator, pause and diagnostics requests between words. Publish a
+ * complete pass so an ETA cannot race a partially replaced capacity pair. */
+static int64_t _worker_gauge(gauge_scan_t *scan, bool refresh, bool foreground, int64_t next_ms)
+{
+    if (!s_power_ops.read_gauge)
+    {
+        return next_ms;
+    }
+    const int64_t now = esp_timer_get_time() / 1000;
+    const int64_t period = foreground ? GAUGE_FOREGROUND_MS : GAUGE_BACKGROUND_MS;
+    taskENTER_CRITICAL(&s_snapshot_lock);
+    const bool present = s_snapshot.valid && s_snapshot.info.battery_percent >= 0;
+    taskEXIT_CRITICAL(&s_snapshot_lock);
+    if (!present)
+    {
+        *scan = (gauge_scan_t)
+        {
+            0
+        };
+        return next_ms;
+    }
+    if (refresh)
+    {
+        scan->index = 0;
+    }
+    if (!scan->index && !refresh && scan->sample.sampled_at_ms &&
+            now - scan->sample.sampled_at_ms < period)
+    {
+        const int64_t due = scan->sample.sampled_at_ms + period;
+        return due < next_ms ? due : next_ms;
+    }
+
+    const power_gauge_metric_t metric = (power_gauge_metric_t)scan->index;
+    if (metric != POWER_GAUGE_DESIGN_MAH || !scan->design_ms ||
+            now - scan->design_ms >= GAUGE_DESIGN_MS)
+    {
+        const uint32_t bit = 1U << scan->index;
+        int32_t value;
+        scan->sample.valid_mask &= ~bit;
+        if (s_power_ops.read_gauge(metric, &value) == ESP_OK)
+        {
+            scan->sample.values[metric] = value;
+            scan->sample.valid_mask |= bit;
+            if (metric == POWER_GAUGE_DESIGN_MAH)
+            {
+                scan->design_ms = now;
+            }
+        }
+    }
+    if (++scan->index < POWER_GAUGE_COUNT)
+    {
+        return now;
+    }
+    scan->index = 0;
+    scan->sample.sampled_at_ms = now;
+    scan->sample.supported = true;
+    const bool has_design = power_gauge_valid(&scan->sample, POWER_GAUGE_DESIGN_MAH);
+    scan->sample.default_profile = s_power_ops.gauge_default_mah && has_design &&
+                                   scan->sample.values[POWER_GAUGE_DESIGN_MAH] == s_power_ops.gauge_default_mah;
+    if (s_power_ops.gauge_default_mah && (!has_design || scan->sample.default_profile))
+    {
+        /* Keep raw words for diagnostics. Capacity-dependent estimates are
+         * not usable until this board's design capacity has been checked. */
+        scan->sample.valid_mask &= ~((1U << POWER_GAUGE_REMAINING_MAH) |
+                                     (1U << POWER_GAUGE_FULL_MAH) |
+                                     (1U << POWER_GAUGE_CYCLES) |
+                                     (1U << POWER_GAUGE_HEALTH_PERCENT) |
+                                     (1U << POWER_GAUGE_EMPTY_MIN) |
+                                     (1U << POWER_GAUGE_FULL_MIN));
+    }
+    taskENTER_CRITICAL(&s_snapshot_lock);
+    s_gauge = scan->sample;
+    taskEXIT_CRITICAL(&s_snapshot_lock);
+    return now + period < next_ms ? now + period : next_ms;
+}
+
 static void _power_worker(void *context)
 {
     (void)context;
@@ -704,16 +854,20 @@ static void _power_worker(void *context)
         uint32_t consecutive_irq_failures = 0U;
         int64_t last_sample_ms = 0;
         power_mode_t sampled_mode = POWER_MODE_COUNT;
+        gauge_scan_t scan = {0};
         for (;;)
         {
             _worker_haptic(false);
             taskENTER_CRITICAL(&s_state_lock);
             const power_mode_t mode = s_mode;
-            const uint32_t period_ms = s_diagnostics_active && mode != POWER_MODE_SCREEN_OFF ?
+            const bool foreground = s_battery_active && mode != POWER_MODE_SCREEN_OFF;
+            const bool refresh = s_refresh || (commands & (POWER_SERVICE_CMD_PAUSE | POWER_SERVICE_CMD_RESUME));
+            s_refresh = false;
+            const uint32_t period_ms = foreground || (s_diagnostics_active && mode != POWER_MODE_SCREEN_OFF) ?
                                        POWER_SERVICE_DIAGNOSTIC_SAMPLE_MS : s_config.poll_interval_ms;
             taskEXIT_CRITICAL(&s_state_lock);
             const int64_t now_ms = esp_timer_get_time() / 1000LL;
-            if (sampled_mode != mode || now_ms - last_sample_ms >= period_ms)
+            if (refresh || sampled_mode != mode || now_ms - last_sample_ms >= period_ms)
             {
                 _worker_sample(&consecutive_failures, mode);
                 sampled_mode = mode;
@@ -722,8 +876,9 @@ static void _power_worker(void *context)
             _worker_poll_irq(&consecutive_irq_failures);
             _worker_diagnostics(&diagnostics_active, false);
 
+            const int64_t next_sample_at_ms = _worker_gauge(&scan, refresh, foreground,
+                last_sample_ms + period_ms);
             commands = 0;
-            const int64_t next_sample_at_ms = last_sample_ms + period_ms;
             xTaskNotifyWait(0, UINT32_MAX, &commands,
                             _timeout_to_ticks(_worker_wait_ms(next_sample_at_ms, diagnostics_active)));
             if ((commands & POWER_SERVICE_CMD_STOP) != 0 ||
@@ -767,6 +922,8 @@ esp_err_t power_service_register_power_ops(const power_service_power_ops_t *ops)
         };
         s_diagnostics_active = false;
         s_magnetometer_active = false;
+        s_battery_active = false;
+        s_refresh = false;
         s_test_led = false;
         s_test_motor = false;
         s_haptic = (power_haptic_state_t)
@@ -835,6 +992,10 @@ esp_err_t power_service_init(const power_service_config_t *config)
     }
     taskENTER_CRITICAL(&s_snapshot_lock);
     memset(&s_snapshot, 0, sizeof(s_snapshot));
+    s_gauge = (power_gauge_snapshot_t)
+    {
+        .supported = s_power_ops.read_gauge != NULL
+    };
     taskEXIT_CRITICAL(&s_snapshot_lock);
     memset(&s_pending_irq_event, 0, sizeof(s_pending_irq_event));
     s_irq_event_pending = false;

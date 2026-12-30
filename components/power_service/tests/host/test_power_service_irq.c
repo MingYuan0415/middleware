@@ -28,6 +28,8 @@ static atomic_bool s_diag_saw_inactive;
 static atomic_bool s_diag_active_after_inactive;
 static atomic_bool s_diag_output_after_inactive;
 static atomic_bool s_diag_output_when_inactive;
+static atomic_uint s_gauge_reads;
+static atomic_uint s_gauge_observes;
 
 int64_t esp_timer_get_time(void)
 {
@@ -258,6 +260,10 @@ static void _test_unsupported_diagnostics(const power_service_config_t *config)
 
     power_service_diagnostics_t snapshot = {0};
     assert(power_service_get_diagnostics(NULL) == ESP_ERR_INVALID_ARG);
+    power_gauge_snapshot_t gauge = {0};
+    assert(power_service_get_gauge(NULL) == ESP_ERR_INVALID_ARG);
+    assert(power_service_get_gauge(&gauge) == ESP_OK);
+    assert(!gauge.supported && gauge.valid_mask == 0U);
     assert(power_service_get_diagnostics(&snapshot) == ESP_ERR_NOT_SUPPORTED);
     assert(power_service_magnetometer_enable(true) == ESP_ERR_NOT_SUPPORTED);
     assert(power_service_magnetometer_enable(false) == ESP_ERR_NOT_SUPPORTED);
@@ -679,6 +685,223 @@ static void _test_sleep_stats(void)
     assert(stats.last_wake == POWER_WAKE_TIMER);
 }
 
+static esp_err_t _power_read_gauge(power_gauge_metric_t metric, int32_t *value)
+{
+    static const int32_t values[POWER_GAUGE_COUNT] =
+    {
+        1234, 2500, -85, 0, 180, -420, 271, 512, 94, 3000,
+    };
+    assert(value != NULL);
+    assert(metric >= 0 && metric < POWER_GAUGE_COUNT);
+    atomic_fetch_add_explicit(&s_gauge_reads, 1U, memory_order_release);
+    if (metric == POWER_GAUGE_FULL_MIN)
+    {
+        return ESP_FAIL;
+    }
+    *value = values[metric];
+    return ESP_OK;
+}
+
+static void _power_observe(const power_service_snapshot_t *snapshot)
+{
+    assert(snapshot != NULL && snapshot->valid);
+    atomic_fetch_add_explicit(&s_gauge_observes, 1U, memory_order_release);
+}
+
+static uint32_t _expected_gauge_mask(void)
+{
+    return ((UINT32_C(1) << POWER_GAUGE_COUNT) - 1U) &
+           ~(UINT32_C(1) << POWER_GAUGE_FULL_MIN);
+}
+
+static bool _gauge_matches(const power_gauge_snapshot_t *gauge)
+{
+    static const int32_t values[POWER_GAUGE_COUNT] =
+    {
+        1234, 2500, -85, 0, 180, -420, 271, 512, 94, 3000,
+    };
+    if (!gauge->supported || gauge->valid_mask != _expected_gauge_mask())
+    {
+        return false;
+    }
+    for (unsigned metric = 0U; metric < POWER_GAUGE_COUNT; ++metric)
+    {
+        if (metric != POWER_GAUGE_FULL_MIN && gauge->values[metric] != values[metric])
+        {
+            return false;
+        }
+    }
+    return gauge->values[POWER_GAUGE_EMPTY_MIN] == 0 &&
+           gauge->values[POWER_GAUGE_AVERAGE_MA] < 0;
+}
+
+static int64_t _wait_for_gauge_sweep(int64_t previous)
+{
+    power_gauge_snapshot_t gauge = {0};
+    for (uint32_t waited = 0U; waited < TEST_WAIT_LIMIT_MS;
+            waited += TEST_WAIT_STEP_MS)
+    {
+        assert(power_service_get_gauge(&gauge) == ESP_OK);
+        if (gauge.sampled_at_ms > previous &&
+                _gauge_matches(&gauge))
+        {
+            return gauge.sampled_at_ms;
+        }
+        _sleep_ms(TEST_WAIT_STEP_MS);
+    }
+    assert(false);
+    return -1;
+}
+
+static void test_gauge_cache_and_refresh(void)
+{
+    atomic_store_explicit(&s_gauge_reads, 0U, memory_order_release);
+    atomic_store_explicit(&s_gauge_observes, 0U, memory_order_release);
+    _reset_diagnostics_observations(false);
+    const power_service_config_t config =
+    {
+        .poll_interval_ms = 60000U,
+        .irq_poll_interval_ms = 1000U,
+        .task_priority = 4U,
+        .observe = _power_observe,
+    };
+    const power_service_power_ops_t ops =
+    {
+        .is_available = _power_available,
+        .get_info = _power_get_info,
+        .diagnostics = _power_diagnostics,
+        .read_gauge = _power_read_gauge,
+    };
+    assert(power_service_register_power_ops(&ops) == ESP_OK);
+    assert(power_service_init(&config) == ESP_OK);
+    assert(power_service_get_gauge(NULL) == ESP_ERR_INVALID_ARG);
+
+    int64_t stamp = _wait_for_gauge_sweep(0);
+    power_gauge_snapshot_t gauge = {0};
+    assert(power_service_get_gauge(&gauge) == ESP_OK);
+    assert(_gauge_matches(&gauge));
+    assert(!gauge.default_profile);
+
+    /* Cache reads never touch board callbacks. */
+    const unsigned reads_before_get = atomic_load_explicit(&s_gauge_reads,
+        memory_order_acquire);
+    const unsigned samples_before_get = atomic_load_explicit(&s_sample_calls,
+        memory_order_acquire);
+    for (unsigned i = 0U; i < 4U; ++i)
+    {
+        assert(power_service_get_gauge(&gauge) == ESP_OK && gauge.supported);
+    }
+    assert(atomic_load_explicit(&s_gauge_reads, memory_order_acquire) ==
+           reads_before_get);
+    assert(atomic_load_explicit(&s_sample_calls, memory_order_acquire) ==
+           samples_before_get);
+
+    /* The design capacity is stable across these short refreshes. */
+    const unsigned sweep_words = POWER_GAUGE_COUNT - 1;
+    const unsigned refresh_reads = atomic_load_explicit(&s_gauge_reads,
+        memory_order_acquire);
+    const unsigned refresh_samples = atomic_load_explicit(&s_sample_calls,
+        memory_order_acquire);
+    const unsigned refresh_observes = atomic_load_explicit(&s_gauge_observes,
+        memory_order_acquire);
+    power_service_refresh();
+    assert(_wait_for_count(&s_gauge_reads,
+                           refresh_reads + sweep_words));
+    assert(_wait_for_count(&s_sample_calls, refresh_samples + 1U));
+    assert(_wait_for_count(&s_gauge_observes, refresh_observes + 1U));
+    stamp = _wait_for_gauge_sweep(stamp);
+
+    const unsigned battery_reads = atomic_load_explicit(&s_gauge_reads,
+        memory_order_acquire);
+    const unsigned battery_samples = atomic_load_explicit(&s_sample_calls,
+        memory_order_acquire);
+    power_service_battery_enable(true);
+    assert(_wait_for_count(&s_gauge_reads,
+                           battery_reads + sweep_words));
+    assert(_wait_for_count(&s_sample_calls, battery_samples + 1U));
+    stamp = _wait_for_gauge_sweep(stamp);
+    assert(atomic_load_explicit(&s_diag_active_calls, memory_order_acquire) == 0U);
+    assert(atomic_load_explicit(&s_diag_calls, memory_order_acquire) == 0U);
+    power_service_battery_enable(false);
+
+    assert(power_service_suspend(500U) == ESP_OK);
+    const unsigned paused_reads = atomic_load_explicit(&s_gauge_reads,
+        memory_order_acquire);
+    const unsigned paused_samples = atomic_load_explicit(&s_sample_calls,
+        memory_order_acquire);
+    _sleep_ms(30U);
+    assert(power_service_get_gauge(&gauge) == ESP_OK && gauge.supported);
+    assert(atomic_load_explicit(&s_gauge_reads, memory_order_acquire) ==
+           paused_reads);
+    assert(atomic_load_explicit(&s_sample_calls, memory_order_acquire) ==
+           paused_samples);
+
+    assert(power_service_resume(500U) == ESP_OK);
+    assert(_wait_for_count(&s_gauge_reads,
+                           paused_reads + sweep_words));
+    assert(_wait_for_count(&s_sample_calls, paused_samples + 1U));
+    stamp = _wait_for_gauge_sweep(stamp);
+
+    assert(atomic_load(&s_gauge_reads) == POWER_GAUGE_COUNT + 3 * sweep_words);
+    assert(power_service_deinit() == ESP_OK);
+    assert(host_freertos_wait_for_tasks(1000U));
+    assert(power_service_get_gauge(&gauge) == ESP_ERR_INVALID_STATE);
+    assert(power_service_get_gauge(NULL) == ESP_ERR_INVALID_ARG);
+}
+
+static void test_gauge_default_profile(void)
+{
+    const power_service_config_t config =
+    {
+        .poll_interval_ms = 60000U,
+        .irq_poll_interval_ms = 1000U,
+        .task_priority = 4U,
+    };
+    const power_service_power_ops_t ops =
+    {
+        .is_available = _power_available,
+        .get_info = _power_get_info,
+        .read_gauge = _power_read_gauge,
+        .gauge_default_mah = 3000U,
+    };
+    assert(power_service_register_power_ops(&ops) == ESP_OK);
+    assert(power_service_init(&config) == ESP_OK);
+
+    const uint32_t expected_mask =
+        (UINT32_C(1) << POWER_GAUGE_DESIGN_MAH) |
+        (UINT32_C(1) << POWER_GAUGE_AVERAGE_MA) |
+        (UINT32_C(1) << POWER_GAUGE_AVERAGE_MW) |
+        (UINT32_C(1) << POWER_GAUGE_INTERNAL_DECIC);
+    power_gauge_snapshot_t gauge = {0};
+    bool complete = false;
+    for (uint32_t waited = 0U; waited < TEST_WAIT_LIMIT_MS;
+            waited += TEST_WAIT_STEP_MS)
+    {
+        assert(power_service_get_gauge(&gauge) == ESP_OK);
+        if (gauge.sampled_at_ms > 0 && gauge.supported &&
+                gauge.default_profile && gauge.valid_mask == expected_mask)
+        {
+            complete = true;
+            break;
+        }
+        _sleep_ms(TEST_WAIT_STEP_MS);
+    }
+    assert(complete);
+    assert(gauge.supported && gauge.default_profile);
+    assert(gauge.valid_mask == expected_mask);
+    assert(gauge.values[POWER_GAUGE_DESIGN_MAH] == 3000);
+    assert(power_gauge_valid(&gauge, POWER_GAUGE_DESIGN_MAH));
+    assert(!power_gauge_valid(&gauge, POWER_GAUGE_EMPTY_MIN));
+    assert(!power_gauge_valid(&gauge, POWER_GAUGE_FULL_MIN));
+
+    power_service_snapshot_t sample = {0};
+    assert(power_service_get_snapshot(&sample) == ESP_OK && sample.valid);
+    assert(power_service_estimate_minutes(&sample, &gauge) == 0U);
+
+    assert(power_service_deinit() == ESP_OK);
+    assert(host_freertos_wait_for_tasks(1000U));
+}
+
 int main(void)
 {
     const power_service_config_t config =
@@ -750,6 +973,8 @@ int main(void)
     _test_diagnostics_wakes_idle_worker();
     _test_magnetometer_shared_owner();
     _test_haptics(&config);
+    test_gauge_cache_and_refresh();
+    test_gauge_default_profile();
     puts("power service IRQ regression passed");
     return 0;
 }

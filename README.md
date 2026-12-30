@@ -19,6 +19,7 @@ builds with ESP-IDF 6.1.x.
 | `app_storage` | Per-application file storage under an injected root: strict names, CRC-protected envelopes, `fsync` + `rename` replacement and interrupted-temp recovery | `freertos`, `vfs` (private) |
 | `power_service` | Samples the board power backend through the ops table, polls optional interrupts, caches snapshots, publishes state/IRQ events, and exposes optional diagnostics for two magnetic sensors, a motor, and the V1.0 LED | `event_bus`; `mt_log`, `esp_timer` (private) |
 | `imu_service` | Periodically samples the QMI8658C adapter, caches a three-axis snapshot with sequence, and publishes state/interrupt events | `event_bus`; `mt_log`, `esp_timer` (private) |
+| [`battery_service`](components/battery_service/README.md) | Applies saver and alert preferences, keeps a 24-hour trend and seven days of display and app usage | `power_service`, plus private storage, chore, timer, time and platform services |
 | [`compass_service`](components/compass_service/README.md) | Pairs cached IMU and magnetic samples for six-face calibration, tilt compensation and dual-sensor magnetic bearings | `esp_timer`, `heap`, `imu_service`, `power_service` (private) |
 | `audio_service` | Manages BSP ES8311/NS4150B full-duplex PCM, volume, mute, and PA lifecycle under an exclusive lease | `bsp`; `freertos`, `mt_log` (private) |
 | `camera_service` | Triple-buffered preview, 320x480 RGB565 on P4 and 480x480 RGB565 on ESP32-S31 ESP-Mosaico | `bsp`, `freertos`, `heap`, `esp_driver_ppa` (private) |

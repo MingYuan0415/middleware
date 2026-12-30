@@ -19,7 +19,23 @@ Public header `include/power_service.h`:
   `battery_current_valid` are both valid, `battery_current_ma` is positive into
   the cell and `battery_power_mw` is the rounded magnitude of cell power.
   A measured zero current is valid.
-- `power_service_get_info()`: copies the most recent valid power information.
+- `power_service_get_info()`: copies the most recent valid power information,
+  including optional PMU charge phase, system/VBUS voltages and die temperature,
+  and the hardware-confirmed `battery_full` bit.
+- `power_service_refresh()`: asynchronously requests a fresh basic and gauge
+  sample without doing I/O in the caller. `config.observe` runs on the worker
+  without service locks for every basic result, including errors.
+- `power_service_battery_enable(active)` / `power_service_get_gauge()`: while a
+  battery page is visible, requests 1 s basic and 5 s extended sampling;
+  accelerated sampling stops while the screen is off. Optional `read_gauge`
+  reads one word per worker iteration, with independent validity bits per
+  completed pass. Without gauge support `supported` is false. An invalid cell
+  clears all readings. Data expires after 60 s and design capacity is cached
+  for up to 1 h after a successful read. Background gauge sampling runs every 30 s.
+  If a board declares `gauge_default_mah`, the service withholds remaining
+  and full capacity, health, cycles and time estimates until design capacity
+  is known and differs from that value. A match sets `default_profile`.
+  Check each value with `power_gauge_valid()` before displaying it.
 - `power_service_set_display_mode(mode)` / `power_service_record_wake(reason,
   sleep_us)`: tracks display transitions, suppresses foreground magnetometer
   work while the screen is off, attributes measured sleep time to standby, and
@@ -45,7 +61,8 @@ initialization or when the callback is absent.
 - `power_service_diagnostics_enable(active)` controls Diagnostics sampling.
   `power_service_magnetometer_enable(bool)` controls compass sampling. Both
   requests are idempotent and share worker sampling. Diagnostics limits the
-  battery sample interval to one second while visible.
+  battery sample interval to one second while visible, independently of
+  battery-page accelerated sampling.
 - `power_service_get_diagnostics()` copies two magnetic field vectors in µT,
   per-sensor validity flags, the LED capability and `sampled_at_us` in
   microseconds without bus access.
@@ -57,8 +74,9 @@ initialization or when the callback is absent.
 
 The worker discards samples started before a request change. The
 last release or suspension invalidates the cache and clears `sampled_at_us`.
-With no IRQ source the worker sleeps until the next telemetry sample while
-both requests are inactive. A request change wakes it while running.
+With no IRQ source the worker sleeps until the next basic sample or gauge
+word while both requests and battery-page sampling are inactive. A request
+change wakes it while running.
 Suspension keeps both requests, turns off the outputs and clears both
 readings before acknowledging the pause. Output requests are rejected while
 paused. Resume restarts sampling if either request remains set.
@@ -83,6 +101,7 @@ paused. Resume restarts sampling if either request remains set.
 
 - `tests/host` exists and covers the snapshot cache, availability edges, and
   the IRQ path, diagnostic sampling and output requests, both handoffs,
-  registration without a diagnostics backend, and pause/resume.
+  registration without a diagnostics backend, and pause/resume, plus gauge
+  caching/validity, refresh and observer handling, and battery-page sampling.
 - The host does not cover PMU I2C, the interrupt line, or the actual battery
   electrical characteristics.
