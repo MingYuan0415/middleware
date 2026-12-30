@@ -31,7 +31,7 @@
 未初始化或未注册回调时，启用和读取诊断的接口返回 `ESP_ERR_NOT_SUPPORTED`。
 
 - `power_service_diagnostics_enable(active)` 控制诊断页采样。`power_service_magnetometer_enable(bool)` 控制指南针采样。两者共享采样线程，重复设置同一状态不改变采样。诊断页可见时，电量采样间隔最长为一秒，且独立于电池页加速采样。
-- `power_service_get_diagnostics()` 从缓存复制两组磁场向量（µT）、各传感器有效标志、状态灯能力和以微秒为单位的 `sampled_at_us`，无需访问总线。
+- `power_service_get_diagnostics()` 从缓存复制两组磁场向量（µT）、各传感器有效标志、`overflow_mask`、状态灯能力和以微秒为单位的 `sampled_at_us`，无需访问总线。掩码第 i 位置位表示本次采样中传感器 i 的原始读数溢出，其向量无效。
 - `power_service_test_output(false)` 请求一次独立的限时执行器自检（马达）；传入 `true` 请求状态灯。关闭诊断页会取消待处理的自检请求。诊断页未激活或采样暂停时返回 `ESP_ERR_INVALID_STATE`，未配备所请求的执行器时返回 `ESP_ERR_NOT_SUPPORTED`。
 
 线程会丢弃请求变更前已开始采集的读数。最后一次释放请求或暂停会使缓存失效并将 `sampled_at_us` 清零。

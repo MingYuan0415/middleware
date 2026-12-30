@@ -24,6 +24,10 @@ typedef struct compass_reader
 {
     compass_fix_t fix; /**< Current bearing and quality when COMPASS_READING_READY. */
     int64_t sampled_at_us; /**< Last consumed magnetic observation. */
+    int64_t overflow_since_us; /**< Start of continuous overflow on the same sensor. */
+    int64_t fallback_deadline_us; /**< End of the recovery window after a single fit passes. */
+    uint32_t overflow_samples; /**< Fresh observations with a raw overflow. */
+    uint8_t overflow_mask; /**< Probes currently reporting raw overflow. */
     int64_t last_fast_us; /**< Last rapid turn during calibration, or zero. */
 } compass_reader_t;
 

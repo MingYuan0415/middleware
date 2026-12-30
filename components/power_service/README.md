@@ -67,8 +67,9 @@ initialization or when the callback is absent.
   battery sample interval to one second while visible, independently of
   battery-page accelerated sampling.
 - `power_service_get_diagnostics()` copies two magnetic field vectors in µT,
-  per-sensor validity flags, the LED capability and `sampled_at_us` in
-  microseconds without bus access.
+  per-sensor validity flags, `overflow_mask`, the LED capability and
+  `sampled_at_us` in microseconds without bus access. Bit i indicates raw
+  overflow on sensor i in this sample. Its vector is invalid.
 - `power_service_test_output(false)` requests an independent bounded actuator
   self-test with the motor; pass `true` for the LED. Disabling Diagnostics
   cancels queued tests. Requests return `ESP_ERR_INVALID_STATE` while

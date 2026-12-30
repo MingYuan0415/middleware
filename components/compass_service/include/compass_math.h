@@ -22,6 +22,7 @@ typedef struct compass_sample
     compass_vector_t acceleration;
     compass_vector_t field[2];
     bool valid[2];
+    uint8_t overflow_mask; /**< Bit i excludes sensor i without treating it as disconnected. */
 } compass_sample_t;
 
 /** @brief Sensor-local hard iron and mapping into panel coordinates. */
@@ -92,6 +93,48 @@ unsigned compass_degrees(float heading);
 /** @brief Opaque, bounded workspace used only while the user calibrates. */
 typedef struct compass_sweep compass_sweep_t;
 
+#define COMPASS_FACE_COUNT 6U
+#define COMPASS_MIN_SAMPLES 30U
+#define COMPASS_MIN_PAIRS 12U
+
+/** @brief Last fit result for one magnetometer. */
+typedef enum
+{
+    COMPASS_FIT_COLLECTING,
+    COMPASS_FIT_MISSING,
+    COMPASS_FIT_GEOMETRY,
+    COMPASS_FIT_FIELD,
+    COMPASS_FIT_ORIENTATION,
+    COMPASS_FIT_OK,
+} compass_fit_status_t;
+
+/** @brief Diagnostics for the retained samples of one magnetometer. */
+typedef struct compass_fit
+{
+    compass_fit_status_t status;
+    unsigned samples;
+    unsigned per_face[COMPASS_FACE_COUNT]; /**< Same order as compass_sweep_faces(). */
+    float radius_sd_ut; /**< Field magnitude scatter after solving the center. */
+    float vertical_sd_ut; /**< Vertical scatter for the best mounting rotation. */
+    unsigned orientation; /**< Best rotation when orientation was evaluated. */
+} compass_fit_t;
+
+/** @brief Current calibration evidence. Pair statistics require two successful fits. */
+typedef struct compass_progress
+{
+    compass_fit_t sensor[2];
+    unsigned pairs;
+    float pair_rms_ut;
+    unsigned failures; /**< Consecutive paired poses with one failed field fit. */
+} compass_progress_t;
+
+/**
+ * @brief Inspect progress without recalculating a fit.
+ * @param sweep Active workspace.
+ * @return Borrowed diagnostics updated on each accepted pose, valid until destruction.
+ */
+const compass_progress_t *compass_sweep_progress(const compass_sweep_t *sweep);
+
 /** @brief Allocate an empty calibration sweep, returning NULL on allocation failure. */
 compass_sweep_t *compass_sweep_create(void);
 
@@ -110,6 +153,14 @@ void compass_sweep_destroy(compass_sweep_t *sweep);
  */
 bool compass_sweep_add(compass_sweep_t *sweep, const compass_sample_t *sample,
                        compass_profile_t *result);
+
+/**
+ * @brief Get a verified single-sensor fit while its overloaded peer lacks coverage.
+ * @param sweep Active calibration with all six faces visited.
+ * @param result Receives the single correction only on success.
+ * @return False for incomplete, ambiguous or conflicting solutions.
+ */
+bool compass_sweep_fallback(const compass_sweep_t *sweep, compass_profile_t *result);
 
 /**
  * @brief Report which panel faces have pointed up.

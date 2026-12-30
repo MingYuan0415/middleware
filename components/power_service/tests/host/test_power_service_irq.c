@@ -147,8 +147,8 @@ static void _reset_diagnostics_observations(bool phase)
                           memory_order_release);
 }
 
-static void _power_diagnostics(bool active, bool motor, bool led,
-                               float field_ut[2][3], bool valid[2])
+static uint8_t _power_diagnostics(bool active, bool motor, bool led,
+                                  float field_ut[2][3], bool valid[2])
 {
     assert(field_ut != NULL);
     assert(valid != NULL);
@@ -216,12 +216,14 @@ static void _power_diagnostics(bool active, bool motor, bool led,
                                   memory_order_release);
     }
     atomic_fetch_add_explicit(&s_diag_calls, 1U, memory_order_release);
+    return valid[0] ? 2U : 1U;
 }
 
 static void _assert_diagnostics_snapshot(
     const power_service_diagnostics_t *snapshot, bool has_status_led, bool phase)
 {
     assert(snapshot->has_status_led == has_status_led);
+    assert(snapshot->overflow_mask == (phase ? 1U : 2U));
     if (phase)
     {
         assert(snapshot->field_ut[0][0] == -7.5f);
@@ -598,6 +600,7 @@ static void _test_magnetometer_shared_owner(void)
     assert(power_service_magnetometer_enable(false) == ESP_OK);
     assert(power_service_get_diagnostics(&snapshot) == ESP_OK);
     assert(!snapshot.valid[0] && !snapshot.valid[1] && snapshot.sampled_at_us == 0);
+    assert(snapshot.overflow_mask == 0U);
     assert(_wait_for_count(&s_diag_inactive_calls, stops + 1U));
 
     assert(power_service_deinit() == ESP_OK);

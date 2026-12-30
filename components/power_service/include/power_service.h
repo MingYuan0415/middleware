@@ -190,8 +190,9 @@ typedef struct power_service_power_ops
     bool (*is_available)(void);                 /**< Optional availability probe. */
     esp_err_t (*get_info)(power_info_t *info);  /**< Required sample operation. */
     esp_err_t (*poll_irq)(uint32_t *status);    /**< Optional latched IRQ poll. */
-    /** Optional worker-only diagnostic sample and momentary output requests. */
-    void (*diagnostics)(bool active, bool motor, bool led, float field_ut[2][3], bool valid[2]);
+    /** Worker-only sampling and output requests. Return bit i for raw magnetic
+     * overflow on sensor i and leave its valid flag clear. */
+    uint8_t (*diagnostics)(bool active, bool motor, bool led, float field_ut[2][3], bool valid[2]);
     bool has_status_led; /**< Whether a software-controlled status LED is fitted. */
     /** Optional bounded pulse. Passing two zeroes cancels the current pulse. */
     esp_err_t (*motor_pulse)(uint8_t duty_percent, uint16_t duration_ms);
@@ -242,6 +243,7 @@ typedef struct power_service_diagnostics
 {
     float field_ut[2][3]; /**< Sensor, then X/Y/Z. */
     bool valid[2];        /**< Whether this sensor returned a sample. */
+    uint8_t overflow_mask; /**< Bit i marks raw overflow, distinct from a missing sensor. */
     bool has_status_led;  /**< Hardware supports the LED pulse. */
     int64_t sampled_at_us; /**< Monotonic sample time in microseconds. */
 } power_service_diagnostics_t;

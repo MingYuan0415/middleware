@@ -475,8 +475,8 @@ static void _worker_diagnostics(bool *was_active, bool stop)
     if (active || *was_active)
     {
         power_service_diagnostics_t sample = {0};
-        s_power_ops.diagnostics(active, active && motor, active && led,
-                                sample.field_ut, sample.valid);
+        sample.overflow_mask = s_power_ops.diagnostics(active, active && motor, active && led,
+            sample.field_ut, sample.valid);
         sample.sampled_at_us = active ? esp_timer_get_time() : 0;
         taskENTER_CRITICAL(&s_state_lock);
         /* A pause clears the cache even if a client changed during I/O. */

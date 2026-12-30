@@ -10,8 +10,6 @@
 /* Keep each face represented even if the user spends a long time on one edge.
  * The sweep owns at most 72 samples and exists only during calibration. */
 #define COMPASS_PER_FACE 12U
-#define COMPASS_FACE_COUNT 6U
-#define COMPASS_MIN_SAMPLES 30U
 #define COMPASS_DROPOUT_POSES 8U
 
 typedef struct compass_face
@@ -26,6 +24,10 @@ struct compass_sweep
     compass_face_t face[COMPASS_FACE_COUNT];
     unsigned visited;
     unsigned missing[2];
+    compass_progress_t progress;
+    unsigned failing_sensor;
+    uint8_t overflow_mask;
+    compass_profile_t fallback;
 };
 
 compass_sweep_t *compass_sweep_create(void)
@@ -47,6 +49,11 @@ unsigned compass_sweep_faces(const compass_sweep_t *sweep)
     return sweep->visited;
 }
 
+const compass_progress_t *compass_sweep_progress(const compass_sweep_t *sweep)
+{
+    return &sweep->progress;
+}
+
 static unsigned _compass_face(compass_vector_t up, float *alignment)
 {
     const float axis[] = {up.x, up.y, up.z};
@@ -62,8 +69,13 @@ static unsigned _compass_face(compass_vector_t up, float *alignment)
     return best * 2U + (axis[best] < 0.0F);
 }
 
-static bool _compass_distinct(const compass_face_t *face, const compass_sample_t *sample)
+/* Upgrade a matching one-sensor pose when the other sensor recovers.
+ * Under pressure, recycle unpaired slots first so a long overload on one
+ * face cannot erase that face's earlier paired observations. */
+static unsigned _compass_slot(const compass_face_t *face, const compass_sample_t *sample)
 {
+    const bool paired = sample->valid[0] && sample->valid[1];
+    unsigned upgrade = COMPASS_PER_FACE;
     for (unsigned j = 0; j < face->count; ++j)
     {
         const compass_sample_t *prior = &face->samples[j];
@@ -71,21 +83,44 @@ static bool _compass_distinct(const compass_face_t *face, const compass_sample_t
         {
             continue;
         }
+        bool common = false;
         bool moved = false;
         for (unsigned i = 0; i < 2; ++i)
         {
-            if (sample->valid[i])
+            if (sample->valid[i] && prior->valid[i])
             {
                 const compass_vector_t d = _compass_subtract(sample->field[i], prior->field[i]);
-                moved |= !prior->valid[i] || _compass_dot(d, d) > 5.0F * 5.0F;
+                common = true;
+                moved |= _compass_dot(d, d) > 5.0F * 5.0F;
             }
         }
-        if (!moved)
+        if (common && !moved)
         {
-            return false;
+            if (!paired || (prior->valid[0] && prior->valid[1]))
+            {
+                return COMPASS_PER_FACE;
+            }
+            upgrade = j;
         }
     }
-    return true;
+    if (upgrade != COMPASS_PER_FACE)
+    {
+        return upgrade;
+    }
+    if (face->count == COMPASS_PER_FACE)
+    {
+        for (unsigned i = 0; i < COMPASS_PER_FACE; ++i)
+        {
+            const unsigned k = (face->next + i) % COMPASS_PER_FACE;
+            const compass_sample_t *prior = &face->samples[k];
+            if ((!prior->valid[0] && sample->valid[1]) ||
+                    (!prior->valid[1] && sample->valid[0]))
+            {
+                return k;
+            }
+        }
+    }
+    return face->next;
 }
 
 /* Solve the centered sphere normal equations. A flat spin leaves a missing
@@ -120,8 +155,8 @@ static bool _compass_solve(float a[3][4], float center[3])
     return true;
 }
 
-static bool _compass_center(const compass_sample_t *const samples[], unsigned n, unsigned id,
-                            compass_correction_t *out)
+static compass_fit_status_t _compass_center(const compass_sample_t *const samples[], unsigned n, unsigned id,
+        compass_correction_t *out, compass_fit_t *fit)
 {
     compass_vector_t mean = {0};
     for (unsigned i = 0; i < n; ++i)
@@ -154,7 +189,7 @@ static bool _compass_center(const compass_sample_t *const samples[], unsigned n,
     float offset[3];
     if (!_compass_solve(a, offset))
     {
-        return false;
+        return COMPASS_FIT_GEOMETRY;
     }
     out->bias = (compass_vector_t)
     {
@@ -171,14 +206,15 @@ static bool _compass_center(const compass_sample_t *const samples[], unsigned n,
     }
     out->strength_ut = total / n;
     const float variance = squared / n - out->strength_ut * out->strength_ut;
-    return variance < 16.0F;
+    fit->radius_sd_ut = sqrtf(fmaxf(variance, 0.0F));
+    return variance < 16.0F ? COMPASS_FIT_OK : COMPASS_FIT_FIELD;
 }
 
 /* Earth's field has a constant vertical component as the board rotates.
  * Use its scatter to resolve each chip's orientation independently. Never
  * choose arbitrarily between indistinguishable mounting rotations. */
 static bool _compass_orientation(const compass_sample_t *const samples[], unsigned n, unsigned id,
-                                 compass_correction_t *out)
+                                 compass_correction_t *out, compass_fit_t *fit)
 {
     float best = INFINITY;
     float second = INFINITY;
@@ -209,6 +245,8 @@ static bool _compass_orientation(const compass_sample_t *const samples[], unsign
             second = variance;
         }
     }
+    fit->vertical_sd_ut = sqrtf(fmaxf(best, 0.0F));
+    fit->orientation = out->orientation;
     return best < 25.0F && second > best * 2.0F + 9.0F &&
            out->strength_ut * out->strength_ut - vertical_ut * vertical_ut >=
            COMPASS_MIN_HORIZONTAL_UT * COMPASS_MIN_HORIZONTAL_UT;
@@ -216,7 +254,7 @@ static bool _compass_orientation(const compass_sample_t *const samples[], unsign
 
 /* Two spheres can both fit perfectly while their horizontal components
  * disagree. Compare simultaneous samples in the common panel frame. */
-static bool _compass_pair_consistent(const compass_sweep_t *sweep, const compass_profile_t *profile)
+static bool _compass_pair_consistent(compass_sweep_t *sweep, const compass_profile_t *profile)
 {
     float residual = 0.0F;
     unsigned pairs = 0;
@@ -237,52 +275,130 @@ static bool _compass_pair_consistent(const compass_sweep_t *sweep, const compass
             ++pairs;
         }
     }
-    return pairs >= 12U && residual <= pairs * 8.0F * 8.0F;
+    sweep->progress.pairs = pairs;
+    sweep->progress.pair_rms_ut = pairs ? sqrtf(residual / pairs) : 0.0F;
+    return pairs >= COMPASS_MIN_PAIRS && residual <= pairs * 8.0F * 8.0F;
 }
 
-static bool _compass_fit(const compass_sweep_t *sweep, compass_profile_t *result)
+static compass_fit_status_t _compass_fit_sensor(const compass_sweep_t *sweep, unsigned id,
+        compass_fit_t *fit, compass_correction_t *out)
+{
+    const compass_sample_t *samples[COMPASS_FACE_COUNT * COMPASS_PER_FACE];
+    *fit = (compass_fit_t)
+    {
+        0
+    };
+    bool covered = true;
+    for (unsigned k = 0; k < COMPASS_FACE_COUNT; ++k)
+    {
+        const compass_face_t *face = &sweep->face[k];
+        for (unsigned j = 0; j < face->count; ++j)
+        {
+            if (face->samples[j].valid[id])
+            {
+                samples[fit->samples++] = &face->samples[j];
+                ++fit->per_face[k];
+            }
+        }
+        covered &= fit->per_face[k] != 0;
+    }
+    if (!(sweep->overflow_mask & (1U << id)) && sweep->missing[id] >= COMPASS_DROPOUT_POSES)
+    {
+        return COMPASS_FIT_MISSING;
+    }
+    if (!covered || sweep->visited != (1U << COMPASS_FACE_COUNT) - 1U ||
+            fit->samples < COMPASS_MIN_SAMPLES)
+    {
+        return COMPASS_FIT_COLLECTING;
+    }
+    const compass_fit_status_t status = _compass_center(samples, fit->samples, id, out, fit);
+    if (status != COMPASS_FIT_OK)
+    {
+        return status;
+    }
+    if (!_compass_orientation(samples, fit->samples, id, out, fit))
+    {
+        return COMPASS_FIT_ORIENTATION;
+    }
+    const compass_profile_t single = {.sensor[0] = *out};
+    return compass_profile_valid(&single) ? COMPASS_FIT_OK : COMPASS_FIT_FIELD;
+}
+
+static bool _compass_fit(compass_sweep_t *sweep, const compass_sample_t *pose,
+                         compass_profile_t *result)
 {
     compass_profile_t candidate = {0};
+    compass_progress_t *progress = &sweep->progress;
+    progress->pairs = 0;
+    progress->pair_rms_ut = 0.0F;
+    unsigned good = 0;
     for (unsigned id = 0; id < 2; ++id)
     {
-        /* A probe lost mid-sweep must not block its healthy peer forever.
-         * Require a sustained absence across distinct poses, not one miss. */
-        if (sweep->missing[id] >= COMPASS_DROPOUT_POSES)
+        compass_fit_t *fit = &progress->sensor[id];
+        fit->status = _compass_fit_sensor(sweep, id, fit, &candidate.sensor[id]);
+        good += fit->status == COMPASS_FIT_OK;
+    }
+
+    /* Only a persistent field failure can identify a faulty peer. An ambiguous
+     * rotation or disagreement between two plausible fits cannot pick a winner. */
+    const unsigned other = progress->sensor[0].status == COMPASS_FIT_OK ? 1U : 0U;
+    const compass_fit_status_t status = progress->sensor[other].status;
+    if (good == 1U && pose->valid[0] && pose->valid[1] &&
+            (status == COMPASS_FIT_GEOMETRY || status == COMPASS_FIT_FIELD))
+    {
+        if (sweep->failing_sensor != other)
         {
-            continue;
+            progress->failures = 0;
         }
-        const compass_sample_t *samples[COMPASS_FACE_COUNT * COMPASS_PER_FACE];
-        unsigned n = 0;
-        for (unsigned k = 0; k < COMPASS_FACE_COUNT; ++k)
-        {
-            const compass_face_t *face = &sweep->face[k];
-            const unsigned before = n;
-            for (unsigned j = 0; j < face->count; ++j)
-            {
-                if (face->samples[j].valid[id])
-                {
-                    samples[n++] = &face->samples[j];
-                }
-            }
-            if (before == n)
-            {
-                return false;
-            }
-        }
-        if (n < COMPASS_MIN_SAMPLES ||
-                !_compass_center(samples, n, id, &candidate.sensor[id]) ||
-                !_compass_orientation(samples, n, id, &candidate.sensor[id]))
+        sweep->failing_sensor = other;
+        ++progress->failures;
+    }
+    else
+    {
+        progress->failures = 0;
+    }
+
+    /* Re-evaluate on every pose. Never keep a stale fallback once the
+     * peer has a conflicting fit or the healthy fit stops passing. */
+    sweep->fallback = (compass_profile_t)
+    {
+        0
+    };
+    if (good == 1U && status == COMPASS_FIT_COLLECTING &&
+            (sweep->overflow_mask & (1U << other)))
+    {
+        sweep->fallback.sensor[1U - other] = candidate.sensor[1U - other];
+    }
+    if (good == 2U)
+    {
+        if (!_compass_pair_consistent(sweep, &candidate))
         {
             return false;
         }
     }
-    if (!compass_profile_valid(&candidate) ||
-            (candidate.sensor[0].strength_ut && candidate.sensor[1].strength_ut &&
-             !_compass_pair_consistent(sweep, &candidate)))
+    else if (good == 1U && (status == COMPASS_FIT_MISSING ||
+                            progress->failures >= COMPASS_DROPOUT_POSES))
+    {
+        candidate.sensor[other] = (compass_correction_t)
+        {
+            0
+        };
+    }
+    else
     {
         return false;
     }
     *result = candidate;
+    return true;
+}
+
+bool compass_sweep_fallback(const compass_sweep_t *sweep, compass_profile_t *result)
+{
+    if (!compass_profile_valid(&sweep->fallback))
+    {
+        return false;
+    }
+    *result = sweep->fallback;
     return true;
 }
 
@@ -296,7 +412,8 @@ bool compass_sweep_add(compass_sweep_t *sweep, const compass_sample_t *sample,
     }
     for (unsigned i = 0; i < 2; ++i)
     {
-        pose.valid[i] = sample->valid[i] && _compass_field_valid(sample->field[i]);
+        pose.valid[i] = sample->valid[i] && !(sample->overflow_mask & (1U << i)) &&
+                        _compass_field_valid(sample->field[i]);
     }
     if (!pose.valid[0] && !pose.valid[1])
     {
@@ -305,7 +422,8 @@ bool compass_sweep_add(compass_sweep_t *sweep, const compass_sample_t *sample,
     float alignment;
     const unsigned index = _compass_face(pose.acceleration, &alignment);
     compass_face_t *face = &sweep->face[index];
-    if (!_compass_distinct(face, &pose))
+    const unsigned slot = _compass_slot(face, &pose);
+    if (slot == COMPASS_PER_FACE)
     {
         return false;
     }
@@ -313,15 +431,19 @@ bool compass_sweep_add(compass_sweep_t *sweep, const compass_sample_t *sample,
     {
         sweep->missing[i] = pose.valid[i] ? 0U : sweep->missing[i] + 1U;
     }
-    face->samples[face->next] = pose;
-    face->next = (face->next + 1U) % COMPASS_PER_FACE;
-    if (face->count < COMPASS_PER_FACE)
+    sweep->overflow_mask |= pose.overflow_mask;
+    face->samples[slot] = pose;
+    if (slot == face->count)
     {
         ++face->count;
+    }
+    if (face->count == COMPASS_PER_FACE || slot == face->next)
+    {
+        face->next = (slot + 1U) % COMPASS_PER_FACE;
     }
     if (alignment >= 0.90F)
     {
         sweep->visited |= 1U << index;
     }
-    return sweep->visited == (1U << COMPASS_FACE_COUNT) - 1U && _compass_fit(sweep, result);
+    return _compass_fit(sweep, &pose, result);
 }

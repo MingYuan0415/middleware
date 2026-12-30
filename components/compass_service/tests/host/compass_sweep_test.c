@@ -131,7 +131,7 @@ static compass_sample_t _compass_pose(compass_vector_t up, float heading_angle,
         field.y = radius_scale * (30.0F * heading.y - 40.0F * u.y);
         field.z = radius_scale * (30.0F * heading.z - 40.0F * u.z);
     }
-    compass_sample_t s;
+    compass_sample_t s = {0};
     s.acceleration = _compass_scale(u, g);
     for (unsigned i = 0; i < 2u; ++i)
     {
@@ -189,6 +189,12 @@ static void test_full_sweep(bool dual)
     assert(fitted);
     assert((compass_sweep_faces(sweep) & 0x3fu) == 0x3fu);
     assert(compass_profile_valid(&profile));
+    const compass_progress_t *progress = compass_sweep_progress(sweep);
+    assert(progress->sensor[0].status == (dual ? COMPASS_FIT_OK : COMPASS_FIT_MISSING));
+    assert(progress->sensor[1].status == COMPASS_FIT_OK);
+    assert(progress->sensor[1].orientation == 5u);
+    assert(progress->sensor[1].radius_sd_ut < 0.1f && progress->sensor[1].vertical_sd_ut < 0.1f);
+    assert(progress->pair_rms_ut < 0.01f);
     if (dual)
     {
         _compass_check_sensor(&profile.sensor[0], 1u, bias0, 50.0f);
@@ -350,16 +356,28 @@ static void test_sensor_dropout(void)
 
 static void test_inconsistent_sensors(void)
 {
-    compass_sample_t batch[120];
+    compass_sweep_t *sweep = compass_sweep_create();
+    assert(sweep != NULL);
+    compass_profile_t profile = _compass_sentinel();
     for (unsigned i = 0; i < 120u; ++i)
     {
         compass_vector_t up = _compass_face(i % 6u);
         float heading = (float)(i / 6u) * (COMPASS_PI / 4.0f);
-        batch[i] = _compass_pose(up, heading, true, true, 1.0f, false);
-        batch[i].field[1] = _compass_pose(up, heading + COMPASS_PI,
-                                          true, true, 1.0f, false).field[1];
+        compass_sample_t pose = _compass_pose(up, heading, true, true, 1.0f, false);
+        pose.field[1] = _compass_pose(up, heading + COMPASS_PI, true, true, 1.0f, false).field[1];
+        assert(!compass_sweep_add(sweep, &pose, &profile));
+        assert(_compass_is_sentinel(&profile));
     }
-    _compass_expect_rejected(batch, 120u);
+    const compass_progress_t *progress = compass_sweep_progress(sweep);
+    assert(progress->sensor[0].status == COMPASS_FIT_OK);
+    assert(progress->sensor[1].status == COMPASS_FIT_OK);
+    assert(progress->pairs == 48u && progress->failures == 0u);
+    /* Opposing 30 uT horizontal fields, identical vertical components. */
+    assert(fabsf(progress->pair_rms_ut - 60.0f) < 0.01f);
+    compass_profile_t fallback = _compass_sentinel();
+    assert(!compass_sweep_fallback(sweep, &fallback));
+    assert(_compass_is_sentinel(&fallback));
+    compass_sweep_destroy(sweep);
 }
 
 static void test_noisy_sweep(void)
@@ -406,6 +424,177 @@ static void test_noisy_sweep(void)
     compass_sweep_destroy(sweep);
 }
 
+/** @brief One rotating face alone cannot fit; rotating the rest completes it. */
+static void test_single_face_rotation(void)
+{
+    const compass_vector_t bias0 = {320.0f, -90.0f, 70.0f};
+    const compass_vector_t bias1 = {-210.0f, 140.0f, -55.0f};
+    compass_sweep_t *sweep = compass_sweep_create();
+    assert(sweep != NULL);
+    for (unsigned round = 0; round < 8u; ++round)
+    {
+        for (unsigned face = 0; face < 6u; ++face)
+        {
+            compass_profile_t out = _compass_sentinel();
+            compass_sample_t s = _compass_pose(_compass_face(face), 0.0f,
+                                               true, true, 1.0f, false);
+            assert(!compass_sweep_add(sweep, &s, &out));
+            assert(_compass_is_sentinel(&out));
+        }
+    }
+    assert((compass_sweep_faces(sweep) & 0x3fu) == 0x3fu);
+    const compass_progress_t *progress = compass_sweep_progress(sweep);
+    assert(progress->sensor[0].samples == 6u && progress->sensor[1].samples == 6u);
+    assert(progress->sensor[0].status == COMPASS_FIT_COLLECTING);
+    for (unsigned i = 0; i < 32u; ++i)
+    {
+        compass_profile_t out = _compass_sentinel();
+        compass_sample_t s = _compass_pose(_compass_face(0u),
+                                           (float)i * (COMPASS_PI / 16.0f),
+                                           true, true, 1.0f, false);
+        assert(!compass_sweep_add(sweep, &s, &out));
+        assert(_compass_is_sentinel(&out));
+    }
+
+    assert(progress->sensor[0].samples == 17u);
+    assert(progress->sensor[0].per_face[0] == 12u);
+    bool fitted = false;
+    compass_profile_t profile = _compass_sentinel();
+    for (unsigned round = 0; round < 8u && !fitted; ++round)
+    {
+        for (unsigned face = 1u; face < 6u && !fitted; ++face)
+        {
+            compass_profile_t out = _compass_sentinel();
+            compass_sample_t s = _compass_pose(_compass_face(face),
+                                               (float)round * (COMPASS_PI / 4.0f),
+                                               true, true, 1.0f, false);
+            if (compass_sweep_add(sweep, &s, &out))
+            {
+                fitted = true;
+                profile = out;
+            }
+            else
+            {
+                assert(_compass_is_sentinel(&out));
+            }
+        }
+    }
+    assert(fitted && compass_profile_valid(&profile));
+    _compass_check_sensor(&profile.sensor[0], 1u, bias0, 50.0f);
+    _compass_check_sensor(&profile.sensor[1], 5u, bias1, 50.0f);
+    compass_sweep_destroy(sweep);
+}
+
+/** @brief Repeated readings cannot confirm a fault. Fresh paired poses can. */
+static void test_sensor_z_degenerate(unsigned bad, bool stuck)
+{
+    const compass_vector_t biases[2] = {{320.0f, -90.0f, 70.0f}, {-210.0f, 140.0f, -55.0f}};
+    compass_sweep_t *sweep = compass_sweep_create();
+    assert(sweep != NULL);
+    const compass_progress_t *progress = compass_sweep_progress(sweep);
+    compass_profile_t profile = _compass_sentinel();
+    bool fitted = false;
+    for (unsigned i = 0; i < 48u && !fitted; ++i)
+    {
+        compass_sample_t s = _compass_pose(_compass_face(i % 6u), (i / 6u) * (COMPASS_PI / 4.0f),
+                                           true, true, 1.0f, false);
+        const float local_z = s.field[bad].z - biases[bad].z;
+        s.field[bad].z = stuck ? 0.0f : biases[bad].z + 0.6f * local_z;
+        fitted = compass_sweep_add(sweep, &s, &profile);
+        if (!fitted)
+        {
+            assert(_compass_is_sentinel(&profile));
+        }
+        if (i == 29u)
+        {
+            assert(progress->sensor[bad].status == (stuck ? COMPASS_FIT_GEOMETRY : COMPASS_FIT_FIELD));
+            for (unsigned j = 0; j < 16u; ++j)
+            {
+                assert(!compass_sweep_add(sweep, &s, &profile));
+                assert(_compass_is_sentinel(&profile));
+            }
+            assert(progress->failures == 1u);
+        }
+        assert(!fitted || i >= 36u);
+    }
+    assert(fitted && compass_profile_valid(&profile));
+    assert(profile.sensor[bad].strength_ut == 0.0F);
+    const unsigned healthy = 1u - bad;
+    _compass_check_sensor(&profile.sensor[healthy], healthy ? 5u : 1u, biases[healthy], 50.0f);
+    compass_sweep_destroy(sweep);
+}
+
+/** @brief Overflow on -Z hides one sensor; fallback uses the healthy peer, then a pair completes. */
+static void test_overflow_fallback(unsigned bad)
+{
+    const compass_vector_t biases[2] = {{320.0f, -90.0f, 70.0f}, {-210.0f, 140.0f, -55.0f}};
+    const unsigned healthy = 1u - bad;
+    compass_sweep_t *sweep = compass_sweep_create();
+    assert(sweep != NULL);
+    const compass_progress_t *progress = compass_sweep_progress(sweep);
+    compass_profile_t profile = _compass_sentinel();
+    /* Level, top, right, bottom, left, then screen down. */
+    static const unsigned order[] = {4U, 2U, 0U, 3U, 1U, 5U};
+    static const unsigned visited[] = {0x10U, 0x14U, 0x15U, 0x1dU, 0x1fU, 0x3fU};
+    for (unsigned step = 0; step < COMPASS_FACE_COUNT; ++step)
+    {
+        const unsigned face = order[step];
+        for (unsigned h = 0; h < 6u; ++h)
+        {
+            compass_sample_t s = _compass_pose(_compass_face(face),
+                                               (float)h * (COMPASS_PI / 6.0f),
+                                               true, true, 1.0f, false);
+            if (face == 5u)
+            {
+                s.valid[bad] = false;
+                s.overflow_mask = (uint8_t)(1u << bad);
+            }
+            assert(!compass_sweep_add(sweep, &s, &profile));
+            assert(_compass_is_sentinel(&profile));
+        }
+        assert(compass_sweep_faces(sweep) == visited[step]);
+        if (step < 5U)
+        {
+            assert(!compass_sweep_fallback(sweep, &profile));
+        }
+    }
+    assert(progress->sensor[healthy].status == COMPASS_FIT_OK);
+    assert(progress->sensor[bad].status == COMPASS_FIT_COLLECTING);
+    compass_profile_t fallback = _compass_sentinel();
+    assert(compass_sweep_fallback(sweep, &fallback));
+    assert(compass_profile_valid(&fallback));
+    assert(fallback.sensor[bad].strength_ut == 0.0F);
+    _compass_check_sensor(&fallback.sensor[healthy], healthy ? 5u : 1u, biases[healthy], 50.0f);
+
+    compass_sample_t last = _compass_pose(_compass_face(5u), 6.0f * (COMPASS_PI / 6.0f),
+                                          true, true, 1.0f, false);
+    assert(compass_sweep_add(sweep, &last, &profile));
+    assert(compass_profile_valid(&profile));
+    _compass_check_sensor(&profile.sensor[0], 1u, biases[0], 50.0f);
+    _compass_check_sensor(&profile.sensor[1], 5u, biases[1], 50.0f);
+    compass_sweep_destroy(sweep);
+}
+
+/* A long turn must not replace previously paired poses with incomplete ones. */
+static void test_overflow_retains_pairs(void)
+{
+    compass_sweep_t *sweep = compass_sweep_create();
+    assert(sweep != NULL);
+    compass_profile_t profile = _compass_sentinel();
+    for (unsigned i = 0; i < 24U; ++i)
+    {
+        compass_sample_t s = _compass_pose(_compass_face(5), (float)i * COMPASS_PI / 12.0F,
+                                           true, true, 1.0F, false);
+        s.overflow_mask = i >= 5U ? 2U : 0U;
+        assert(!compass_sweep_add(sweep, &s, &profile));
+    }
+    const compass_progress_t *progress = compass_sweep_progress(sweep);
+    assert(progress->sensor[0].samples == 12U && progress->sensor[1].samples == 5U);
+    assert(!compass_sweep_fallback(sweep, &profile));
+    assert(_compass_is_sentinel(&profile));
+    compass_sweep_destroy(sweep);
+}
+
 /** @brief Run all opaque sweep calibration tests. */
 int main(void)
 {
@@ -414,7 +603,15 @@ int main(void)
     test_full_sweep(false);
     test_rejections();
     test_sensor_dropout();
+    test_overflow_retains_pairs();
     test_inconsistent_sensors();
     test_noisy_sweep();
+    test_single_face_rotation();
+    for (unsigned bad = 0; bad < 2u; ++bad)
+    {
+        test_sensor_z_degenerate(bad, true);
+        test_sensor_z_degenerate(bad, false);
+        test_overflow_fallback(bad);
+    }
     return EXIT_SUCCESS;
 }
