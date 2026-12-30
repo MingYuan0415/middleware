@@ -211,7 +211,7 @@ static void _update_snapshot(bool sample_valid, const power_info_t *info, power_
     {
         s_gauge.valid_mask = 0;
         s_gauge.sampled_at_ms = 0;
-        s_gauge.default_profile = false;
+        s_gauge.profile_mismatch = false;
     }
     taskEXIT_CRITICAL(&s_snapshot_lock);
 
@@ -794,7 +794,9 @@ static int64_t _worker_gauge(gauge_scan_t *scan, bool refresh, bool foreground, 
     }
 
     const power_gauge_metric_t metric = (power_gauge_metric_t)scan->index;
-    if (metric != POWER_GAUGE_DESIGN_MAH || !scan->design_ms ||
+    /* A gauge may lose its RAM profile independently of the host. Check an
+     * expected capacity on every pass, together with the dependent values. */
+    if (metric != POWER_GAUGE_DESIGN_MAH || s_power_ops.gauge_design_mah || !scan->design_ms ||
             now - scan->design_ms >= GAUGE_DESIGN_MS)
     {
         const uint32_t bit = 1U << scan->index;
@@ -818,9 +820,10 @@ static int64_t _worker_gauge(gauge_scan_t *scan, bool refresh, bool foreground, 
     scan->sample.sampled_at_ms = now;
     scan->sample.supported = true;
     const bool has_design = power_gauge_valid(&scan->sample, POWER_GAUGE_DESIGN_MAH);
-    scan->sample.default_profile = s_power_ops.gauge_default_mah && has_design &&
-                                   scan->sample.values[POWER_GAUGE_DESIGN_MAH] == s_power_ops.gauge_default_mah;
-    if (s_power_ops.gauge_default_mah && (!has_design || scan->sample.default_profile))
+    const uint16_t expected = s_power_ops.gauge_design_mah;
+    scan->sample.profile_mismatch = expected &&
+                                    (!has_design || scan->sample.values[POWER_GAUGE_DESIGN_MAH] != expected);
+    if (scan->sample.profile_mismatch)
     {
         /* Keep raw words for diagnostics. Capacity-dependent estimates are
          * not usable until this board's design capacity has been checked. */

@@ -780,7 +780,7 @@ static void test_gauge_cache_and_refresh(void)
     power_gauge_snapshot_t gauge = {0};
     assert(power_service_get_gauge(&gauge) == ESP_OK);
     assert(_gauge_matches(&gauge));
-    assert(!gauge.default_profile);
+    assert(!gauge.profile_mismatch);
 
     /* Cache reads never touch board callbacks. */
     const unsigned reads_before_get = atomic_load_explicit(&s_gauge_reads,
@@ -849,8 +849,32 @@ static void test_gauge_cache_and_refresh(void)
     assert(power_service_get_gauge(NULL) == ESP_ERR_INVALID_ARG);
 }
 
-static void test_gauge_default_profile(void)
+static atomic_int s_profile_design_mah;
+
+static esp_err_t _power_read_profile_gauge(power_gauge_metric_t metric, int32_t *value)
 {
+    static const int32_t values[POWER_GAUGE_COUNT] =
+    {
+        50, 61, -123, 75, 90, -492, 245, 37, 94, 0,
+    };
+    assert(value != NULL && (unsigned)metric < POWER_GAUGE_COUNT);
+    if (metric == POWER_GAUGE_DESIGN_MAH)
+    {
+        *value = atomic_load(&s_profile_design_mah);
+        return *value < 0 ? ESP_FAIL : ESP_OK;
+    }
+    *value = values[metric];
+    return ESP_OK;
+}
+
+static void test_gauge_profile_mismatch(void)
+{
+    /* A gauge reset and a failed read must both revoke an earlier match. */
+    static const int32_t designs[] = {3000, 65, 80, 65, -1, 65};
+    const uint32_t live_mask =
+        (UINT32_C(1) << POWER_GAUGE_AVERAGE_MA) |
+        (UINT32_C(1) << POWER_GAUGE_AVERAGE_MW) |
+        (UINT32_C(1) << POWER_GAUGE_INTERNAL_DECIC);
     const power_service_config_t config =
     {
         .poll_interval_ms = 60000U,
@@ -861,43 +885,56 @@ static void test_gauge_default_profile(void)
     {
         .is_available = _power_available,
         .get_info = _power_get_info,
-        .read_gauge = _power_read_gauge,
-        .gauge_default_mah = 3000U,
+        .read_gauge = _power_read_profile_gauge,
+        .gauge_design_mah = 65U,
     };
     assert(power_service_register_power_ops(&ops) == ESP_OK);
+    atomic_store(&s_profile_design_mah, designs[0]);
     assert(power_service_init(&config) == ESP_OK);
 
-    const uint32_t expected_mask =
-        (UINT32_C(1) << POWER_GAUGE_DESIGN_MAH) |
-        (UINT32_C(1) << POWER_GAUGE_AVERAGE_MA) |
-        (UINT32_C(1) << POWER_GAUGE_AVERAGE_MW) |
-        (UINT32_C(1) << POWER_GAUGE_INTERNAL_DECIC);
-    power_gauge_snapshot_t gauge = {0};
-    bool complete = false;
-    for (uint32_t waited = 0U; waited < TEST_WAIT_LIMIT_MS;
-            waited += TEST_WAIT_STEP_MS)
+    for (size_t i = 0U; i < sizeof(designs) / sizeof(designs[0]); ++i)
     {
-        assert(power_service_get_gauge(&gauge) == ESP_OK);
-        if (gauge.sampled_at_ms > 0 && gauge.supported &&
-                gauge.default_profile && gauge.valid_mask == expected_mask)
+        if (i)
         {
-            complete = true;
-            break;
+            atomic_store(&s_profile_design_mah, designs[i]);
+            power_service_refresh();
         }
-        _sleep_ms(TEST_WAIT_STEP_MS);
+        const bool mismatch = designs[i] != 65;
+        const uint32_t expected_mask = mismatch ?
+                                       live_mask | (designs[i] < 0 ? 0U : UINT32_C(1) << POWER_GAUGE_DESIGN_MAH) :
+                                       (UINT32_C(1) << POWER_GAUGE_COUNT) - 1U;
+        power_gauge_snapshot_t gauge = {0};
+        for (uint32_t waited = 0U; waited < TEST_WAIT_LIMIT_MS;
+                waited += TEST_WAIT_STEP_MS)
+        {
+            assert(power_service_get_gauge(&gauge) == ESP_OK);
+            if (gauge.supported && gauge.sampled_at_ms > 0 && gauge.valid_mask == expected_mask)
+            {
+                break;
+            }
+            _sleep_ms(TEST_WAIT_STEP_MS);
+        }
+        assert(gauge.supported && gauge.sampled_at_ms > 0);
+        assert(gauge.profile_mismatch == mismatch);
+        assert(gauge.valid_mask == expected_mask);
+        assert(gauge.values[POWER_GAUGE_AVERAGE_MA] == -123);
+        assert(gauge.values[POWER_GAUGE_AVERAGE_MW] == -492);
+        assert(gauge.values[POWER_GAUGE_INTERNAL_DECIC] == 245);
+        if (designs[i] >= 0)
+        {
+            assert(gauge.values[POWER_GAUGE_DESIGN_MAH] == designs[i]);
+        }
+        power_service_snapshot_t sample = {0};
+        assert(power_service_get_snapshot(&sample) == ESP_OK && sample.valid);
+        assert(power_service_estimate_minutes(&sample, &gauge) == (mismatch ? 0U : 90U));
+        if (!mismatch)
+        {
+            assert(gauge.values[POWER_GAUGE_FULL_MAH] == 61);
+            assert(gauge.values[POWER_GAUGE_REMAINING_MAH] == 50);
+            assert(gauge.values[POWER_GAUGE_CYCLES] == 37);
+            assert(gauge.values[POWER_GAUGE_HEALTH_PERCENT] == 94);
+        }
     }
-    assert(complete);
-    assert(gauge.supported && gauge.default_profile);
-    assert(gauge.valid_mask == expected_mask);
-    assert(gauge.values[POWER_GAUGE_DESIGN_MAH] == 3000);
-    assert(power_gauge_valid(&gauge, POWER_GAUGE_DESIGN_MAH));
-    assert(!power_gauge_valid(&gauge, POWER_GAUGE_EMPTY_MIN));
-    assert(!power_gauge_valid(&gauge, POWER_GAUGE_FULL_MIN));
-
-    power_service_snapshot_t sample = {0};
-    assert(power_service_get_snapshot(&sample) == ESP_OK && sample.valid);
-    assert(power_service_estimate_minutes(&sample, &gauge) == 0U);
-
     assert(power_service_deinit() == ESP_OK);
     assert(host_freertos_wait_for_tasks(1000U));
 }
@@ -974,7 +1011,7 @@ int main(void)
     _test_magnetometer_shared_owner();
     _test_haptics(&config);
     test_gauge_cache_and_refresh();
-    test_gauge_default_profile();
+    test_gauge_profile_mismatch();
     puts("power service IRQ regression passed");
     return 0;
 }

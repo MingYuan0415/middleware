@@ -43,7 +43,7 @@ typedef enum
 typedef struct power_gauge_snapshot
 {
     bool supported;
-    bool default_profile; /**< The gauge reports the board's known unmatched factory profile. */
+    bool profile_mismatch; /**< A required design capacity is missing or differs from the board's value. */
     uint32_t valid_mask;
     int32_t values[POWER_GAUGE_COUNT];
     int64_t sampled_at_ms;
@@ -197,7 +197,7 @@ typedef struct power_service_power_ops
     esp_err_t (*motor_pulse)(uint8_t duty_percent, uint16_t duration_ms);
     /** Read one optional gauge word. Only the power worker calls this. */
     esp_err_t (*read_gauge)(power_gauge_metric_t metric, int32_t *value);
-    uint16_t gauge_default_mah; /**< Unmatched factory design capacity, or zero if not applicable. */
+    uint16_t gauge_design_mah; /**< Expected design capacity in mAh, or zero to skip the check. */
 } power_service_power_ops_t;
 
 /** @brief Request a fresh basic and gauge sample without doing I/O in the caller. */

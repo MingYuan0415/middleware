@@ -30,11 +30,14 @@ Public header `include/power_service.h`:
   accelerated sampling stops while the screen is off. Optional `read_gauge`
   reads one word per worker iteration, with independent validity bits per
   completed pass. Without gauge support `supported` is false. An invalid cell
-  clears all readings. Data expires after 60 s and design capacity is cached
-  for up to 1 h after a successful read. Background gauge sampling runs every 30 s.
-  If a board declares `gauge_default_mah`, the service withholds remaining
-  and full capacity, health, cycles and time estimates until design capacity
-  is known and differs from that value. A match sets `default_profile`.
+  clears all readings. Background gauge sampling runs every 30 s and data
+  expires after 60 s.
+  A nonzero `gauge_design_mah` makes the worker check design capacity on
+  every pass. A missing or different value sets `profile_mismatch` and
+  invalidates remaining and full capacity, health, cycles and time estimates.
+  A matching design capacity permits a different learned full capacity.
+  With `gauge_design_mah` set to zero, the service skips the comparison and
+  caches successful design capacity readings for up to 1 h.
   Check each value with `power_gauge_valid()` before displaying it.
 - `power_service_set_display_mode(mode)` / `power_service_record_wake(reason,
   sleep_us)`: tracks display transitions, suppresses foreground magnetometer

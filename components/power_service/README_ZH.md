@@ -14,10 +14,12 @@
 - `power_service_get_snapshot()` 复制缓存快照。快照和 `battery_current_valid` 均有效时，`battery_current_ma` 以流入电芯为正，`battery_power_mw` 为四舍五入后的电芯功率绝对值。实测零电流也有效。
 - `power_service_get_info()`：复制最近一次有效电力信息，包括可选的 PMU 充电阶段、系统/VBUS 电压和芯片温度，以及硬件确认的 `battery_full` 位。
 - `power_service_refresh()`：异步请求一次新的基本与电量计采样，不在调用方执行 I/O。`config.observe` 在 worker 上、不持有服务锁的情况下针对每次基本采样结果（含错误）调用。
-- `power_service_battery_enable(active)` / `power_service_get_gauge()`：电池页可见时请求 1 秒基本采样和 5 秒扩展采样；息屏时停止加速采样。可选 `read_gauge` 每次 worker 迭代读取一个字，每次完整轮次具有独立有效位。无电量计支持时 `supported` 为 false。无效电芯会清除读数；数据 60 秒后过期，设计容量在读取成功后最多缓存 1 小时。扩展数据的后台采样周期为 30 秒。
-  主板提供 `gauge_default_mah` 时，只有读到设计容量且与该默认值不同时，
-  才提供剩余容量、满充容量、健康度、循环次数和预计时间。匹配默认值时设置
-  `default_profile` 标记。显示前用 `power_gauge_valid()` 检查各项是否有效。
+- `power_service_battery_enable(active)` / `power_service_get_gauge()` 在电池页可见时请求 1 秒基本采样和 5 秒扩展采样，息屏时停止加速采样。可选 `read_gauge` 每次 worker 迭代读取一个字，每轮采样具有独立有效位。无电量计支持时 `supported` 为 false。无效电芯会清除读数。扩展数据的后台采样周期为 30 秒，数据 60 秒后过期。
+  主板提供非零的 `gauge_design_mah` 时，每轮采样都会核对设计容量。读数缺失或不符时设置
+  `profile_mismatch` 标记，剩余容量、满充容量、健康度、循环次数和预计时间均失效。
+  设计容量匹配时，允许电量计学习到的满充容量与设计容量不同。
+  `gauge_design_mah` 为零时跳过比对，成功读取的设计容量最多缓存 1 小时。
+  显示前用 `power_gauge_valid()` 检查各项是否有效。
 - `power_service_set_display_mode(mode)` / `power_service_record_wake(reason, sleep_us)`：跟踪显示状态变化，息屏时抑制前台磁力计采样，将实测休眠时间计入待机，并记录唤醒来源（含失败）。
 - `power_service_get_stats()`：复制服务生命周期内的内存统计（含当前进行中的显示区间）：各模式时长、有效采样数与有符号电流均值（仅实测采样）、最近唤醒原因及唤醒次数。
 - `power_service_haptic_request(effect, strength)` / `power_service_haptic_busy()`：无需等待硬件即可排队可选马达反馈，并报告马达输出及其稳定间隔。强度为 1–3，取消时忽略；告警在待机后保留；不支持的硬件、无效参数或交互反馈暂停时返回错误。
