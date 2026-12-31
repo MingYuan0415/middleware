@@ -5,6 +5,7 @@
 
 #include "esp_err.h"
 
+#define ESP_ERR_SLEEP_REJECT ESP_ERR_INVALID_STATE
 #define BIT(nr) (UINT32_C(1) << (nr))
 
 typedef enum
@@ -21,8 +22,10 @@ typedef enum
     ESP_SLEEP_WAKEUP_EXT1,
     ESP_SLEEP_WAKEUP_TIMER,
     ESP_SLEEP_WAKEUP_TOUCHPAD,
+    ESP_SLEEP_WAKEUP_GPIO,
 } esp_sleep_wakeup_cause_t;
 
+esp_err_t esp_sleep_enable_gpio_wakeup(void);
 esp_err_t esp_sleep_enable_ext1_wakeup_io(uint64_t io_mask,
         esp_sleep_ext1_wakeup_mode_t level_mode);
 esp_err_t esp_sleep_disable_ext1_wakeup_io(uint64_t io_mask);

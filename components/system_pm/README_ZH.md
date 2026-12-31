@@ -2,7 +2,7 @@
 
 # system_pm
 
-系统轻睡眠装配：配置 EXT1 GPIO 唤醒源，串行执行 prepare/complete hook，并提供睡眠提交校验与 CPU 最高频率锁。
+系统轻睡眠装配：配置 EXT1 和数字 GPIO 唤醒源，串行执行 prepare/complete hook，并提供睡眠提交校验与 CPU 最高频率锁。
 
 ## 对外 API
 
@@ -13,9 +13,10 @@
 - `system_pm_cancel_standby()`：取消排队中的准备或重试待机恢复。
 - `system_pm_acquire_cpu_max_freq()` / `release_cpu_max_freq()`：获取或释放最高频率 PM 锁。
 - 类型：`system_pm_config_t`、`system_pm_wake_source_t`、`system_pm_wake_event_t`、`system_pm_sleep_hook_t`、`system_pm_commit_guard_t`、`system_pm_wake_reason_t`、`system_pm_wake_plan_t`。
-- `system_pm_config_t` 中的 `plan_wake`：可选回调，可收窄授权的 EXT1 GPIO 掩码并设置绝对定时器截止时间（`deadline_us`；为零则保持定时器关闭）。
+- `system_pm_config_t` 中的 `plan_wake`：可选回调，可收窄授权的 GPIO 掩码并设置绝对定时器截止时间（`deadline_us`；为零则保持定时器关闭）。
 - `system_pm_wake_event_t.sleep_us`：成功睡眠经过的时间，单位为微秒。
-- worker 按触发极性为选中的 RTC 输入设置上拉或下拉，使其空闲时保持非触发电平。唤醒后先解除引脚保持并恢复数字 GPIO，再调用共享引脚的可选 `confirm` 回调检查设备锁存状态，最后恢复各外设。事件保留原始 EXT1 掩码，并标明首个确认的唤醒源。
+- 轻睡眠返回 `ESP_ERR_SLEEP_REJECT` 时，worker 在恢复 GPIO 路由后检查已启用的专用输入。若按键仍按下，则上报 GPIO 唤醒事件，保留原始 `sleep_result`，`sleep_us` 为零。
+- worker 按触发极性为选中的 RTC 输入设置上拉或下拉，使其空闲时保持非触发电平。唤醒后先解除引脚保持并恢复数字 GPIO，再调用共享引脚的可选 `confirm` 回调检查设备锁存状态，最后恢复各外设。事件合并 EXT1 掩码与数字 GPIO 唤醒位，并标明首个确认的唤醒源。共用的数字唤醒原因可对应一个标记为 `digital` 的输入，轻睡眠期间须保持 GPIO 外设供电。
 
 ## 配置与依赖
 
@@ -32,5 +33,5 @@
 
 ## 测试边界
 
-- 无 `tests/host`。
+- `tests/host` 覆盖配置校验、初始化回滚、待机与唤醒原因分类、hook 与提交失败、取消、CPU 频率锁引用计数和反初始化重试。
 - 宿主不覆盖真实 light sleep 进入与唤醒、RTC GPIO 电气与功耗。

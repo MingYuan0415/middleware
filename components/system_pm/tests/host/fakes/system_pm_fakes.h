@@ -23,6 +23,8 @@ void system_pm_fakes_fail_lock_delete(esp_err_t result);
 void system_pm_fakes_set_enable_ext1_result(esp_err_t result);
 /** @brief Make esp_light_sleep_start() return @p result. */
 void system_pm_fakes_set_light_sleep_result(esp_err_t result);
+/** @brief Drive the specified GPIOs low and all others high. */
+void system_pm_fakes_set_low_inputs(uint64_t mask);
 /** @brief Select the wake-cause mask and EXT1 status of the next wake. */
 void system_pm_fakes_set_wakeup(uint32_t causes, uint64_t ext1_status);
 

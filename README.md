@@ -306,8 +306,8 @@ changing Kconfig run
   lifecycle calls must be serialized by the upper layer. `chore_service` job
   callbacks themselves run on the worker and may call other service APIs there,
   but they must return promptly and respect each service's context restrictions.
-- `system_pm` accepts 1 to 4 unique RTC GPIO wake sources, and their active
-  levels must be identical. Wake callbacks should only notify other workers;
+- `system_pm` accepts 1 to 4 unique GPIO wake sources with the same active level.
+  One input can use digital GPIO wake. The others use RTC EXT1. Wake callbacks should only notify other workers;
   peripheral preparation and resume hooks run in the PM worker, may block, but
   must respect the configured timeouts.
 - Light sleep stops the APB/SPI clocks, and the ESP32-S3 SD runs over SPI without

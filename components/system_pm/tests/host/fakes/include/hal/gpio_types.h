@@ -4,12 +4,12 @@
 #include <stdint.h>
 
 /** @brief Host stand-in for the SoC GPIO count used by validity checks. */
-#define SOC_GPIO_PIN_COUNT 49
+#define SOC_GPIO_PIN_COUNT 62
 
 /** @brief Host stand-in for the GPIO number type. */
 typedef int gpio_num_t;
 
-/** @brief Model the ESP32-S3 GPIO validity window. */
+/** @brief Model the ESP32-S31 GPIO number range. */
 #define GPIO_IS_VALID_GPIO(gpio_num) \
     (((gpio_num) >= 0) && ((gpio_num) < SOC_GPIO_PIN_COUNT))
 

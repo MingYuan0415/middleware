@@ -6,9 +6,10 @@
 #include "esp_pm.h"
 #include "esp_sleep.h"
 #include "esp_timer.h"
+#include "driver/gpio.h"
 #include "driver/rtc_io.h"
 
-#define SYSTEM_PM_FAKES_MAX_GPIO 49U
+#define SYSTEM_PM_FAKES_MAX_GPIO SOC_GPIO_PIN_COUNT
 
 struct esp_pm_lock
 {
@@ -31,6 +32,7 @@ static esp_err_t s_enable_ext1_result;
 static esp_err_t s_light_sleep_result;
 static uint32_t s_wakeup_causes;
 static uint64_t s_ext1_status;
+static uint64_t s_low_inputs;
 static uint64_t s_last_ext1_mask;
 static int s_last_ext1_mode = -1;
 static unsigned s_acquire_count;
@@ -48,6 +50,8 @@ static int s_last_disable_source;
 static bool s_rtc_gpios[SYSTEM_PM_FAKES_MAX_GPIO];
 static unsigned s_rtc_gpio_count;
 static uint64_t s_rtc_init_mask;
+static int s_digital_gpio = -1;
+static bool s_gpio_enabled;
 static uint64_t s_rtc_pullup_mask;
 static uint64_t s_rtc_pulldown_mask;
 static uint64_t s_rtc_hold_released_mask;
@@ -63,6 +67,7 @@ void system_pm_fakes_reset(void)
     s_light_sleep_result = ESP_OK;
     s_wakeup_causes = 0U;
     s_ext1_status = 0U;
+    s_low_inputs = 0U;
     s_last_ext1_mask = 0U;
     s_last_ext1_mode = -1;
     s_acquire_count = 0U;
@@ -79,6 +84,8 @@ void system_pm_fakes_reset(void)
     s_last_disable_source = -1;
     s_rtc_gpio_count = 0U;
     s_rtc_init_mask = 0U;
+    s_digital_gpio = -1;
+    s_gpio_enabled = false;
     s_rtc_pullup_mask = 0U;
     s_rtc_pulldown_mask = 0U;
     s_rtc_hold_released_mask = 0U;
@@ -363,6 +370,39 @@ esp_err_t esp_pm_lock_delete(esp_pm_lock_handle_t handle)
     return ESP_OK;
 }
 
+void system_pm_fakes_set_low_inputs(uint64_t mask)
+{
+    s_low_inputs = mask;
+}
+
+int gpio_get_level(gpio_num_t gpio)
+{
+    assert(s_rtc_init_mask == 0U);
+    return (s_low_inputs & (UINT64_C(1) << gpio)) == 0;
+}
+
+esp_err_t gpio_wakeup_enable(gpio_num_t gpio, gpio_int_type_t level)
+{
+    assert(s_digital_gpio == -1 && !s_gpio_enabled);
+    assert(gpio == 61 && level == GPIO_INTR_LOW_LEVEL);
+    s_digital_gpio = gpio;
+    return ESP_OK;
+}
+
+esp_err_t gpio_wakeup_disable(gpio_num_t gpio)
+{
+    assert(gpio == s_digital_gpio);
+    s_digital_gpio = -1;
+    return ESP_OK;
+}
+
+esp_err_t esp_sleep_enable_gpio_wakeup(void)
+{
+    assert(s_digital_gpio >= 0);
+    s_gpio_enabled = true;
+    return ESP_OK;
+}
+
 esp_err_t esp_sleep_enable_ext1_wakeup_io(uint64_t io_mask,
         esp_sleep_ext1_wakeup_mode_t level_mode)
 {
@@ -390,6 +430,10 @@ esp_err_t esp_sleep_enable_timer_wakeup(uint64_t time_in_us)
 esp_err_t esp_sleep_disable_wakeup_source(esp_sleep_wakeup_cause_t source)
 {
     s_last_disable_source = (int)source;
+    if (source == ESP_SLEEP_WAKEUP_GPIO)
+    {
+        s_gpio_enabled = false;
+    }
     if (source == ESP_SLEEP_WAKEUP_TIMER || source == ESP_SLEEP_WAKEUP_ALL)
     {
         ++s_timer_disable_count;
@@ -407,6 +451,10 @@ esp_err_t esp_light_sleep_start(void)
 {
     const uint64_t mask = s_last_ext1_mask;
 
+    if (s_wakeup_causes & BIT(ESP_SLEEP_WAKEUP_GPIO))
+    {
+        assert(s_gpio_enabled && s_digital_gpio == 61);
+    }
     assert(s_rtc_init_mask == mask);
     assert((s_rtc_hold_released_mask & mask) == 0U);
     if (s_last_ext1_mode == (int)ESP_EXT1_WAKEUP_ANY_LOW)

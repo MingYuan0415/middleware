@@ -28,6 +28,7 @@ static atomic_uint s_wake_generation;
 static atomic_int s_wake_reason;
 static atomic_int s_wake_source_index;
 static atomic_int s_wake_gpio;
+static atomic_ullong s_wake_mask;
 static atomic_uint s_wake_prepare_result;
 static atomic_uint s_wake_complete_result;
 static atomic_uint s_wake_sleep_result;
@@ -124,6 +125,7 @@ static void _wake(const system_pm_wake_event_t *event, void *context)
     atomic_store(&s_wake_reason, (int)event->reason);
     atomic_store(&s_wake_source_index, event->source_index);
     atomic_store(&s_wake_gpio, event->gpio_num);
+    atomic_store(&s_wake_mask, event->gpio_wakeup_mask);
     atomic_store(&s_wake_prepare_result, (unsigned)event->prepare_result);
     atomic_store(&s_wake_complete_result, (unsigned)event->complete_result);
     atomic_store(&s_wake_sleep_result, (unsigned)event->sleep_result);
@@ -234,6 +236,13 @@ static void _test_config_validation(void)
     system_pm_fakes_set_rtc_gpios(one_rtc_gpio, 1U);
     assert(system_pm_init(&config) == ESP_ERR_INVALID_ARG);
 
+    /* The GPIO cause cannot distinguish two digital inputs. */
+    config.wake_sources[0].gpio_num = 60;
+    config.wake_sources[0].digital = true;
+    config.wake_sources[1].gpio_num = 61;
+    config.wake_sources[1].digital = true;
+    assert(system_pm_init(&config) == ESP_ERR_INVALID_ARG);
+
     /* Nothing above may leak a PM lock or worker. */
     assert(system_pm_fakes_live_locks() == 0U);
     assert(host_dynamic_task_count() == 0U);
@@ -341,6 +350,67 @@ static void _test_standby_cycle(void)
     _deinit_and_wait();
 }
 
+static void _test_digital_key_wake(void)
+{
+    const int rtc_gpios[] = {TEST_WAKE_GPIO, TEST_WAKE_GPIO_SECOND};
+    _reset_counters();
+    system_pm_fakes_set_rtc_gpios(rtc_gpios, 2U);
+    system_pm_config_t config = _config();
+    config.wake_sources[2] = (system_pm_wake_source_t)
+    {
+        .gpio_num = 61, .active_level = SYSTEM_PM_WAKE_LEVEL_LOW, .digital = true,
+    };
+    config.wake_source_count = 3;
+    assert(system_pm_init(&config) == ESP_OK);
+    system_pm_fakes_set_wakeup(BIT(ESP_SLEEP_WAKEUP_GPIO), 0);
+
+    /* An aborted EXT1 setup must disarm the already configured digital key. */
+    system_pm_fakes_set_enable_ext1_result(ESP_FAIL);
+    assert(system_pm_request_standby() == ESP_OK);
+    assert(_wait_for_count(&s_wake_calls, 1U));
+    assert(atomic_load(&s_wake_reason) == SYSTEM_PM_WAKE_REASON_SLEEP_ERROR);
+    assert(system_pm_fakes_last_disable_source() == ESP_SLEEP_WAKEUP_GPIO);
+
+    system_pm_fakes_set_enable_ext1_result(ESP_OK);
+    assert(system_pm_request_standby() == ESP_OK);
+    assert(_wait_for_count(&s_wake_calls, 2U));
+    assert(system_pm_fakes_last_ext1_mask() ==
+           ((UINT64_C(1) << TEST_WAKE_GPIO) | (UINT64_C(1) << TEST_WAKE_GPIO_SECOND)));
+    assert(atomic_load(&s_wake_reason) == SYSTEM_PM_WAKE_REASON_GPIO);
+    assert(atomic_load(&s_wake_gpio) == 61 && atomic_load(&s_wake_source_index) == 2);
+    assert(atomic_load(&s_wake_mask) == (UINT64_C(1) << 61));
+
+    system_pm_fakes_set_wakeup(BIT(ESP_SLEEP_WAKEUP_EXT1), UINT64_C(1) << TEST_WAKE_GPIO);
+    assert(system_pm_request_standby() == ESP_OK);
+    assert(_wait_for_count(&s_wake_calls, 3U));
+    assert(atomic_load(&s_wake_mask) == (UINT64_C(1) << TEST_WAKE_GPIO));
+
+    /* A key can assert after the sampler pauses and reject sleep before entry. */
+    system_pm_fakes_set_wakeup(0, 0);
+    system_pm_fakes_set_low_inputs(UINT64_C(1) << 61);
+    system_pm_fakes_set_light_sleep_result(ESP_ERR_SLEEP_REJECT);
+    assert(system_pm_request_standby() == ESP_OK);
+    assert(_wait_for_count(&s_wake_calls, 4U));
+    assert(atomic_load(&s_wake_reason) == SYSTEM_PM_WAKE_REASON_GPIO);
+    assert(atomic_load(&s_wake_mask) == (UINT64_C(1) << 61));
+    assert(atomic_load(&s_wake_gpio) == 61 && atomic_load(&s_wake_sleep_us) == 0);
+    assert(atomic_load(&s_wake_sleep_result) == (unsigned)ESP_ERR_SLEEP_REJECT);
+
+    /* A guard veto uses the same IDF status but never attempts sleep. */
+    s_guard_result = false;
+    assert(system_pm_request_standby() == ESP_OK);
+    assert(_wait_for_count(&s_wake_calls, 5U));
+    assert(atomic_load(&s_wake_reason) == SYSTEM_PM_WAKE_REASON_SLEEP_ERROR);
+    assert(atomic_load(&s_wake_mask) == 0U);
+    s_guard_result = true;
+    system_pm_fakes_set_low_inputs(0);
+    assert(system_pm_request_standby() == ESP_OK);
+    assert(_wait_for_count(&s_wake_calls, 6U));
+    assert(atomic_load(&s_wake_reason) == SYSTEM_PM_WAKE_REASON_SLEEP_ERROR);
+    assert(atomic_load(&s_wake_gpio) == SYSTEM_PM_WAKE_SOURCE_NONE);
+    _deinit_and_wait();
+}
+
 static void _test_high_level_wake_sources(void)
 {
     const int rtc_gpios[] = {TEST_WAKE_GPIO, TEST_WAKE_GPIO_SECOND};
@@ -415,6 +485,13 @@ static void _test_wake_reason_classification(void)
     assert(_wait_for_count(&s_wake_calls, 6U));
     assert(atomic_load(&s_wake_gpio) == TEST_WAKE_GPIO_SECOND);
 
+    /* A shared interrupt level alone cannot identify a key at sleep entry. */
+    system_pm_fakes_set_low_inputs(shared);
+    system_pm_fakes_set_light_sleep_result(ESP_ERR_SLEEP_REJECT);
+    assert(system_pm_request_standby() == ESP_OK);
+    assert(_wait_for_count(&s_wake_calls, 7U));
+    assert(atomic_load(&s_wake_reason) == SYSTEM_PM_WAKE_REASON_SLEEP_ERROR);
+    assert(atomic_load(&s_wake_mask) == 0U);
     _deinit_and_wait();
 }
 
@@ -676,6 +753,7 @@ int main(void)
     _test_init_idempotence_and_deinit();
     _test_init_failures_roll_back();
     _test_standby_cycle();
+    _test_digital_key_wake();
     _test_high_level_wake_sources();
     _test_wake_reason_classification();
     _test_sleep_hook_failures();

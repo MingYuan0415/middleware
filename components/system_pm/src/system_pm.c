@@ -40,6 +40,14 @@ typedef enum
     SYSTEM_PM_STATE_SLEEPING,
 } system_pm_state_t;
 
+typedef struct system_pm_armed
+{
+    uint64_t rtc_mask;
+    int digital_gpio;
+    bool ext1;
+    bool timer;
+} system_pm_armed_t;
+
 static system_pm_config_t s_config;
 static esp_pm_lock_handle_t s_cpu_max_lock;
 static SemaphoreHandle_t s_cpu_lock_mutex;
@@ -187,7 +195,7 @@ static bool _config_valid(const system_pm_config_t *config)
     {
         const system_pm_wake_source_t *source = &config->wake_sources[i];
         if (!GPIO_IS_VALID_GPIO(source->gpio_num) ||
-                !RTC_GPIO_IS_VALID_GPIO((gpio_num_t)source->gpio_num) ||
+                (!source->digital && !RTC_GPIO_IS_VALID_GPIO((gpio_num_t)source->gpio_num)) ||
                 (source->active_level != SYSTEM_PM_WAKE_LEVEL_LOW &&
                  source->active_level != SYSTEM_PM_WAKE_LEVEL_HIGH))
         {
@@ -200,7 +208,9 @@ static bool _config_valid(const system_pm_config_t *config)
         }
         for (size_t previous = 0; valid && previous < i; ++previous)
         {
-            if (config->wake_sources[previous].gpio_num == source->gpio_num)
+            /* ESP32-S31 reports one shared digital wake cause without a pin mask. */
+            if (config->wake_sources[previous].gpio_num == source->gpio_num ||
+                    (source->digital && config->wake_sources[previous].digital))
             {
                 valid = false;
             }
@@ -231,6 +241,7 @@ static bool _config_equal(const system_pm_config_t *left,
     for (size_t i = 0; equal && i < left->wake_source_count; ++i)
     {
         if (left->wake_sources[i].gpio_num != right->wake_sources[i].gpio_num ||
+                left->wake_sources[i].digital != right->wake_sources[i].digital ||
                 left->wake_sources[i].confirm != right->wake_sources[i].confirm ||
                 left->wake_sources[i].active_level !=
                 right->wake_sources[i].active_level)
@@ -273,13 +284,18 @@ static void _restore_wake_pins(uint64_t mask)
     }
 }
 
-static esp_err_t _enable_wake_sources(bool *timer_armed, uint64_t *rtc_mask)
+static esp_err_t _enable_wake_sources(system_pm_armed_t *armed)
 {
     uint64_t gpio_mask = 0;
+    const system_pm_wake_source_t *digital = NULL;
     for (size_t i = 0; i < s_config.wake_source_count; ++i)
     {
-        gpio_mask |= UINT64_C(1) <<
-                     (unsigned)s_config.wake_sources[i].gpio_num;
+        const system_pm_wake_source_t *source = &s_config.wake_sources[i];
+        gpio_mask |= UINT64_C(1) << source->gpio_num;
+        if (source->digital)
+        {
+            digital = source;
+        }
     }
     const esp_sleep_ext1_wakeup_mode_t mode =
         s_config.wake_sources[0].active_level == SYSTEM_PM_WAKE_LEVEL_LOW ?
@@ -294,14 +310,32 @@ static esp_err_t _enable_wake_sources(bool *timer_armed, uint64_t *rtc_mask)
     {
         return ESP_ERR_INVALID_STATE;
     }
-    esp_err_t result = esp_sleep_enable_ext1_wakeup_io(gpio_mask, mode);
+    esp_err_t result = ESP_OK;
+    if (digital && (gpio_mask & (UINT64_C(1) << digital->gpio_num)))
+    {
+        const gpio_int_type_t level = digital->active_level == SYSTEM_PM_WAKE_LEVEL_LOW ?
+                                      GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL;
+        result = gpio_wakeup_enable(digital->gpio_num, level);
+        if (result != ESP_OK)
+        {
+            return result;
+        }
+        armed->digital_gpio = digital->gpio_num;
+        gpio_mask &= ~(UINT64_C(1) << digital->gpio_num);
+        result = esp_sleep_enable_gpio_wakeup();
+    }
+    if (result == ESP_OK && gpio_mask)
+    {
+        armed->ext1 = true;
+        result = esp_sleep_enable_ext1_wakeup_io(gpio_mask, mode);
+    }
     for (size_t i = 0; result == ESP_OK && i < s_config.wake_source_count; ++i)
     {
         const system_pm_wake_source_t *source = &s_config.wake_sources[i];
         const uint64_t bit = UINT64_C(1) << source->gpio_num;
         if (gpio_mask & bit)
         {
-            *rtc_mask |= bit;
+            armed->rtc_mask |= bit;
             result = _prepare_wake_pin(source);
         }
     }
@@ -310,9 +344,28 @@ static esp_err_t _enable_wake_sources(bool *timer_armed, uint64_t *rtc_mask)
         const int64_t remaining = plan.deadline_us - esp_timer_get_time();
         result = remaining > 0 ? esp_sleep_enable_timer_wakeup((uint64_t)remaining) :
                  ESP_ERR_INVALID_STATE;
-        *timer_armed = result == ESP_OK;
+        armed->timer = result == ESP_OK;
     }
     return result;
+}
+
+/* A held key can reject sleep after input polling has stopped. Sample only
+ * armed, dedicated inputs once the RTC pads are back on the digital mux. */
+static uint64_t _held_key_mask(const system_pm_armed_t *armed)
+{
+    uint64_t mask = 0;
+    for (size_t i = 0; i < s_config.wake_source_count; ++i)
+    {
+        const system_pm_wake_source_t *source = &s_config.wake_sources[i];
+        const uint64_t bit = UINT64_C(1) << source->gpio_num;
+        const bool enabled = (armed->rtc_mask & bit) || source->gpio_num == armed->digital_gpio;
+        if (enabled && !source->confirm &&
+                gpio_get_level(source->gpio_num) == (int)source->active_level)
+        {
+            mask |= bit;
+        }
+    }
+    return mask;
 }
 
 static system_pm_wake_event_t _make_wake_event(esp_err_t prepare_result,
@@ -332,11 +385,8 @@ static system_pm_wake_event_t _make_wake_event(esp_err_t prepare_result,
         .sleep_result = sleep_result,
         .sleep_us = sleep_us,
     };
-    if (prepare_result != ESP_OK || sleep_result != ESP_OK)
-    {
-        event.reason = SYSTEM_PM_WAKE_REASON_SLEEP_ERROR;
-    }
-    else if ((wakeup_causes & BIT(ESP_SLEEP_WAKEUP_EXT1)) != 0)
+    const uint32_t gpio_causes = BIT(ESP_SLEEP_WAKEUP_EXT1) | BIT(ESP_SLEEP_WAKEUP_GPIO);
+    if (gpio_wakeup_mask || (wakeup_causes & gpio_causes))
     {
         event.reason = SYSTEM_PM_WAKE_REASON_GPIO;
         for (size_t i = 0; i < s_config.wake_source_count; ++i)
@@ -351,6 +401,10 @@ static system_pm_wake_event_t _make_wake_event(esp_err_t prepare_result,
             }
         }
     }
+    else if (prepare_result != ESP_OK || sleep_result != ESP_OK)
+    {
+        event.reason = SYSTEM_PM_WAKE_REASON_SLEEP_ERROR;
+    }
     else if ((wakeup_causes & BIT(ESP_SLEEP_WAKEUP_TIMER)) != 0)
     {
         event.reason = SYSTEM_PM_WAKE_REASON_TIMER;
@@ -364,8 +418,7 @@ static system_pm_wake_event_t _make_wake_event(esp_err_t prepare_result,
 
 static void _notify_wake_if_admitted(const system_pm_wake_event_t *event)
 {
-    if (event->prepare_result != ESP_OK || event->sleep_result != ESP_OK ||
-            event->complete_result != ESP_OK)
+    if (event->reason == SYSTEM_PM_WAKE_REASON_SLEEP_ERROR)
     {
         LOG_W("standby cycle failed: prepare=%d sleep=%d complete=%d",
               (int)event->prepare_result, (int)event->sleep_result,
@@ -500,14 +553,12 @@ static bool _run_standby_request(uint32_t generation)
     esp_err_t sleep_result = ESP_ERR_INVALID_STATE;
     uint32_t wakeup_causes = 0;
     uint64_t gpio_wakeup_mask = 0;
-    uint64_t rtc_mask = 0;
-    bool wake_sources_attempted = false;
-    bool timer_armed = false;
+    system_pm_armed_t armed = {.digital_gpio = SYSTEM_PM_WAKE_SOURCE_NONE};
+    bool sleep_rejected = false;
     int64_t sleep_us = 0;
     if (prepare_result == ESP_OK && _request_is_current(generation))
     {
-        sleep_result = _enable_wake_sources(&timer_armed, &rtc_mask);
-        wake_sources_attempted = true;
+        sleep_result = _enable_wake_sources(&armed);
         if (sleep_result == ESP_OK && s_config.commit_guard != NULL &&
                 !s_config.commit_guard(generation, s_config.commit_context))
         {
@@ -526,6 +577,8 @@ static bool _run_standby_request(uint32_t generation)
             LOG_I("entering light sleep");
             const int64_t started_us = esp_timer_get_time();
             sleep_result = esp_light_sleep_start();
+            /* ESP_ERR_SLEEP_REJECT aliases the guard's ESP_ERR_INVALID_STATE. */
+            sleep_rejected = sleep_result == ESP_ERR_SLEEP_REJECT;
             if (sleep_result == ESP_OK)
             {
                 sleep_us = esp_timer_get_time() - started_us;
@@ -534,17 +587,32 @@ static bool _run_standby_request(uint32_t generation)
                 {
                     gpio_wakeup_mask = esp_sleep_get_ext1_wakeup_status();
                 }
+                if (armed.digital_gpio != SYSTEM_PM_WAKE_SOURCE_NONE &&
+                        (wakeup_causes & BIT(ESP_SLEEP_WAKEUP_GPIO)))
+                {
+                    gpio_wakeup_mask |= UINT64_C(1) << armed.digital_gpio;
+                }
             }
         }
     }
-    if (wake_sources_attempted)
+    if (armed.ext1)
     {
         esp_sleep_disable_ext1_wakeup_io(0);
-        _restore_wake_pins(rtc_mask);
-        if (timer_armed)
-        {
-            esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
-        }
+        _restore_wake_pins(armed.rtc_mask);
+    }
+    if (armed.digital_gpio != SYSTEM_PM_WAKE_SOURCE_NONE)
+    {
+        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+        gpio_wakeup_disable(armed.digital_gpio);
+    }
+    if (armed.timer)
+    {
+        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+    }
+
+    if (sleep_rejected)
+    {
+        gpio_wakeup_mask = _held_key_mask(&armed);
     }
 
     /* Confirm shared lines while the wake sensor is still armed, before

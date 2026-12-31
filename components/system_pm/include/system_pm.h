@@ -11,14 +11,14 @@
 extern "C" {
 #endif
 
-/** @brief Maximum number of EXT1 GPIO wake sources. */
+/** @brief Maximum number of GPIO wake sources. */
 #define SYSTEM_PM_MAX_WAKE_SOURCES 4U
 
 /** @brief Sentinel used when no wake source can be identified. */
 #define SYSTEM_PM_WAKE_SOURCE_NONE (-1)
 
 /**
- * @brief Active level shared by all configured EXT1 wake sources.
+ * @brief Active level shared by all configured GPIO wake sources.
  */
 typedef enum
 {
@@ -27,13 +27,14 @@ typedef enum
 } system_pm_wake_level_t;
 
 /**
- * @brief One RTC GPIO that may wake the system from light sleep.
+ * @brief One GPIO that may wake the system from light sleep.
  */
 typedef struct system_pm_wake_source
 {
-    int gpio_num;                         /**< RTC-capable GPIO number. */
+    int gpio_num;                         /**< GPIO number. */
     system_pm_wake_level_t active_level;  /**< Required active level. */
     bool (*confirm)(void);               /**< Optional shared-line check on the worker before resume. */
+    bool digital;                        /**< Use digital GPIO wake for a non-RTC input. */
 } system_pm_wake_source_t;
 
 /**
@@ -42,7 +43,7 @@ typedef struct system_pm_wake_source
 typedef enum
 {
     SYSTEM_PM_WAKE_REASON_UNKNOWN = 0, /**< No wake cause was reported. */
-    SYSTEM_PM_WAKE_REASON_GPIO,        /**< EXT1 GPIO caused the wake. */
+    SYSTEM_PM_WAKE_REASON_GPIO,        /**< A GPIO woke the CPU or a held key rejected sleep. */
     SYSTEM_PM_WAKE_REASON_TIMER,       /**< Timer caused the wake. */
     SYSTEM_PM_WAKE_REASON_OTHER,       /**< Another source caused the wake. */
     SYSTEM_PM_WAKE_REASON_SLEEP_ERROR, /**< Standby transaction failed. */
@@ -57,7 +58,7 @@ typedef struct system_pm_wake_event
     int source_index;               /**< Matching config index or NONE. */
     int gpio_num;                   /**< Matching GPIO or NONE. */
     uint32_t wakeup_causes;         /**< Raw ESP-IDF wake-cause mask. */
-    uint64_t gpio_wakeup_mask;      /**< Raw EXT1 GPIO wake mask. */
+    uint64_t gpio_wakeup_mask;      /**< GPIO wake mask or dedicated keys held at sleep rejection. */
     int64_t sleep_us;               /**< Successfully slept time, excluding peripheral hooks. */
     esp_err_t prepare_result;       /**< Peripheral quiesce result. */
     esp_err_t sleep_result;         /**< Light-sleep entry result. */
@@ -115,7 +116,8 @@ typedef struct system_pm_wake_plan
 /**
  * @brief Complete system light-sleep configuration.
  *
- * @note All wake sources must be unique RTC GPIOs with the same active level.
+ * @note All wake sources must be unique GPIOs with the same active level.
+ *       At most one digital input can be identified by the shared GPIO wake cause.
  */
 typedef struct system_pm_config
 {

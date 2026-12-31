@@ -2,7 +2,7 @@
 
 # system_pm
 
-System light-sleep assembly: configures the EXT1 GPIO wake source, runs the
+System light-sleep assembly: configures EXT1 and digital GPIO wake sources, runs the
 prepare/complete hooks serially, and provides sleep commit validation and a CPU
 maximum-frequency lock.
 
@@ -22,14 +22,19 @@ Public header `include/system_pm.h`:
   `system_pm_commit_guard_t`, `system_pm_wake_reason_t`,
   `system_pm_wake_plan_t`.
 - `plan_wake` in `system_pm_config_t`: optional callback that may narrow the
-  authorized EXT1 GPIO mask and set an absolute timer deadline (`deadline_us`;
+  authorized GPIO mask and set an absolute timer deadline (`deadline_us`;
   zero leaves the timer disabled).
 - `system_pm_wake_event_t.sleep_us`: elapsed successful sleep time in
   microseconds.
+- If light sleep returns `ESP_ERR_SLEEP_REJECT`, the worker checks armed
+  dedicated inputs after restoring GPIO routing. A held key produces a GPIO
+  wake event with the original `sleep_result` and zero `sleep_us`.
 - The worker biases selected RTC inputs to the inactive level. It releases
   the pad holds and restores digital GPIO routing before checking a shared
   line's optional `confirm` hook and resuming participants. The event retains
-  the raw EXT1 mask and identifies the first confirmed source.
+  the EXT1 mask combined with the digital pin bit and identifies the first
+  confirmed source. The shared digital wake cause identifies one input
+  marked `digital`. Its GPIO peripheral must stay powered during light sleep.
 
 ## Configuration and Dependencies
 
