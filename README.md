@@ -21,7 +21,7 @@ builds with ESP-IDF 6.1.x.
 | `imu_service` | Periodically samples the QMI8658C adapter, caches a three-axis snapshot with sequence, and publishes state/interrupt events | `event_bus`; `mt_log`, `esp_timer` (private) |
 | [`battery_service`](components/battery_service/README.md) | Applies saver and alert preferences, keeps a 24-hour trend and seven days of display and app usage | `power_service`, plus private storage, chore, timer, time and platform services |
 | [`compass_service`](components/compass_service/README.md) | Pairs cached IMU and magnetic samples for six-face calibration, tilt compensation and dual-sensor magnetic bearings | `esp_timer`, `heap`, `imu_service`, `power_service` (private) |
-| `audio_service` | Manages BSP ES8311/NS4150B full-duplex PCM, volume, mute, and PA lifecycle under an exclusive lease | `bsp`; `freertos`, `mt_log` (private) |
+| `audio_service` | Manages board PCM and external playback, volume, mute, and PA lifecycle under an exclusive lease | `bsp`; `freertos`, `mt_log` (private) |
 | `camera_service` | Triple-buffered preview, 320x480 RGB565 on P4 and 480x480 RGB565 on ESP32-S31 ESP-Mosaico | `bsp`, `freertos`, `heap`, `esp_driver_ppa` (private) |
 | `photo_service` | Photo indexing, image decoding and PNG saves (SD on P4, `DCIM` on internal MicroTech media on ESP32-S31) | `freertos`, `heap`, `sd_storage_service`, `vfs`, `espressif__libpng`, `espressif__esp_new_jpeg` (private) |
 | `sd_storage_service` | Board-neutral mount owner for one storage volume through board-level mount adapters, without binding to SDSPI/SDMMC implementations. Exposes phase/generation snapshots, capacity queries, and formatting, and coordinates consumers with generation-validated ACCESS/SESSION/MAINTENANCE usage rights | `freertos`, `mt_log` (private) |
@@ -32,7 +32,8 @@ builds with ESP-IDF 6.1.x.
 | `time_service` | Maintains the configured local time zone (product default `CST-8`), RTC/calendar alarm bridging, clock trustworthiness, and system-level asynchronous SNTP sync | `event_bus`, `nv_storage`, network stack, etc. (private) |
 | `connectivity_manager` | Owns Wi-Fi policy, saved profiles, bounded automatic recovery, single-target manual connections, foreground preemption and standby. The radio starts lazily. Idle and recovery windows limit unconnected radio time. | `event_bus`; `nv_storage`, `wifi_service` (private) |
 | `wifi_service` | Single-radio asynchronous execution layer; serially handles scan, connect, disconnect, and radio suspend, and does not persist STA credentials | `event_bus`; ESP-IDF Wi-Fi/network components (private) |
-| `ble_runtime` | Sole low-level owner of the NimBLE host, static GATT, GAP/ADV, Device Link 1.1 transport, immutable async identity, and TX/deadline scheduling | `bt`, `device_link`; `nvs_flash`, `nv_storage`, `freertos`, `mt_log` (private); `esp_hosted` on P4 |
+| `ble_runtime` | Sole low-level owner of the BLE host (Bluedroid on S31, NimBLE on S3/P4), static GATT, GAP/ADV, Device Link 1.1 transport, immutable async identity, and TX/deadline scheduling | `bt`, `device_link`; `nvs_flash`, `nv_storage`, `freertos`, `mt_log` (private); `esp_hosted` on P4, `bt_headset_service` on S31 |
+| [`bt_headset_service`](components/bt_headset_service/README.md) | S31 headset discovery and connection history, A2DP Source for music and AVRCP Target controls | `event_bus`, Bluetooth, audio, music, storage and audio effects |
 | `device_link_service` | Serially owns the binding window, Numeric Comparison confirmation, app state, and the factory-reset startup gate | `ble_runtime`, `device_link`, `connectivity_manager`, `wifi_service`, `event_bus`, `nv_storage`; `nvs_flash`, `freertos`, `mt_log` (private) |
 | `factory_reset_service` | Holds the versioned factory-reset journal; reboots only after the marker is persisted, and clears the marker after all reset domains and the advertising precondition converge | `nv_storage`; `mt_log` (private) |
 | `onboarding_service` | Persists the first-boot onboarding state (PENDING / DEFERRED / COMPLETED) through `nv_storage` | `nv_storage`, `nvs_flash` |
@@ -42,7 +43,7 @@ builds with ESP-IDF 6.1.x.
 | `weather_service` | Restores a phone location from NVS or uses IP inference. Publishes immutable snapshots, computes alert phases and caches IP results in A/B files. | `event_bus`, NVS, HTTP, cJSON, FreeRTOS, heap |
 | `music_service` | Owns QQ Music QR login, personal/recommended/collected playlist catalog, song URL/lyrics/cover acquisition, a bounded editable playback queue, and MP3/AAC/FLAC streaming playback through the exclusive `audio_service` lease; publishes immutable snapshots and a small player status | `event_bus`; HTTP, cJSON, esp_audio_codec, esp_new_jpeg, NVS, audio_service, time_service and FreeRTOS (private) |
 | `chore_service` | Single background chore worker: any task may submit one-shot or periodic jobs (fixed slot pool, cooperative cancellation, no catch-up after suspend), used for short bounded work that is inconvenient to run on the GUI worker or in the calling context; LVGL calls and long blocking are forbidden | `mt_log`, `esp_timer`, `freertos`, `heap` (private) |
-| `device_link` | Device Link 1.1 fixed-binary codec and single-slot operation engine; does not own NimBLE | none |
+| `device_link` | Device Link 1.1 fixed-binary codec and single-slot operation engine; independent of the Bluetooth host | none |
 
 ## Directory Layout
 
@@ -395,7 +396,7 @@ cmake --build /tmp/mt-device-link
 ctest --test-dir /tmp/mt-device-link --output-on-failure
 ```
 
-Run the NimBLE/Device Link runtime and service owner suite (requires exporting
+Run the BLE/Device Link runtime and service owner suite (requires exporting
 `IDF_PATH` for ESP-IDF v6.1 first):
 
 ```sh

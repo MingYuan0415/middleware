@@ -13,7 +13,7 @@ extern "C" {
  *         ESP_ERR_NOT_FINISHED while deletion remains pending;
  *         otherwise the queue or storage error.
  */
-esp_err_t device_link_revoke_progress(void);
+esp_err_t device_link_revoke_progress(esp_err_t (*revoke_binding)(void));
 
 #ifdef __cplusplus
 }

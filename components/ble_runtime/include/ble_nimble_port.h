@@ -58,11 +58,6 @@ esp_err_t ble_nimble_port_unregister_event_cb(
 const ble_port_ops_t *ble_nimble_port_get_ops(void);
 
 /**
- * @brief Get the host port implementation for the runtime.
- */
-const ble_runtime_host_port_t *ble_nimble_port_get(void);
-
-/**
  * @brief Request a local binding revoke (bond/CCCD deletion on the host
  * core).
  *

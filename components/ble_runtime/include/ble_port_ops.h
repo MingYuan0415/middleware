@@ -80,9 +80,8 @@ typedef struct ble_port_adv_config
 /**
  * @brief Transport operations the port exposes.
  *
- * The production implementation lives in the NimBLE port and executes
- * advertising control on its own worker so start/stop never run inside a
- * host callback. Host tests register a fake implementation.
+ * The selected host port runs advertising control on its worker, outside
+ * host callbacks. Host tests register a fake implementation.
  *
  * All operations must be called serially from a single owner task and must
  * not race with runtime lifecycle transitions: while the port is stopping or

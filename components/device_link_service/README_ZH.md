@@ -29,6 +29,9 @@ Device Link 1.1 产品策略 owner：持有 `ble_runtime` 生命周期，管理�
   工作任务遵循最新的开关请求，在蓝牙开启时恢复慢广播，保持配对窗口关闭。
 - `include/device_link_wifi_adapter.h` 提供 GET_INFO 固件三元组、Device Link 操作到 `connectivity_manager` 的提交适配与 bridge 生命周期。
 
+在 ESP32-S31 上，蓝牙开关控制共享的双模主机。搜索耳机、连接中和已连接状态都会阻止待机。
+迁移后，状态快照中的 `repair_needed` 用于提示用户重新配对手机。解除手机绑定时保留已保存的耳机。
+
 ## 配置与依赖
 
 - Kconfig：`DEVICE_LINK_SERVICE_TASK_STACK`（默认 6144）、`DEVICE_LINK_SERVICE_QUEUE_DEPTH`（默认 8）。
@@ -41,7 +44,7 @@ Device Link 1.1 产品策略 owner：持有 `ble_runtime` 生命周期，管理�
 
 - 单例；静态 worker 任务、命令队列、互斥锁与递归互斥锁。
 - init/deinit 必须来自单个 owner task；同一次开机内状态快照的 `generation` 跨服务重启单调递增。
-- GATT/SMP 事实由 NimBLE 回调保留并唤醒本 owner；回调不直接更新 LVGL 或发布应用事件。
+- GATT/SMP 事实由所选蓝牙主机的回调保留并唤醒本 owner；回调不直接更新 LVGL 或发布应用事件。
 - 蓝牙关闭、手动待机与完整 deinit 共用停机阶段。工作任务关闭广播与配对窗口，通过 host 屏障关闭连接入口，
   清除逻辑会话，等待断连及撤销清理，第二次屏障确认后释放 runtime。正常清理等待不消耗失败次数。
   待机准备失败后，工作任务自动恢复原有开关策略。
@@ -62,4 +65,4 @@ Device Link 1.1 产品策略 owner：持有 `ble_runtime` 生命周期，管理�
 
 - `tests/host` 使用 fake `connectivity_manager`、`event_bus`、`nv_storage` 覆盖窗口、确认、撤销、Wi-Fi adapter、
   待机、唤醒、开关请求变化及清理超时后的自动恢复。
-- 宿主不覆盖 NimBLE 回调时序、NVS 持久化、射频与 Android 互操作。
+- 宿主不覆盖蓝牙协议栈回调时序、NVS 持久化、射频与 Android 互操作。

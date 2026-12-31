@@ -75,6 +75,7 @@ endif()
 foreach(test_target IN ITEMS
              test_device_stream
              test_device_stream_dual
+             test_device_stream_window
              test_ble_runtime
              test_ble_gatt_registry
              test_ble_gap_manager
@@ -90,7 +91,9 @@ foreach(test_target IN ITEMS
              test_ble_nimble_store_guard
              test_ble_nimble_store_restore_audit
              test_ble_nimble_store_reset
-             test_ble_nimble_port_revoke_journal
+             test_ble_bluedroid_store
+             test_ble_bluedroid_stream
+             test_ble_revoke_journal
              test_ble_nimble_tx_tracker
              test_ble_link_session
              test_ble_link_recovery
@@ -100,7 +103,8 @@ foreach(test_target IN ITEMS
              test_ble_nimble_link_events
              test_ble_wifi_recovery
              test_ble_link_gatt)
-    if(test_target STREQUAL test_device_stream OR test_target STREQUAL test_device_stream_dual)
+    if(test_target STREQUAL test_device_stream OR test_target STREQUAL test_device_stream_dual
+            OR test_target STREQUAL test_device_stream_window)
         add_executable(${test_target}
             test_device_stream.c
             "${COMPONENT}/src/ble_link_session.c"
@@ -108,8 +112,9 @@ foreach(test_target IN ITEMS
             "${COMPONENT}/../device_link_network/src/device_link_network.c"
             "${COMPONENT}/../device_link_network/src/dln_host.c"
             "${COMPONENT}/src/ble_gatt_registry.c"
+            "${COMPONENT}/src/ble_stream_gatt.c"
             "${COMPONENT}/src/ble_nimble_stream.c"
-            "${COMPONENT}/src/ble_nimble_port_revoke_journal.c"
+            "${COMPONENT}/src/ble_revoke_journal.c"
             "${COMPONENT}/src/ble_stream_binding.c"
             "${COMPONENT}/src/ble_stream_diagnostics.c"
             "fakes/nv_storage.c"
@@ -120,9 +125,13 @@ foreach(test_target IN ITEMS
             "${COMPONENT}/../device_link_network/include")
         target_compile_definitions(${test_target} PRIVATE CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS=1
             CONFIG_DEVICE_LINK_NETWORK_MAX_CONNECTIONS=2)
-        if(test_target STREQUAL test_device_stream_dual)
+        if(test_target STREQUAL test_device_stream_dual OR test_target STREQUAL test_device_stream_window)
             target_compile_definitions(${test_target} PRIVATE CONFIG_BT_NIMBLE_L2CAP_COC_MAX_NUM=2
                 CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=1 CONFIG_SPIRAM_XIP_FROM_PSRAM=1)
+            if(test_target STREQUAL test_device_stream_window)
+                target_compile_definitions(${test_target} PRIVATE
+                    CONFIG_BT_BLE_L2CAP_COC_ENABLED=1 CONFIG_BT_BLE_L2CAP_COC_INIT_CREDITS=12)
+            endif()
         else()
             target_compile_definitions(${test_target} PRIVATE CONFIG_BT_NIMBLE_L2CAP_COC_MAX_NUM=1)
         endif()
@@ -159,10 +168,28 @@ foreach(test_target IN ITEMS
         add_executable(${test_target}
             ${test_target}.c
             "${COMPONENT}/src/ble_nimble_store_reset.c")
-    elseif(test_target STREQUAL test_ble_nimble_port_revoke_journal)
+    elseif(test_target STREQUAL test_ble_bluedroid_store)
         add_executable(${test_target}
             ${test_target}.c
-            "${COMPONENT}/src/ble_nimble_port_revoke_journal.c"
+            "${COMPONENT}/src/ble_bluedroid_store.c"
+            "${COMPONENT}/src/ble_revoke_journal.c"
+            "fakes/nv_storage.c"
+            "${HOST_CONNECTIVITY}/freertos_host.c")
+        target_include_directories(${test_target} PRIVATE "fakes/bluedroid" "${ESP_ERR}" "fakes/stream")
+        target_compile_definitions(${test_target} PRIVATE CONFIG_BT_SMP_MAX_BONDS=7)
+        target_link_libraries(${test_target} PRIVATE crypto)
+    elseif(test_target STREQUAL test_ble_bluedroid_stream)
+        add_executable(${test_target}
+            ${test_target}.c
+            "${COMPONENT}/src/ble_bluedroid_stream.c")
+        target_include_directories(${test_target} PRIVATE "fakes/bluedroid")
+        target_compile_definitions(${test_target} PRIVATE
+            CONFIG_BT_BLE_L2CAP_COC_ENABLED=1 CONFIG_BT_BLE_L2CAP_COC_INIT_CREDITS=24
+            CONFIG_BT_BLE_L2CAP_COC_MAX_CHAN=2)
+    elseif(test_target STREQUAL test_ble_revoke_journal)
+        add_executable(${test_target}
+            ${test_target}.c
+            "${COMPONENT}/src/ble_revoke_journal.c"
             "${CMAKE_CURRENT_LIST_DIR}/fakes/nv_storage.c")
         target_link_libraries(${test_target} PRIVATE Threads::Threads)
     elseif(test_target STREQUAL test_ble_nimble_tx_tracker)
@@ -253,7 +280,9 @@ set(BLE_RUNTIME_TESTS
     ble_nimble_store_guard
     ble_nimble_store_restore_audit
     ble_nimble_store_reset
-    ble_nimble_port_revoke_journal
+    ble_bluedroid_store
+    ble_bluedroid_stream
+    ble_revoke_journal
     ble_nimble_tx_tracker
     ble_link_session ble_link_recovery ble_link_sec_state
     ble_link_service ble_link_gatt ble_event_router ble_link_delivery
@@ -265,7 +294,7 @@ if(BLE_RUNTIME_SANITIZER STREQUAL "thread" AND BLE_RUNTIME_SETARCH
     set(test_runner ${BLE_RUNTIME_SETARCH} x86_64 -R)
 endif()
 
-foreach(stream_test IN ITEMS device_stream device_stream_dual)
+foreach(stream_test IN ITEMS device_stream device_stream_dual device_stream_window)
     add_test(NAME ${stream_test} COMMAND python3 "${CMAKE_CURRENT_LIST_DIR}/stream_vectors.py"
         "${PROJECT_ROOT}/contracts/device_link/stream/vectors/golden.json"
         ${test_runner} $<TARGET_FILE:test_${stream_test}>)

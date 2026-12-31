@@ -3,12 +3,11 @@
 
 #include "device_link_revoke_progress.h"
 
-#include "ble_nimble_port.h"
-#include "ble_nimble_port_revoke_journal.h"
+#include "ble_revoke_journal.h"
 
-esp_err_t device_link_revoke_progress(void)
+esp_err_t device_link_revoke_progress(esp_err_t (*revoke_binding)(void))
 {
-    esp_err_t result = ble_nimble_port_revoke_binding();
+    esp_err_t result = revoke_binding();
 
     if (result != ESP_OK)
     {
@@ -16,7 +15,7 @@ esp_err_t device_link_revoke_progress(void)
     }
     bool pending = false;
 
-    result = ble_nimble_port_revoke_journal_pending(&pending);
+    result = ble_revoke_journal_pending(&pending);
     if (result != ESP_OK)
     {
         return result;

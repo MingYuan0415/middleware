@@ -45,4 +45,17 @@ static inline int psa_hash_finish(psa_hash_operation_t *hash, uint8_t *digest,
     return PSA_SUCCESS;
 }
 
+static inline int psa_hash_compute(const EVP_MD *algorithm, const uint8_t *bytes, size_t count,
+                                   uint8_t *digest, size_t capacity, size_t *length)
+{
+    unsigned size = 0;
+    if (capacity < (size_t)EVP_MD_size(algorithm) ||
+            !EVP_Digest(bytes, count, digest, &size, algorithm, NULL))
+    {
+        return -1;
+    }
+    *length = size;
+    return PSA_SUCCESS;
+}
+
 #endif /* __STREAM_HOST_PSA_CRYPTO_H__ */

@@ -11,10 +11,15 @@
 extern "C" {
 #endif
 
+#define BLE_STREAM_PSM 0xefU
 #define BLE_STREAM_MTU 512U
 #define BLE_STREAM_LINK_OCTETS 251U
 #define BLE_STREAM_RX_MPS (BLE_STREAM_LINK_OCTETS - 4U)
+#if CONFIG_BT_BLE_L2CAP_COC_ENABLED
+#define BLE_STREAM_RX_SLOTS CONFIG_BT_BLE_L2CAP_COC_INIT_CREDITS
+#else
 #define BLE_STREAM_RX_SLOTS 24U
+#endif
 #define BLE_STREAM_TX_MAX (BLE_STREAM_RX_MPS - 2U)
 #define BLE_STREAM_IDLE_MS 60000U
 #define BLE_STREAM_FILE 1U
@@ -23,13 +28,13 @@ extern "C" {
 #define BLE_STREAM_CONCURRENT_FILES_NETWORK 8U
 #define BLE_STREAM_WALLPAPER 16U
 
-#if CONFIG_BT_NIMBLE_L2CAP_COC_MAX_NUM >= 2
+#if CONFIG_BT_NIMBLE_L2CAP_COC_MAX_NUM >= 2 || CONFIG_BT_BLE_L2CAP_COC_MAX_CHAN >= 2
 #define BLE_STREAM_CHANNELS 2U
 #else
 #define BLE_STREAM_CHANNELS 1U
 #endif
 
-/* Host lifecycle and binding hooks owned by ble_nimble_port. */
+/* Host lifecycle and binding hooks owned by the selected port. */
 esp_err_t ble_stream_register(void);
 esp_err_t ble_stream_start(void);
 void ble_stream_abort(uint32_t generation);
@@ -42,7 +47,13 @@ bool ble_stream_database_current(void);
 esp_err_t ble_stream_database_mark(void);
 void ble_stream_binding_commit(bool fresh);
 
-/* Only host callbacks touch NimBLE channels and mbufs. */
+const uint8_t *ble_stream_binding_id(void);
+void ble_stream_binding_release(void);
+void ble_stream_database_update(bool fresh, bool created);
+uint16_t ble_stream_att_mtu(uint16_t handle);
+bool ble_stream_notify(uint16_t handle, uint16_t attr, const uint8_t *value, size_t length);
+
+/* Only host callbacks touch transport channels. */
 typedef enum
 {
     BLE_STREAM_SENT,
@@ -64,6 +75,8 @@ bool ble_stream_network_subscribed(uint16_t handle, uint32_t generation);
 uint32_t ble_stream_network_notify(uint16_t handle, uint32_t generation);
 /* A restored subscription may become usable after authentication or MTU exchange. */
 void ble_stream_link_changed(uint32_t generation);
+/* Hold successful OPEN replies during a link update. Zero releases them. */
+void ble_stream_set_open_delay(uint32_t generation, uint32_t delay_ms);
 void ble_stream_network_activity(uint32_t generation, uint8_t flags);
 void ble_stream_host_online(bool online);
 esp_err_t ble_stream_accept(void *channel, uint16_t handle, uint32_t generation,

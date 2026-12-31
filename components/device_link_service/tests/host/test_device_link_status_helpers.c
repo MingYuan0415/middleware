@@ -4,7 +4,7 @@
 
 #include "ble_link_service.h"
 #include "ble_nimble_port.h"
-#include "ble_nimble_port_revoke_journal.h"
+#include "ble_revoke_journal.h"
 #include "device_link_confirmation.h"
 #include "device_link_revoke_progress.h"
 #include "device_link_service.h"
@@ -21,7 +21,7 @@ esp_err_t ble_nimble_port_revoke_binding(void)
     return s_revoke_result;
 }
 
-esp_err_t ble_nimble_port_revoke_journal_pending(bool *out_pending)
+esp_err_t ble_revoke_journal_pending(bool *out_pending)
 {
     assert(out_pending != NULL);
     ++s_journal_calls;
@@ -42,13 +42,13 @@ static void test_revoke_progress_waits_for_journal_completion(void)
 {
     _reset_revoke_fake();
     s_journal_pending = true;
-    assert(device_link_revoke_progress() == ESP_ERR_NOT_FINISHED);
-    assert(device_link_revoke_progress() == ESP_ERR_NOT_FINISHED);
+    assert(device_link_revoke_progress(ble_nimble_port_revoke_binding) == ESP_ERR_NOT_FINISHED);
+    assert(device_link_revoke_progress(ble_nimble_port_revoke_binding) == ESP_ERR_NOT_FINISHED);
     assert(s_revoke_calls == 2U);
     assert(s_journal_calls == 2U);
 
     s_journal_pending = false;
-    assert(device_link_revoke_progress() == ESP_OK);
+    assert(device_link_revoke_progress(ble_nimble_port_revoke_binding) == ESP_OK);
     assert(s_revoke_calls == 3U);
     assert(s_journal_calls == 3U);
 }
@@ -57,13 +57,13 @@ static void test_revoke_progress_propagates_failures(void)
 {
     _reset_revoke_fake();
     s_revoke_result = ESP_ERR_INVALID_STATE;
-    assert(device_link_revoke_progress() == ESP_ERR_INVALID_STATE);
+    assert(device_link_revoke_progress(ble_nimble_port_revoke_binding) == ESP_ERR_INVALID_STATE);
     assert(s_revoke_calls == 1U);
     assert(s_journal_calls == 0U);
 
     _reset_revoke_fake();
     s_journal_result = ESP_FAIL;
-    assert(device_link_revoke_progress() == ESP_FAIL);
+    assert(device_link_revoke_progress(ble_nimble_port_revoke_binding) == ESP_FAIL);
     assert(s_revoke_calls == 1U);
     assert(s_journal_calls == 1U);
 }

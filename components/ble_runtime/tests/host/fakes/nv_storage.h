@@ -10,8 +10,9 @@
 extern "C" {
 #endif
 
-/* In-memory NVS fake: one blob key with commit/erase semantics, plus a
- * test hook to reset state between cases. */
+/* In-memory NVS with commit/erase semantics. */
+esp_err_t nv_storage_set_u8(const char *key, uint8_t value);
+esp_err_t nv_storage_get_u8(const char *key, uint8_t *value);
 esp_err_t nv_storage_set_blob(const char *key, const void *data, size_t len);
 esp_err_t nv_storage_get_blob(const char *key, void *out, size_t *size);
 esp_err_t nv_storage_erase_key(const char *key);

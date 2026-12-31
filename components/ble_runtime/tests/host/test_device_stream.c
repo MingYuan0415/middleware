@@ -12,7 +12,7 @@
 #include "ble_runtime.h"
 #include "device_link_network.h"
 #include "ble_gatt_registry.h"
-#include "ble_nimble_port_revoke_journal.h"
+#include "ble_revoke_journal.h"
 #include "ble_l2cap_priv.h"
 #include "ble_l2cap_sig_priv.h"
 #include "services/gatt/ble_svc_gatt.h"
@@ -31,6 +31,12 @@
 #define CONSUMED_STEP 65536U
 #define TX_WINDOW 131072U
 #define TEST_BLOCKS (2U * BLE_STREAM_CHANNELS)
+#if CONFIG_BT_BLE_L2CAP_COC_ENABLED
+    /* OPEN already spent one credit on the file channel and grants are full-window only. */
+    #define TEST_DUAL_FILE_RX_SDUS (BLE_STREAM_RX_SLOTS - 1U)
+#else
+    #define TEST_DUAL_FILE_RX_SDUS BLE_STREAM_RX_SLOTS
+#endif
 
 static struct
 {
@@ -417,13 +423,19 @@ int ble_l2cap_recv_ready(struct ble_l2cap_chan *chan, struct os_mbuf *rx)
     return 0;
 }
 
+/* The window target exercises Bluedroid's refill policy in device_stream.c
+ * using the same fake transport and golden vectors as the NimBLE tests. */
 int ble_l2cap_sig_le_credits(uint16_t handle, uint16_t scid, uint16_t credits)
 {
     struct ble_l2cap_chan *chan = scid == s_channel.scid ? &s_channel : &s_second.channel;
     assert(handle == HANDLE && scid == chan->scid && chan->coc_rx.sdus[0]);
     const unsigned balance = chan->coc_rx.credits;
+#if CONFIG_BT_BLE_L2CAP_COC_ENABLED
+    assert(balance == 0 && credits == BLE_STREAM_RX_SLOTS);
+#else
     assert(balance <= BLE_STREAM_RX_SLOTS / 2U);
     assert(credits && credits + balance <= BLE_STREAM_RX_SLOTS);
+#endif
     if (atomic_exchange(&s_fail_grant, false))
     {
         return BLE_HS_ENOMEM;
@@ -585,9 +597,15 @@ static void _test_feed_to(struct ble_l2cap_chan *chan, const uint8_t *bytes, siz
     chan->coc_rx.sdus[0] = NULL;
     rx->bytes = bytes;
     rx->size = size;
-    const unsigned frames = (size + 2U + BLE_STREAM_RX_MPS - 1U) / BLE_STREAM_RX_MPS;
     unsigned *credits = &chan->coc_rx.credits;
+#if CONFIG_BT_BLE_L2CAP_COC_ENABLED
+    /* Bluedroid charges one credit per SDU and recycles continuation frames. */
+    assert(*credits);
+    *credits -= 1U;
+#else
+    const unsigned frames = (size + 2U + BLE_STREAM_RX_MPS - 1U) / BLE_STREAM_RX_MPS;
     *credits = frames < *credits ? *credits - frames : 0;
+#endif
     struct ble_l2cap_event event = {.type = BLE_L2CAP_EVENT_COC_DATA_RECEIVED,
         .receive = {.chan = chan, .sdu_rx = rx}
     };
@@ -778,13 +796,13 @@ static void test_binding(void)
     _test_binding_response(0);
 
     memcpy(previous, s_id, 16);
-    assert(ble_nimble_port_revoke_journal_begin() == ESP_OK);
+    assert(ble_revoke_journal_begin() == ESP_OK);
     nv_storage_fake_fail_next_write();
     assert(ble_stream_binding_clear() == ESP_FAIL);
-    assert(ble_nimble_port_revoke_journal_pending(&pending) == ESP_OK && pending);
+    assert(ble_revoke_journal_pending(&pending) == ESP_OK && pending);
     assert(ble_stream_binding_clear() == ESP_OK);
     assert(ble_stream_binding_clear() == ESP_OK);
-    assert(ble_nimble_port_revoke_journal_end() == ESP_OK);
+    assert(ble_revoke_journal_end() == ESP_OK);
     assert(!nv_storage_fake_blob_len());
 
     assert(ble_stream_start() == ESP_OK);
@@ -821,6 +839,7 @@ static void test_rejected_open(void)
     for (unsigned i = 0; i < 3; ++i)
     {
         _test_open();
+        ble_stream_set_open_delay(s_generation, 4000);
         _test_feed(requests[i], 2);
         _test_response(1);
         assert(!s_disconnecting);
@@ -949,8 +968,13 @@ static void test_credit_backpressure(size_t last_size)
 static void test_credit_shutdown(void)
 {
     _test_open();
-    /* Empty SDUs consume a frame but leave all slots available. */
-    for (unsigned i = 0; i < BLE_STREAM_RX_SLOTS / 2U; ++i)
+    /* Empty SDUs consume a credit but release their slot immediately. */
+#if CONFIG_BT_BLE_L2CAP_COC_ENABLED
+    const unsigned empty = BLE_STREAM_RX_SLOTS;
+#else
+    const unsigned empty = BLE_STREAM_RX_SLOTS / 2U;
+#endif
+    for (unsigned i = 0; i < empty; ++i)
     {
         _test_feed(NULL, 0);
     }
@@ -1177,6 +1201,11 @@ static void test_residual_credit_and_close(void)
     _test_response(0);
     _test_wait(&s_entered);
     /* The reader released just one slot. The writer still has no TX credit. */
+#if CONFIG_BT_BLE_L2CAP_COC_ENABLED
+    const unsigned residual = 0;
+    assert(!_test_credits() && !s_grants && s_sent == OPEN_SIZE);
+#else
+    const unsigned residual = 1;
     const unsigned before = s_pumps;
     const TickType_t start = xTaskGetTickCount();
     while (!_test_credits() || s_pumps == before)
@@ -1185,15 +1214,19 @@ static void test_residual_credit_and_close(void)
         vTaskDelay(1);
     }
     assert(_test_credits() == 1 && s_sent == OPEN_SIZE);
+#endif
     s_retire = true;
     _test_wait(&s_disconnecting);
     assert(!_test_consume(_test_stream_id(), CONSUMED_STEP));
     assert(!pthread_mutex_lock(&s_host));
     s_channel.coc_tx.credits = 1;
     assert(!pthread_mutex_unlock(&s_host));
-    _test_feed(s_id, 1);
+    if (residual)
+    {
+        _test_feed(s_id, 1);
+    }
     _test_finish();
-    assert(s_sent == OPEN_SIZE && s_grants == 1);
+    assert(s_sent == OPEN_SIZE && s_grants == residual);
     assert(s_file_logs == before_logs + 1);
     assert(device_stream_set_file_handler(NULL, NULL) == ESP_OK);
 }
@@ -1291,6 +1324,36 @@ static void _test_wait_ms(uint32_t duration)
     {
         vTaskDelay(1);
     }
+}
+
+static void test_open_delay(void)
+{
+    _test_open();
+    ble_stream_set_open_delay(s_generation, 4000);
+    _test_feed(s_vectors.diagnostics, 2);
+    _test_wait_ms(40);
+    const unsigned pumps = s_pumps;
+    ble_stream_set_open_delay(s_generation + 1, 0);
+    _test_wait_ms(80);
+    assert(s_pumps == pumps && !s_tx_waiting && !s_sent);
+    ble_stream_set_open_delay(s_generation, 0);
+    _test_response(0);
+    _test_finish();
+
+    /* A peer can keep its original interval. */
+    _test_open();
+    ble_stream_set_open_delay(s_generation, 80);
+    const TickType_t start = xTaskGetTickCount();
+    _test_feed(s_vectors.diagnostics, 2);
+    _test_response(0);
+    assert(xTaskGetTickCount() - start >= pdMS_TO_TICKS(80));
+    _test_finish();
+
+    _test_open();
+    ble_stream_set_open_delay(s_generation, 4000);
+    _test_feed(s_vectors.diagnostics, 2);
+    _test_finish();
+    assert(!s_sent);
 }
 
 static void test_idle_and_retry_wakes(void)
@@ -1777,7 +1840,7 @@ static void _test_dual_file(device_stream_t *stream, const uint8_t binding[16], 
     assert(!device_stream_write(stream, block, 1, BLE_STREAM_IDLE_MS));
     uint8_t byte;
     size_t n;
-    for (unsigned i = 0; i < BLE_STREAM_RX_SLOTS; ++i)
+    for (unsigned i = 0; i < TEST_DUAL_FILE_RX_SDUS; ++i)
     {
         assert(!device_stream_read(stream, &byte, 1, &n, 2000) && n == 1 && byte == i);
     }
@@ -2012,7 +2075,7 @@ static void test_dual_windows(void)
     assert(s_stalled && s_sent == OPEN_SIZE);
     /* The file reader is blocked behind its window. Exhaust all of its RX
      * credits, then make progress in both network directions. */
-    for (uint8_t i = 0; i < BLE_STREAM_RX_SLOTS; ++i)
+    for (uint8_t i = 0; i < TEST_DUAL_FILE_RX_SDUS; ++i)
     {
         _test_feed_to(&s_second.channel, &i, 1);
     }
@@ -2125,6 +2188,7 @@ int main(void)
     test_residual_credit_and_close();
     test_downstream_window();
     test_no_grant_timeout();
+    test_open_delay();
     test_idle_and_retry_wakes();
     test_deadlines();
     test_generation_and_abort();

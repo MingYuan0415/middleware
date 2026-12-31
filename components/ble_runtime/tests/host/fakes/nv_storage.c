@@ -171,6 +171,17 @@ esp_err_t nv_storage_erase_key(const char *key)
     return result;
 }
 
+esp_err_t nv_storage_set_u8(const char *key, uint8_t value)
+{
+    return nv_storage_set_blob(key, &value, sizeof(value));
+}
+
+esp_err_t nv_storage_get_u8(const char *key, uint8_t *value)
+{
+    size_t size = sizeof(*value);
+    return nv_storage_get_blob(key, value, &size);
+}
+
 void nv_storage_fake_reset(void)
 {
     _lock();

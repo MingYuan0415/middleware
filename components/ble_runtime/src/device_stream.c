@@ -22,8 +22,16 @@
     #define STREAM_EXTERNAL_STACK 0
 #endif
 
-#define STREAM_RX_LOW_WATER (BLE_STREAM_RX_SLOTS / 2U)
-#define STREAM_RX_BATCH (BLE_STREAM_RX_SLOTS / 4U)
+#if CONFIG_BT_BLE_L2CAP_COC_ENABLED
+    /* Bluedroid returns the entire window with one recv_ready call. */
+    #define STREAM_RX_LOW_WATER 0U
+    #define STREAM_RX_BATCH BLE_STREAM_RX_SLOTS
+    #define STREAM_RX_EMPTY_BATCH BLE_STREAM_RX_SLOTS
+#else
+    #define STREAM_RX_LOW_WATER (BLE_STREAM_RX_SLOTS / 2U)
+    #define STREAM_RX_BATCH (BLE_STREAM_RX_SLOTS / 4U)
+    #define STREAM_RX_EMPTY_BATCH 1U
+#endif
 #define STREAM_HANDSHAKE_MS 20000U
 #define STREAM_PEER_CLOSE_MS 750U
 #define STREAM_CONSUMED_STEP 65536U
@@ -145,6 +153,8 @@ static device_stream_t *s_channels[BLE_STREAM_CHANNELS];
 static unsigned s_channel_count;
 static unsigned s_first_channel;
 static uint16_t s_last_stream_id;
+static uint32_t s_deferred_generation;
+static TickType_t s_open_delay;
 static uint8_t s_claimed_purposes;
 static bool s_network_worker;
 static bool s_online;
@@ -344,6 +354,10 @@ void ble_stream_abort(uint32_t generation)
         return;
     }
     _stream_lock();
+    if (!generation || s_deferred_generation == generation)
+    {
+        s_deferred_generation = 0;
+    }
     if (!generation || s_sub_generation == generation)
     {
         _stream_network_activity_locked(s_sub_generation, 0U);
@@ -391,6 +405,7 @@ void ble_stream_host_online(bool online)
     _stream_lock();
     if (!online)
     {
+        s_deferred_generation = 0;
         _stream_network_activity_locked(s_sub_generation, 0U);
         s_sub_generation = 0;
         atomic_store(&s_dirty, false);
@@ -481,6 +496,30 @@ void ble_stream_link_changed(uint32_t generation)
     if (s_sub_generation == generation && !s_stopping)
     {
         device_stream_network_changed();
+    }
+    _stream_unlock();
+}
+
+void ble_stream_set_open_delay(uint32_t generation, uint32_t delay_ms)
+{
+    _stream_lock();
+    if (delay_ms)
+    {
+        s_deferred_generation = generation;
+        s_open_delay = pdMS_TO_TICKS(delay_ms);
+    }
+    else if (s_deferred_generation == generation)
+    {
+        s_deferred_generation = 0;
+        for (unsigned i = 0; i < s_channel_count; ++i)
+        {
+            device_stream_t *stream = s_channels[i];
+            if (stream->generation == generation && stream->opening && stream->purpose && stream->tx_retry.step)
+            {
+                _stream_retry_clear(stream, &stream->tx_retry);
+                xSemaphoreGive(s_wake);
+            }
+        }
     }
     _stream_unlock();
 }
@@ -739,6 +778,13 @@ static size_t _stream_open(device_stream_t *stream, const uint8_t *bytes, size_t
         uint8_t response[20] = {_stream_admit(stream), 1};
         if (!response[0])
         {
+            /* Only an accepted OPEN lets the peer start a transfer. Reuse
+             * the I/O deadline so an unchanged link proceeds without polling. */
+            if (stream->generation == s_deferred_generation)
+            {
+                _stream_retry_arm(&stream->tx_retry, BLE_STREAM_BUSY);
+                stream->tx_retry.delay = s_open_delay;
+            }
             memcpy(response + 2, stream->binding, sizeof(stream->binding));
             response[18] = (uint8_t)stream->stream_id;
             response[19] = (uint8_t)(stream->stream_id >> 8);
@@ -1143,8 +1189,7 @@ static void _stream_refill(device_stream_t *stream)
         _stream_retry_clear(stream, &stream->rx_retry);
         return;
     }
-    /* With no credit left, even one released slot can unblock the peer. */
-    const unsigned refill_at = credits ? credits + STREAM_RX_BATCH : 1U;
+    const unsigned refill_at = credits ? credits + STREAM_RX_BATCH : STREAM_RX_EMPTY_BATCH;
     if (slots < refill_at)
     {
         stream->refill_at = refill_at;
@@ -1333,7 +1378,7 @@ static void _stream_transmit(device_stream_t *stream)
         break;
     }
     _stream_retry_clear(stream, &stream->tx_retry);
-    /* SENT and STALLED both transfer the entire SDU to NimBLE. */
+    /* SENT and STALLED both transfer the entire SDU to the host. */
     if (!opening)
     {
         stream->tx_sent += stream->tx_size;

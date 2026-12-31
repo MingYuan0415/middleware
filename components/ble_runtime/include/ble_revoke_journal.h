@@ -1,5 +1,5 @@
-#ifndef __BLE_NIMBLE_PORT_REVOKE_JOURNAL_H__
-#define __BLE_NIMBLE_PORT_REVOKE_JOURNAL_H__
+#ifndef __BLE_REVOKE_JOURNAL_H__
+#define __BLE_REVOKE_JOURNAL_H__
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -20,7 +20,7 @@ extern "C" {
  * @return ESP_OK when a valid journal is present afterwards, otherwise an
  *         NVS storage error.
  */
-esp_err_t ble_nimble_port_revoke_journal_begin(void);
+esp_err_t ble_revoke_journal_begin(void);
 
 /**
  * @brief Report whether a durable revoke intent is present.
@@ -32,7 +32,7 @@ esp_err_t ble_nimble_port_revoke_journal_begin(void);
  * @return ESP_OK when the journal is valid or absent,
  *         ESP_ERR_INVALID_RESPONSE when malformed, otherwise an NVS error.
  */
-esp_err_t ble_nimble_port_revoke_journal_pending(bool *out_pending);
+esp_err_t ble_revoke_journal_pending(bool *out_pending);
 
 /**
  * @brief Clear the durable revoke intent.
@@ -42,10 +42,10 @@ esp_err_t ble_nimble_port_revoke_journal_pending(bool *out_pending);
  *
  * @return ESP_OK when no valid journal remains, otherwise an NVS error.
  */
-esp_err_t ble_nimble_port_revoke_journal_end(void);
+esp_err_t ble_revoke_journal_end(void);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* __BLE_NIMBLE_PORT_REVOKE_JOURNAL_H__ */
+#endif /* __BLE_REVOKE_JOURNAL_H__ */

@@ -34,7 +34,7 @@ typedef enum
 /** @brief Device Link service lifecycle policy. */
 typedef struct device_link_service_config
 {
-    const ble_runtime_host_port_t *runtime_port; /**< Required, e.g. ble_nimble_port_get(). */
+    const ble_runtime_host_port_t *runtime_port; /**< Required, e.g. ble_runtime_port_get(). */
     uint32_t task_priority; /**< Worker task priority. */
     uint32_t window_ms; /**< Binding window duration in milliseconds. */
     ble_runtime_recovery_policy_t recovery; /**< Bound reconnect observation and recovery. */
@@ -88,6 +88,7 @@ typedef struct device_link_service_status
     bool fast_reconnect; /**< Non-bindable fast reconnect advertising is active. */
     uint8_t activity_flags; /**< Current BLE_RUNTIME_ACTIVITY_* business flags. */
     bool bound; /**< A durable Device Link bond is present. */
+    bool repair_needed; /**< Phone must forget its old bond after a host migration. */
     bool binding_unknown; /**< Peer store not yet verified on this boot. */
     bool revoke_pending; /**< Admitted revoke awaiting durable completion. */
     bool pending_confirmation; /**< A binding awaits local confirmation. */
@@ -103,7 +104,7 @@ typedef device_link_service_status_t device_link_service_snapshot_t;
  * @brief Initialize the Device Link service and start the BLE runtime.
  *
  * The service owns the ble_runtime lifecycle for its whole lifetime: the
- * NimBLE host starts, the persistent connectable advertisement lease is
+ * selected host starts, the persistent connectable advertisement lease is
  * acquired, and the binding window machinery becomes available. A failed
  * start releases resources when teardown succeeds. If teardown fails, the
  * service retains its dependencies; finish device_link_service_deinit()
@@ -181,7 +182,7 @@ esp_err_t device_link_service_close_window(void);
  * @brief Accept or deny the pending binding confirmation.
  *
  * The decision is applied serially in the service worker and must match the
- * exact token currently exposed in the status snapshot. A successful NimBLE
+ * exact token currently exposed in the status snapshot. A successful host
  * reply consumes the prompt; an injection failure keeps it available for
  * retry unless a disconnect or cancellation has already retired it.
  *

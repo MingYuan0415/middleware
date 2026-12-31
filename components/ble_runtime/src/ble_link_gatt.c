@@ -15,10 +15,6 @@
 #include "ble_tx_scheduler.h"
 #include "device_link_v1.h"
 
-#if !defined(UNIT_TEST_HOST)
-    #include "host/ble_att.h"
-#endif
-
 #define DBG_TAG "ble_link_gatt"
 #define DBG_LVL DBG_WARN
 #include "mt_log.h"

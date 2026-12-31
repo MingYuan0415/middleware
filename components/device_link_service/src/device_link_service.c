@@ -22,8 +22,7 @@
 #include "ble_port_ops.h"
 #include "ble_link_service.h"
 
-#include "ble_nimble_port.h"
-#include "ble_nimble_port_revoke_journal.h"
+#include "ble_revoke_journal.h"
 #include "ble_runtime.h"
 
 #include "device_link_service.h"
@@ -584,7 +583,7 @@ static uint32_t _device_link_service_next_wait_ms(void)
     }
     if ((runtime_ready && s_service.window_open_pending) ||
             (s_service.revoke_in_progress &&
-             (runtime_ready ? ble_nimble_port_storage_error() == ESP_OK :
+             (runtime_ready ? s_service.config.runtime_port->storage_error() == ESP_OK :
               s_service.location_clear_pending)))
     {
         wait_ms = _device_link_service_min_wait(
@@ -696,12 +695,16 @@ static bool _device_link_service_sync_link_locked(bool runtime_ready, ble_adv_ma
     const bool fast = available && link.bound && !s_service.client_connected &&
                       s_service.slow_lease_held && !s_service.window_open && !s_service.window_open_pending &&
                       adv == BLE_ADV_MANAGER_STATE_FAST;
-    const bool changed = (available && (status->bound != link.bound || status->binding_unknown)) ||
+    const bool repair = available && !link.bound && s_service.config.runtime_port->repair_needed &&
+                        s_service.config.runtime_port->repair_needed();
+    const bool changed = (available && (status->bound != link.bound || status->binding_unknown ||
+                                        status->repair_needed != repair)) ||
                          status->authenticated != link.authenticated || status->control_ready != link.control_ready ||
                          status->recovery_pending != link.recovery_pending || status->fast_reconnect != fast ||
                          status->activity_flags != link.activity_flags;
     if (available)
     {
+        status->repair_needed = repair;
         status->bound = link.bound;
         status->binding_unknown = false;
     }
@@ -757,8 +760,8 @@ static void _device_link_service_wake_worker(void *arg)
 
 static esp_err_t _device_link_service_continue_revoke(void)
 {
-    const esp_err_t error = ble_nimble_port_storage_error();
-    return error == ESP_OK ? device_link_revoke_progress() : error;
+    const esp_err_t error = s_service.config.runtime_port->storage_error();
+    return error == ESP_OK ? device_link_revoke_progress(s_service.config.runtime_port->revoke_binding) : error;
 }
 
 static void _device_link_service_revoke_complete_locked(void)
@@ -826,7 +829,7 @@ static esp_err_t _device_link_service_open_window_locked(void)
                                     pdMS_TO_TICKS(DEVICE_LINK_SERVICE_OPEN_WAIT_MS);
         xSemaphoreGive(s_service.mutex);
         const esp_err_t disconnect_result =
-            ble_nimble_port_request_disconnect();
+            s_service.config.runtime_port->request_disconnect();
 
         xSemaphoreTake(s_service.mutex, portMAX_DELAY);
 
@@ -952,7 +955,7 @@ static void _device_link_service_cancel_pending_suspend_locked(void)
 
 static void _device_link_service_clear_link_session(void)
 {
-    ble_nimble_port_numeric_comparison_cancel();
+    s_service.config.runtime_port->numeric_comparison_cancel();
     ble_link_service_clear_session_state();
 }
 
@@ -1024,7 +1027,7 @@ static esp_err_t _device_link_service_close_window_locked(void)
     xSemaphoreGive(s_service.mutex);
     if (drop_acl)
     {
-        result = ble_nimble_port_request_disconnect();
+        result = s_service.config.runtime_port->request_disconnect();
     }
     if (retire_session)
     {
@@ -1032,7 +1035,7 @@ static esp_err_t _device_link_service_close_window_locked(void)
         {
             (void)ble_link_service_clear_session_state_if_current(&identity);
         }
-        ble_nimble_port_numeric_comparison_cancel();
+        s_service.config.runtime_port->numeric_comparison_cancel();
     }
     if (result == ESP_OK)
     {
@@ -1390,6 +1393,10 @@ static bool _device_link_service_busy_locked(void)
     {
         return false;
     }
+    if (s_service.config.runtime_port->is_busy && s_service.config.runtime_port->is_busy())
+    {
+        return true;
+    }
     /* A disconnect may precede publication of a newly committed binding.
      * Consult the live session only while the radio is running. */
     return s_service.snapshot.revoke_pending || s_service.snapshot.binding_unknown ||
@@ -1508,7 +1515,7 @@ static void _device_link_service_handle_command(
         }
         xSemaphoreGive(s_service.mutex);
         const esp_err_t confirm_result =
-            ble_nimble_port_numeric_comparison_reply(
+            s_service.config.runtime_port->numeric_comparison_reply(
                 command->confirmation_token, command->accept_binding);
         xSemaphoreTake(s_service.mutex, portMAX_DELAY);
         s_service.snapshot.last_error = confirm_result;
@@ -1571,18 +1578,18 @@ static void _device_link_service_handle_command(
         const bool online = s_service.runtime_started;
         xSemaphoreGive(s_service.mutex);
         _device_link_service_clear_link_session();
-        esp_err_t revoke_result = ble_nimble_port_revoke_journal_begin();
+        esp_err_t revoke_result = ble_revoke_journal_begin();
         for (unsigned attempt = 1U; revoke_result != ESP_OK &&
                 attempt < DEVICE_LINK_SERVICE_JOURNAL_ATTEMPTS; ++attempt)
         {
             vTaskDelay(pdMS_TO_TICKS(DEVICE_LINK_SERVICE_RETRY_MS));
-            revoke_result = ble_nimble_port_revoke_journal_begin();
+            revoke_result = ble_revoke_journal_begin();
         }
         if (revoke_result != ESP_OK)
         {
             if (online)
             {
-                (void)ble_nimble_port_request_disconnect();
+                (void)s_service.config.runtime_port->request_disconnect();
             }
             xSemaphoreTake(s_service.mutex, portMAX_DELAY);
             s_service.snapshot.revoke_pending = false;
@@ -1696,7 +1703,7 @@ static void _device_link_service_worker_tick(void)
         else if (s_service.client_connected)
         {
             xSemaphoreGive(s_service.mutex);
-            result = ble_nimble_port_request_disconnect();
+            result = s_service.config.runtime_port->request_disconnect();
             xSemaphoreTake(s_service.mutex, portMAX_DELAY);
         }
         else
@@ -1944,7 +1951,7 @@ static void _device_link_service_worker(void *arg)
                 break;
             }
         }
-        const esp_err_t storage_error = ble_nimble_port_storage_error();
+        const esp_err_t storage_error = s_service.config.runtime_port->storage_error();
         if (storage_error != ESP_OK)
         {
             worker_result = storage_error;
@@ -2114,7 +2121,7 @@ static esp_err_t _device_link_service_runtime_start(void)
         /* The port starts the host asynchronously. Acquiring the persistent
            lease before synchronization can make the first advertising start
            fail and leave the manager in a retry/faulted state. */
-        result = ble_nimble_port_wait_for_host_sync(
+        result = s_service.config.runtime_port->wait_for_host_sync(
                      DEVICE_LINK_SERVICE_BLE_HOST_SYNC_TIMEOUT_MS);
         if (result != ESP_OK)
         {
@@ -2214,7 +2221,7 @@ static esp_err_t _device_link_service_prepare_stop(void)
         {
             return result;
         }
-        result = ble_nimble_port_begin_cleanup_drain();
+        result = s_service.config.runtime_port->begin_cleanup_drain();
         if (result != ESP_OK)
         {
             return result;
@@ -2244,20 +2251,20 @@ static esp_err_t _device_link_service_prepare_stop(void)
             BLE_ADV_MANAGER_PAUSE_REASON_REVOKE, false);
     }
     (void)ble_link_service_pump_tx();
-    if (ble_nimble_port_cleanup_pending())
+    if (s_service.config.runtime_port->cleanup_pending())
     {
         return ESP_ERR_NOT_FINISHED;
     }
     /* New admission is closed. A second host barrier and empty observation
      * account for DISCONNECT callbacks that retained fresh cleanup. */
-    const esp_err_t barrier = ble_nimble_port_begin_cleanup_drain();
+    const esp_err_t barrier = s_service.config.runtime_port->begin_cleanup_drain();
 
     if (barrier != ESP_OK)
     {
         return barrier;
     }
     (void)ble_link_service_pump_tx();
-    if (ble_nimble_port_cleanup_pending())
+    if (s_service.config.runtime_port->cleanup_pending())
     {
         return ESP_ERR_NOT_FINISHED;
     }
@@ -2463,6 +2470,14 @@ esp_err_t device_link_service_init(const device_link_service_config_t *config)
             config->runtime_port->init == NULL ||
             config->runtime_port->start == NULL ||
             config->runtime_port->set_pairing_gate == NULL ||
+            config->runtime_port->wait_for_host_sync == NULL ||
+            config->runtime_port->begin_cleanup_drain == NULL ||
+            config->runtime_port->cleanup_pending == NULL ||
+            config->runtime_port->storage_error == NULL ||
+            config->runtime_port->request_disconnect == NULL ||
+            config->runtime_port->numeric_comparison_reply == NULL ||
+            config->runtime_port->numeric_comparison_cancel == NULL ||
+            config->runtime_port->revoke_binding == NULL ||
             config->runtime_port->stop == NULL ||
             config->runtime_port->deinit == NULL)
     {
@@ -2526,7 +2541,7 @@ esp_err_t device_link_service_init(const device_link_service_config_t *config)
     if (!s_service.bluetooth_enabled)
     {
         bool pending = false;
-        s_service.snapshot.revoke_error = ble_nimble_port_revoke_journal_pending(&pending);
+        s_service.snapshot.revoke_error = ble_revoke_journal_pending(&pending);
         s_service.revoke_in_progress = pending;
         s_service.snapshot.revoke_pending = pending;
         s_service.location_clear_pending = pending;
@@ -2575,7 +2590,7 @@ esp_err_t device_link_service_init(const device_link_service_config_t *config)
         if (config->startup_mode ==
                 DEVICE_LINK_SERVICE_STARTUP_FACTORY_RESET_GATED)
         {
-            result = ble_nimble_port_revoke_journal_begin();
+            result = ble_revoke_journal_begin();
             if (result == ESP_OK)
             {
                 s_service.revoke_in_progress = true;
@@ -2633,7 +2648,7 @@ esp_err_t device_link_service_init(const device_link_service_config_t *config)
     {
         /* Advertising prerequisites are installed below; wait for the host
            boundary first so the persistent lease cannot race it. */
-        result = ble_nimble_port_wait_for_host_sync(
+        result = s_service.config.runtime_port->wait_for_host_sync(
                      DEVICE_LINK_SERVICE_BLE_HOST_SYNC_TIMEOUT_MS);
         if (result != ESP_OK)
         {

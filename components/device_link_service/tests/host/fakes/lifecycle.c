@@ -4,7 +4,7 @@
 #include "ble_link_gatt.h"
 #include "ble_link_service.h"
 #include "ble_nimble_port.h"
-#include "ble_nimble_port_revoke_journal.h"
+#include "ble_revoke_journal.h"
 #include "device_link_wifi_adapter.h"
 
 atomic_bool fake_cleanup_pending;
@@ -193,6 +193,14 @@ static void _port_recovery(const ble_runtime_recovery_policy_t *policy, bool (*p
 
 const ble_runtime_host_port_t fake_runtime_port =
 {
+    .wait_for_host_sync = ble_nimble_port_wait_for_host_sync,
+    .begin_cleanup_drain = ble_nimble_port_begin_cleanup_drain,
+    .cleanup_pending = ble_nimble_port_cleanup_pending,
+    .storage_error = ble_nimble_port_storage_error,
+    .request_disconnect = ble_nimble_port_request_disconnect,
+    .numeric_comparison_reply = ble_nimble_port_numeric_comparison_reply,
+    .numeric_comparison_cancel = ble_nimble_port_numeric_comparison_cancel,
+    .revoke_binding = ble_nimble_port_revoke_binding,
     .init = _port_init, .start = _port_start, .stop = _port_stop,
     .deinit = _port_deinit, .set_pairing_gate = _port_gate,
     .reset_peer_store = _port_reset_store,
@@ -377,7 +385,7 @@ esp_err_t ble_nimble_port_request_disconnect(void)
 {
     return atomic_load(&fake_disconnect_result);
 }
-esp_err_t ble_nimble_port_revoke_journal_begin(void)
+esp_err_t ble_revoke_journal_begin(void)
 {
     atomic_fetch_add(&fake_journal_calls, 1U);
     if (atomic_load(&fake_journal_failures) > 0U)
@@ -392,7 +400,7 @@ esp_err_t ble_nimble_port_revoke_binding(void)
 {
     return atomic_load(&fake_revoke_result);
 }
-esp_err_t ble_nimble_port_revoke_journal_pending(bool *pending)
+esp_err_t ble_revoke_journal_pending(bool *pending)
 {
     *pending = atomic_load(&fake_revoke_pending);
     return ESP_OK;

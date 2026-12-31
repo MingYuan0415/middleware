@@ -57,6 +57,11 @@ Public header `include/device_link_service.h`:
   the submission adapter from Device Link operations to `connectivity_manager`,
   and the bridge lifecycle.
 
+On ESP32-S31 the Bluetooth switch controls the shared dual-mode host. Discovery
+and active or pending headset connections keep the device awake. A status
+snapshot with `repair_needed` prompts the user to pair the phone again after
+migration. Phone revocation preserves saved headphones.
+
 ## Configuration and Dependencies
 
 - Kconfig: `DEVICE_LINK_SERVICE_TASK_STACK` (default 6144),
@@ -74,7 +79,7 @@ Public header `include/device_link_service.h`:
 - Singleton; a static worker task, command queue, mutex, and recursive mutex.
 - init/deinit must come from a single owner task; the status snapshot carries a
   monotonic `generation` across service restarts in the same boot.
-- GATT/SMP facts are retained by NimBLE callbacks, which wake this owner; the
+- GATT/SMP facts are retained by the selected host callbacks, which wake this owner; the
   callbacks never update LVGL or publish application events directly.
 - Bluetooth disable, manual standby and a full deinit share the shutdown phase.
   The worker stops advertising, closes the pairing window, blocks new
@@ -128,5 +133,5 @@ Public header `include/device_link_service.h`:
 - `tests/host` exists; it uses fake `connectivity_manager`, `event_bus`, and
   `nv_storage` to cover the window, confirmation, revoke, Wi-Fi adapter,
   standby, wake, policy changes and recovery after cleanup timeouts.
-- The host does not cover NimBLE callback timing, NVS persistence, RF, or
+- The host does not cover Bluetooth stack callback timing, NVS persistence, RF, or
   Android interoperability.

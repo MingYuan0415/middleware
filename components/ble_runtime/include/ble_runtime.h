@@ -52,9 +52,8 @@ typedef enum
  * @brief Transport backend owned exclusively by the runtime.
  *
  * The port is injected so the lifecycle and all higher managers stay
- * host-testable. The production port is the NimBLE IDF adapter; it is the
- * only component allowed to call nimble_port_init/run/stop/deinit and to
- * write ble_hs_cfg.
+ * host-testable. The product binds a single adapter that owns the host,
+ * controller and any profiles sharing that controller.
  *
  * All callbacks run synchronously in the caller's context and must not call
  * back into the runtime API. Caller constraints:
@@ -64,11 +63,7 @@ typedef enum
  *   teardown returns the latched error until a device reboot; otherwise it
  *   must release everything itself on failure;
  * - start must not return before the host stack is synchronized;
- * - stop must not return before the advertising task has been quiesced and
- *   nimble_port_stop() and the host event loop have returned; the host and
- *   stop tasks self-delete right after signaling completion and perform no
- *   further host, semaphore, or state access after the signal, so no host
- *   access happens after stop returns;
+ * - stop must drain callbacks and quiesce the host before returning;
  * - deinit must leave no host resources behind (a latched terminal fault is
  *   released only by reboot and returns the latched error instead).
  */
@@ -103,9 +98,28 @@ typedef struct ble_runtime_host_port
     /** @brief Release all host resources. Called once per stop. */
     esp_err_t (*deinit)(void);
 
+    /** @brief Device Link operations for the selected host. */
+    esp_err_t (*wait_for_host_sync)(uint32_t timeout_ms);
+    esp_err_t (*begin_cleanup_drain)(void);
+    bool (*cleanup_pending)(void);
+    esp_err_t (*storage_error)(void);
+    esp_err_t (*request_disconnect)(void);
+    esp_err_t (*numeric_comparison_reply)(uint64_t token, bool accept);
+    void (*numeric_comparison_cancel)(void);
+    esp_err_t (*revoke_binding)(void);
+
+    /** @brief Optional upgrade hint until the phone has paired again. */
+    bool (*repair_needed)(void);
+
+    /** @brief Optional standby guard for profiles sharing this controller. */
+    bool (*is_busy)(void);
+
     /** @brief Optional pre-start policy. The host may only call the nonblocking permission query. */
     void (*configure_recovery)(const ble_runtime_recovery_policy_t *policy, bool (*permitted)(void));
 } ble_runtime_host_port_t;
+
+/** @brief Get the product's Bluetooth host adapter. */
+const ble_runtime_host_port_t *ble_runtime_port_get(void);
 
 /**
  * @brief Runtime configuration.

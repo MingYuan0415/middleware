@@ -429,6 +429,14 @@ static esp_err_t _port_deinit(void)
 
 static const ble_runtime_host_port_t s_runtime_port =
 {
+    .wait_for_host_sync = ble_nimble_port_wait_for_host_sync,
+    .begin_cleanup_drain = ble_nimble_port_begin_cleanup_drain,
+    .cleanup_pending = ble_nimble_port_cleanup_pending,
+    .storage_error = ble_nimble_port_storage_error,
+    .request_disconnect = ble_nimble_port_request_disconnect,
+    .numeric_comparison_reply = ble_nimble_port_numeric_comparison_reply,
+    .numeric_comparison_cancel = ble_nimble_port_numeric_comparison_cancel,
+    .revoke_binding = ble_nimble_port_revoke_binding,
     .init = _port_init,
     .start = _port_start,
     .set_pairing_gate = _port_gate,
@@ -503,11 +511,11 @@ esp_err_t ble_nimble_port_revoke_binding(void)
 {
     return ESP_OK;
 }
-esp_err_t ble_nimble_port_revoke_journal_begin(void)
+esp_err_t ble_revoke_journal_begin(void)
 {
     return ESP_OK;
 }
-esp_err_t ble_nimble_port_revoke_journal_pending(bool *out_pending)
+esp_err_t ble_revoke_journal_pending(bool *out_pending)
 {
     if (out_pending == NULL)
     {
@@ -516,7 +524,7 @@ esp_err_t ble_nimble_port_revoke_journal_pending(bool *out_pending)
     *out_pending = false;
     return ESP_OK;
 }
-esp_err_t ble_nimble_port_revoke_journal_end(void)
+esp_err_t ble_revoke_journal_end(void)
 {
     return ESP_OK;
 }

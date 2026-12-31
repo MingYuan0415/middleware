@@ -2,16 +2,16 @@
 
 # ble_runtime
 
-`ble_runtime` is the sole owner of the ESP-IDF NimBLE host lifecycle and
-`ble_hs_cfg`. It provides GAP admission, advertising, the static GATT database,
-Device Link 1.1 and Stream v1 transport, Numeric Comparison, and persistent bond-store
-coordination. Other components must use its public APIs rather than calling
-`nimble_port_*` or changing `ble_hs_cfg` directly.
+`ble_runtime` is the sole owner of the ESP-IDF BLE host lifecycle through
+`ble_runtime_port_get()`. The port uses NimBLE on ESP32-S3 and ESP32-P4, and
+Bluedroid BTDM on ESP32-S31. It provides GAP admission, advertising, the static
+GATT database, Device Link 1.1 and Stream v1 transport, Numeric Comparison, and
+persistent bond-store coordination. Other components use its public APIs.
 
 The `device_link_service` task owns product policy: the 120-second local pairing
 window, user confirmation commands, status events, Bluetooth enablement, and
-local bond revoke. NimBLE callbacks retain connection-qualified facts and wake
-that owner; they do not update LVGL or publish application events directly.
+local bond revoke. Host callbacks retain connection-qualified facts and wake
+that owner. They do not update LVGL or publish application events directly.
 
 ## Host Lifecycle
 
@@ -19,18 +19,24 @@ The product service prepares the link engine and owner callbacks once per
 service lifetime, including a boot with Bluetooth disabled. Starting GATT
 attaches the transport while preserving the operation record and Wi-Fi snapshot.
 
-`ble_runtime_host_port_t` injects init/start, pairing-gate synchronization,
-peer-store reset, stop, and deinit. Host synchronization audits restored NVS
-records before advertising or pairing is enabled. Stop runs on a dedicated
-worker with bounded acknowledgement. A timeout keeps the same worker and every
-resource until its result and host exit are confirmed. A partial SDK deinit
-failure remains latched until reboot because SDK teardown cannot be retried.
+On the NimBLE port, `ble_runtime_host_port_t` injects init/start,
+pairing-gate synchronization, peer-store reset, stop, and deinit. Host
+synchronization audits restored NVS records before advertising or pairing is
+enabled. Stop runs on a dedicated worker with bounded acknowledgement. A timeout
+keeps the same worker and every resource until its result and host exit are
+confirmed. A partial SDK deinit failure remains latched until reboot because SDK
+teardown cannot be retried. The Bluedroid port on ESP32-S31 follows the same port
+contract.
 
-The `ble_link_timer` task owns the indication deadline, retained peer cleanup,
+The NimBLE `ble_link_timer` task owns the indication deadline, retained peer cleanup,
 local revoke, and accepted/rejected ACL termination. Absolute obligations are
 stored outside its command queue, so a dropped wake hint cannot discard work.
 Clean shutdown closes admission and advertising, crosses a host-queue barrier,
 drains all retained obligations, then crosses a second barrier before exit.
+
+On ESP32-S31 the `bt_link` worker handles advertising commands, the CoC pump,
+indication timeouts, connection recovery and pending peer cleanup. It waits
+for bond removal outside the link lock so BTC can deliver completion.
 
 ## Connection Identity
 
@@ -42,9 +48,9 @@ Asynchronous work carries `ble_link_operation_identity_t`:
 
 Disconnect, reset, MTU, encryption, subscription, TX completion, termination,
 and cleanup paths validate the applicable fields. A stale generation or reused
-connection handle cannot retire a newer ACL. The CONNECT and final ENC_CHANGE
-paths both read the current NimBLE descriptor so identity resolution and
-encryption events converge regardless of callback order.
+connection handle cannot retire a newer ACL. On the NimBLE port, the CONNECT
+and final ENC_CHANGE paths both read the current NimBLE descriptor so identity
+resolution and encryption events converge regardless of callback order.
 
 Connection generations and admission reservation tokens increase across SDK
 restarts for the entire device boot. Zero is reserved; exhausted counters reject
@@ -56,12 +62,14 @@ prompt or wake its owner; publication is separate so the host can install the
 exact offer before exposing it. Exhaustion rejects a new allocation without
 overwriting a pending confirmation.
 
-CONNECT, MTU, and subscription callbacks capture qualified facts under the port
+NimBLE CONNECT, MTU and subscription callbacks capture facts under the port
 lock and synchronously apply them after releasing it. Service submission may
 take the port lock, but host callbacks never enter the service while holding
 that lock. Early MTU/CCCD facts do not require encryption; command admission
-still requires the existing bonded transport security. Duplicate CONNECT keeps
-the negotiated MTU, CCCD admission, and active TX; a new ACL starts at MTU 23.
+still requires the existing bonded transport security. Bluedroid checks the
+authenticated generation before each CCCD access and restores subscriptions
+from the verified phone record. Both ports preserve MTU, CCCD admission and
+active TX on duplicate CONNECT. A new ACL starts at MTU 23.
 
 The security reducer distinguishes a restored bond from a bond created by the
 current ACL. A new pairing becomes an uncommitted candidate when Numeric
@@ -95,8 +103,9 @@ cannot start a Wi-Fi operation whose result has no return path. ATT security
 errors remain visible to the client so it can initiate pairing.
 
 The TX scheduler permits one indication in flight. A two-second absolute
-deadline retires the exact operation on timeout while keeping a raw-callback
-tombstone until a late NimBLE completion or ACL teardown consumes it. This
+deadline retires the exact operation on timeout. Bluedroid closes the ACL
+before the attribute handle can be reused. NimBLE retains a raw-callback
+tombstone until a late completion or ACL teardown consumes it. This
 prevents a completion without an application token from confirming a newer
 indication that reused the same handle tuple. Until the tuple is released,
 command writes return the pending-indication ATT error and the worker leaves
@@ -121,28 +130,34 @@ Read the separate Info characteristic on each authenticated ACL for the version,
 PSM and capabilities. Info, Stream Consumed and LE L2CAP connection-oriented
 channel (CoC) admission require an encrypted, authenticated Secure Connections
 bond with a 16-byte key.
-The S3 defaults accept two CoCs. P4 accepts one by default. With
-`CONFIG_BT_NIMBLE_L2CAP_COC_MAX_NUM` set to at least 2 and both file and
-network handlers registered, Info sets capability 8. A supporting phone can
-open one file and one network CoC on the same authenticated ACL and PSM.
-The host admits at most two channels. Diagnostics run exclusively.
+On the NimBLE port, the S3 defaults accept two CoCs and P4 accepts one by
+default. The Bluedroid port uses `CONFIG_BT_BLE_L2CAP_COC_MAX_CHAN`. With
+`CONFIG_BT_NIMBLE_L2CAP_COC_MAX_NUM` or `CONFIG_BT_BLE_L2CAP_COC_MAX_CHAN` set
+to at least 2 and both file and network handlers registered, Info sets
+capability 8. A supporting phone can open one file and one network CoC on the
+same authenticated ACL and PSM 0xef. The host admits at most two channels.
+Diagnostics run exclusively.
 
 The host processes OPEN in the order it receives complete requests. A partial
 request leaves both purposes available. A conflicting request receives BUSY
 until the earlier channel detaches and its worker finishes. A worker allocation
 failure also returns BUSY. Each channel has a 20-second handshake deadline
 including response transmission and a 60-second data inactivity timeout.
+On Mosaico a connection interval over 30 ms defers a successful OPEN reply
+until the phone switches to 30 ms or less, with a four-second fallback
+inside the handshake deadline. Refusals are sent immediately.
 Closing one channel leaves its sibling running. ACL loss interrupts both.
 
-The runtime stores a random 16-byte ID per committed bond in `ble.stream.id`.
-Restore reuses the ID. Upgrading a bond without an ID creates one and requests
-Service Changed. Local revoke erases the ID before deleting the bond. A failed
-load or save denies OPEN. Only a successful response carries the binding ID.
+The runtime stores a random 16-byte ID per committed bond in
+`ble.stream.id`. Restore reuses the ID. Upgrading a bond without an ID creates
+one and requests Service Changed. Local revoke clears the ID with the bond.
+A failed load or save denies OPEN. Only a successful response carries the
+binding ID.
 
-The database revision in `ble.stream.db` tracks the addition of Network Control.
-On upgrade the runtime copies a stored Service Changed subscription to its new
-handle, requests rediscovery and retains the existing Stream binding. Local
-revoke clears the revision with the binding.
+On the NimBLE port, the database revision in `ble.stream.db` tracks the addition
+of Network Control. On upgrade the runtime copies a stored Service Changed
+subscription to its new handle, requests rediscovery and retains the existing
+Stream binding. Local revoke clears the revision with the binding.
 
 The two-byte OPEN request selects version and purpose. The 20-byte response
 contains status, version, the 16-byte binding ID and a little-endian 16-bit
@@ -151,7 +166,7 @@ still in use on wrap. A refusal clears both IDs. The response fits one SDU at pe
 
 Both CoC directions carry continuous bytes. After OPEN, the pump pauses before
 submitting an SDU that would put more than 128 KiB of downstream data in flight.
-This counts all headers and trailers once NimBLE accepts the SDU, including
+This counts all headers and trailers once the host accepts the SDU, including
 stalled submissions. The phone reports cumulative bytes read in positive
 64 KiB multiples via Stream Consumed (GATT Write Request, little-endian 16-bit
 stream ID followed by a 64-bit count). Reports can skip intermediate boundaries.
@@ -165,7 +180,7 @@ without extending the idle deadline.
 
 The shared worker sleeps until an event or the nearest OPEN (20 s), idle
 (60 s), close, notification or retry deadline. A full downstream window waits
-for Stream Consumed. A stalled SDU waits for NimBLE to release it. Each
+for Stream Consumed. A stalled SDU waits for the host to release it. Each
 channel retries missing credits, low memory and busy sends after 2, 2, 4, 8,
 16 and then 20 ms. Only senders sharing a memory shortage align their retries.
 Detach logs timer and event wakes, retry causes and time spent waiting.
@@ -201,8 +216,8 @@ interrupts I/O with `ESP_ERR_INVALID_STATE`. Stop waits for the I/O pump.
 A retiring callback can outlive stop and needs its context until it returns.
 A new file session during retirement receives BUSY.
 
-NimBLE callbacks own channel buffers and credits. The private pool has two
-mbufs per configured channel, one for RX and one for a stalled TX. Each
+On the NimBLE port, callbacks own channel buffers and credits. The private pool
+has two mbufs per configured channel, one for RX and one for a stalled TX. Each
 accepted channel allocates a 24-slot receive queue in PSRAM. A successful
 OPEN starts a worker with a 10 KiB stack. Session stacks and the shared
 3 KiB I/O stack use PSRAM when both `CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM` and
@@ -210,16 +225,26 @@ OPEN starts a worker with a 10 KiB stack. Session stacks and the shared
 The GATT service and characteristic descriptions, UUIDs and Device Link
 command work slots use external BSS on the reference targets.
 
+The Bluedroid port sizes the PSRAM queue to
+`CONFIG_BT_BLE_L2CAP_COC_INIT_CREDITS` (24 on Mosaico). Each complete SDU uses
+one slot. The receiver returns one full window after all credits are spent and
+the application releases the last slot. This includes OPEN and partial reads.
+On TX, the port waits for that channel's TX_UNSTALLED event after each send
+and reserves two ACL packets for ATT traffic.
+
 The local CoC MPS is 247 bytes. The outbound
 SDU payload limit is the minimum of 245 bytes, the peer MTU and the peer MPS
 minus 2 bytes. With the 2-byte SDU length and 4-byte L2CAP header, a 245-byte
 payload fills one 251-byte link packet at the requested data length.
-On link encryption the port requests controller DLE at 251 octets and
+After authentication both ports request 251-octet DLE. NimBLE also specifies
 2120 us. The central owns preferred PHY selection.
 
 ## Link observations and recovery
 
-The port observes the central's connection parameters, PHY and ATT MTU.
+Bluedroid logs changes to connection parameters, data length, PHY and ATT
+MTU as the corresponding SDK events arrive. The following detailed radio
+summaries are specific to NimBLE.
+
 At INFO level, `link` and `update` report the generation, handle, interval
 in microseconds, peripheral latency, supervision timeout in milliseconds and
 event status. Failed descriptor lookups omit the parameters. On disconnect
@@ -253,7 +278,8 @@ NimBLE is configured for DisplayYesNo, bonding, MITM, Secure Connections only,
 an epoch, obtains a service token, and wakes the Device Link owner without
 logging the six-digit value.
 
-Local accept/reject validates the exact token and calls `ble_sm_inject_io()`.
+On the NimBLE port, local accept/reject validates the exact token and calls
+`ble_sm_inject_io()`.
 The host owns one offer/reply slot: a new passkey offer is rejected while the
 existing offer or its reply tombstone is live, rather than replacing the tuple.
 Queued timeout and invalidation retire the old service prompt exactly once.
@@ -278,10 +304,10 @@ boost. A pairing window owns its own deadline.
 synchronizes the pairing gate even though it is not serialized on air. The
 encoder emits only Flags, the complete 128-bit Device Link service UUID, and an
 optional shortened local name. It rejects payloads above the 31-byte legacy
-advertising limit before calling NimBLE.
-
-Production uses `BLE_OWN_ADDR_PUBLIC`. It does not publish Service Data,
-discriminator, instance ID, or address-rotation metadata.
+advertising limit. Both ports use a public address. Bluedroid configures a
+legacy connectable advertisement through the extended advertising API and
+sets Flags to `0x1a` for simultaneous LE and BR/EDR support. Classic inquiry
+and phone discovery have independent lifetimes.
 
 START and STOP operations carry nonzero generations. Only the completion for
 the current transition may mutate manager state; stale completions are no-ops.
@@ -303,22 +329,42 @@ rejected ACL termination, drain, and revoke; effective pairing is enabled only
 when the window is requested and no hold remains. GAP admission is closed while
 mandatory cleanup is retained.
 
-Peer cleanup verifies removal of OUR_SEC, PEER_SEC, CCCD, and applicable privacy
-records. Store write and restore errors are sticky for the current host run;
-absence from the RAM mirror cannot retire a cleanup after persistence failed.
-Local revoke and factory reset use a journaled full-store reset and reopen
-advertising only after durable NVS and RAM mirrors are both empty. The journal
-is `ble_nimble_port_revoke_journal` (versioned `ble.revoke` blob in
-`nv_storage`): `begin` persists the intent, `pending` fails closed on a
-malformed blob, and `end` clears it only after the verified-empty sweep. A
+On the NimBLE port, peer cleanup verifies removal of OUR_SEC, PEER_SEC, CCCD, and
+applicable privacy records. Store write and restore errors are sticky for the
+current host run; absence from the RAM mirror cannot retire a cleanup after
+persistence failed. Local revoke and factory reset use a journaled full-store
+reset and reopen advertising only after durable NVS and RAM mirrors are both
+empty. Both ports use `ble_revoke_journal`, the versioned `ble.revoke` blob in
+`nv_storage`. `begin` persists the intent, `pending` fails closed on a malformed
+blob, and `end` clears it only after the verified-empty sweep. A
 revoke request only queues host-core work; Device Link observes journal absence
 before declaring completion. The next poll reports a failed host retry batch
 while the marker remains. `begin`
 rewrites malformed markers, including blobs larger than the current version.
 
-The root build pins the required ESP-IDF v6.1.1 behavior, including
+The NimBLE builds pin the required ESP-IDF v6.1.1 behavior, including
 `MYNEWT_VAL_BLE_RESTART_PAIR=0`. `scripts/check_idf_assumptions.sh` verifies the
 GAP, GATT, ATT, SM, store, and host-event source assumptions used here.
+
+### ESP32-S31
+
+The Bluedroid BTDM port stores a single phone binding as an authenticated Secure
+Connections MITM bond with a 16-byte key. Admission requires the local
+`ble.phone` identity and key digest to match the SDK record, and restores CCCD
+flags. Numeric Comparison confirmation gates pairing. BR/EDR keys are owned by
+`bt_headset_service`. On first start the port migrates an old NimBLE bond using
+the `ble.revoke` journal, clears only the legacy bonding namespace and
+phone-bound stream and weather data, and persists `ble.repair` until a fresh
+pairing completes.
+
+For ESP32-S31 the root build includes `main/mosaico_btc_dispatch.h` in the
+IDF `btc_task.c` translation unit. LE CoC requests and HCI completions then
+modify the same Bluedroid 6.1.1 transmit queue on BTU. Application callbacks
+run on BTC. The same build includes `main/mosaico_coc_credit.h` in
+`l2c_main.c` for the Device Link PSM. IDF 6.1.1 returns all accumulated
+manual credits on a single receive-ready call or a mid-SDU stall. The
+adapter recycles continuation credits separately so a fragmented SDU can
+finish while earlier SDUs still occupy their queue slots.
 
 ## Host Tests
 
@@ -349,7 +395,7 @@ hardware remain outside this harness.
 These helpers do not simulate all of `ble_nimble_port.c` or the SDK. On x86_64,
 CTest disables ASLR for TSan when `setarch` is available.
 
-The stream test uses Python 3 to read the Stream and Network golden vectors
+The NimBLE stream test uses Python 3 to read the Stream and Network golden vectors
 under `contracts/device_link/` at test time and OpenSSL libcrypto for SHA-256. It runs the GATT registry, stream
 adapter, session workers and diagnostics with fake NimBLE, storage and RTOS
 boundaries. It checks that outbound SDUs reach 245 and 37 bytes for peer MPS
@@ -366,5 +412,14 @@ after detach and alternating submissions under shared buffer pressure.
 The host substitutes the ACL authorization decision and models buffer ownership.
 SDK credit delivery requires hardware verification.
 
-Host tests do not prove ESP32-S3 NimBLE callback timing, NVS persistence, radio
-behavior, reset/cold-start behavior, or interoperability with Android.
+`test_device_stream_window` exercises the Bluedroid receive policy with
+the same transport fake, including grant retries and dual-channel backpressure.
+The stream tests cover OPEN deferral, interval updates and timeout fallback.
+`test_ble_bluedroid_stream` runs the Bluedroid CoC adapter against fake SDK
+callbacks to check admission, ATT capacity, credit
+accounting, failure retries and channel teardown.
+`test_ble_bluedroid_store` checks migration, interrupted cleanup, key and identity
+matching, repair prompts and subscription persistence. The main host suite
+checks BTU dispatch and fragmented receive credits. SDK callback timing,
+persistent storage across power cycles, radio behavior and Android
+interoperability require hardware checks.

@@ -41,7 +41,7 @@
 #include "ble_nimble_link_events.h"
 #include "ble_nimble_peer_identity.h"
 #include "ble_nimble_pairing_gate.h"
-#include "ble_nimble_port_revoke_journal.h"
+#include "ble_revoke_journal.h"
 /* Internal host-owned Numeric Comparison state machine. */
 #include "ble_nimble_smp_io.h"
 #include "ble_nimble_smp_policy.h"
@@ -4423,7 +4423,7 @@ static esp_err_t _ble_nimble_port_execute_revoke_locked(void)
      * nothing must be deleted. */
     bool pending = false;
     const esp_err_t pending_result =
-        ble_nimble_port_revoke_journal_pending(&pending);
+        ble_revoke_journal_pending(&pending);
 
     if (pending_result != ESP_OK)
     {
@@ -4497,7 +4497,7 @@ static esp_err_t _ble_nimble_port_execute_revoke_locked(void)
     }
     /* Durable boundary: only now, with the store verified empty, is the
      * revoke intent cleared. */
-    const esp_err_t journal_result = ble_nimble_port_revoke_journal_end();
+    const esp_err_t journal_result = ble_revoke_journal_end();
 
     if (journal_result != ESP_OK)
     {
@@ -4553,7 +4553,7 @@ esp_err_t ble_nimble_port_revoke_binding(void)
     _ble_nimble_port_storage_lock();
     bool pending = false;
     const esp_err_t pending_result =
-        ble_nimble_port_revoke_journal_pending(&pending);
+        ble_revoke_journal_pending(&pending);
 
     if (pending_result != ESP_OK)
     {
@@ -4814,7 +4814,7 @@ static esp_err_t _ble_nimble_port_reset_peer_store(void)
      * start completion; the marker may disappear only after that sweep. */
     bool pending = false;
     const esp_err_t result =
-        ble_nimble_port_revoke_journal_pending(&pending);
+        ble_revoke_journal_pending(&pending);
 
     if (result != ESP_OK)
     {
@@ -4834,7 +4834,7 @@ static esp_err_t _ble_nimble_port_resume_revoke_locked(void)
 {
     bool pending = false;
     const esp_err_t pending_result =
-        ble_nimble_port_revoke_journal_pending(&pending);
+        ble_revoke_journal_pending(&pending);
 
     if (pending_result != ESP_OK)
     {
@@ -4853,7 +4853,7 @@ static esp_err_t _ble_nimble_port_reconcile_sync_storage(void)
     bool revoke_pending = false;
 
     _ble_nimble_port_storage_lock();
-    result = ble_nimble_port_revoke_journal_pending(&revoke_pending);
+    result = ble_revoke_journal_pending(&revoke_pending);
     if (result == ESP_OK && revoke_pending)
     {
         /* A journaled revoke intentionally destroys the complete peer store.
@@ -6858,6 +6858,14 @@ static esp_err_t _ble_nimble_port_deinit(void)
 
 static const ble_runtime_host_port_t s_nimble_port =
 {
+    .wait_for_host_sync = ble_nimble_port_wait_for_host_sync,
+    .begin_cleanup_drain = ble_nimble_port_begin_cleanup_drain,
+    .cleanup_pending = ble_nimble_port_cleanup_pending,
+    .storage_error = ble_nimble_port_storage_error,
+    .request_disconnect = ble_nimble_port_request_disconnect,
+    .numeric_comparison_reply = ble_nimble_port_numeric_comparison_reply,
+    .numeric_comparison_cancel = ble_nimble_port_numeric_comparison_cancel,
+    .revoke_binding = ble_nimble_port_revoke_binding,
     .init = _ble_nimble_port_init,
     .start = _ble_nimble_port_start,
     .set_pairing_gate = ble_nimble_port_set_pairing_window,
@@ -6894,7 +6902,7 @@ const ble_port_ops_t *ble_nimble_port_get_ops(void)
     return s_port.ops != NULL ? s_port.ops : &s_production_ops;
 }
 
-const ble_runtime_host_port_t *ble_nimble_port_get(void)
+const ble_runtime_host_port_t *ble_runtime_port_get(void)
 {
     return &s_nimble_port;
 }

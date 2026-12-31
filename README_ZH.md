@@ -16,7 +16,7 @@
 | `imu_service` | 周期采样 QMI8658C 适配器，缓存带 sequence 的三轴快照并发布状态/中断事件 | `event_bus`；`mt_log`、`esp_timer`（私有） |
 | [`battery_service`](components/battery_service/README_ZH.md) | 执行省电与提醒策略，保存 24 小时趋势及近 7 天的屏幕状态与应用使用时长 | `power_service`，私有依赖包含存储、后台任务、计时、时间和平台服务 |
 | [`compass_service`](components/compass_service/README_ZH.md) | 配对 IMU 与磁力计缓存样本，完成六面校准、倾角补偿与双磁力计方位角计算 | `esp_timer`、`heap`、`imu_service`、`power_service`（私有） |
-| `audio_service` | 以独占租约管理 BSP ES8311/NS4150B 全双工 PCM、音量、静音和 PA 生命周期 | `bsp`；`freertos`、`mt_log`（私有） |
+| `audio_service` | 以独占租约管理板载 PCM 和外部播放、音量、静音和 PA 生命周期 | `bsp`；`freertos`、`mt_log`（私有） |
 | `camera_service` | 三缓冲预览，P4 为 320x480 RGB565，ESP32-S31 ESP-Mosaico 为 480x480 RGB565 | `bsp`、`freertos`、`heap`、`esp_driver_ppa`（私有） |
 | `photo_service` | 照片索引、图像解码与 PNG 保存（P4 存至 SD，ESP32-S31 存至内置 MicroTech 介质的 `DCIM`） | `freertos`、`heap`、`sd_storage_service`、`vfs`、`espressif__libpng`、`espressif__esp_new_jpeg`（私有） |
 | `sd_storage_service` | 通过板级适配器管理单个存储卷的生命周期，不绑定 SDSPI/SDMMC 实现。公开阶段/代际快照、容量查询、格式化，并以代际校验的 ACCESS/SESSION/MAINTENANCE 使用权协调消费者 | `freertos`、`mt_log`（私有） |
@@ -27,7 +27,8 @@
 | `time_service` | 维护配置的本地时区（产品默认 `CST-8`）、RTC/日历 alarm 桥接、时钟可信度和系统级异步 SNTP 同步 | `event_bus`、`nv_storage`、网络栈等（私有） |
 | `connectivity_manager` | 管理 Wi-Fi 策略、已保存网络、限时自动恢复、手动单目标连接、前台抢占与待机协调。射频按需初始化，空闲与恢复窗口限制未连接时的开启时长 | `event_bus`；`nv_storage`、`wifi_service`（私有） |
 | `wifi_service` | 单射频异步执行层；串行处理扫描、连接、断开和射频挂起，不持久化 STA 凭据 | `event_bus`；ESP-IDF Wi-Fi/网络组件（私有） |
-| `ble_runtime` | NimBLE host、静态 GATT、GAP/ADV、Device Link 1.1 transport、不可变异步身份和 TX/deadline 调度的唯一底层 owner | `bt`、`device_link`；`nvs_flash`、`nv_storage`、`freertos`、`mt_log`（私有）；P4 使用 `esp_hosted` |
+| `ble_runtime` | BLE 主机（S31 使用 Bluedroid，S3/P4 使用 NimBLE）、静态 GATT、GAP/ADV、Device Link 1.1 transport、不可变异步身份和 TX/deadline 调度的唯一底层 owner | `bt`、`device_link`；`nvs_flash`、`nv_storage`、`freertos`、`mt_log`（私有）；P4 使用 `esp_hosted`，S31 使用 `bt_headset_service` |
+| [`bt_headset_service`](components/bt_headset_service/README_ZH.md) | 管理 S31 耳机搜索与连接记录，通过 A2DP Source 输出音乐并通过 AVRCP Target 接收控制 | `event_bus`、蓝牙、音频、音乐、存储和音频效果库 |
 | `device_link_service` | 串行拥有绑定窗口、Numeric Comparison 确认、应用状态和 factory-reset startup gate | `ble_runtime`、`device_link`、`connectivity_manager`、`wifi_service`、`event_bus`、`nv_storage`；`nvs_flash`、`freertos`、`mt_log`（私有） |
 | `factory_reset_service` | 持有版本化恢复出厂 journal；marker 持久化后才重启，并在全部 reset domain 与广告前置条件收敛后清除 marker | `nv_storage`；`mt_log`（私有） |
 | `onboarding_service` | 通过 `nv_storage` 持久化首次引导状态（PENDING / DEFERRED / COMPLETED） | `nv_storage`、`nvs_flash` |
@@ -37,7 +38,7 @@
 | `weather_service` | 从 NVS 恢复手机位置或使用 IP 定位，发布不可变快照，计算预警阶段并对 IP 结果执行 A/B 缓存。 | `event_bus`、NVS、HTTP、cJSON、FreeRTOS、heap |
 | `music_service` | 负责 QQ 音乐扫码登录、个人/推荐/收藏歌单、歌曲 URL/歌词/封面获取，以及有界可编辑播放队列与通过 `audio_service` 独占租约播放 MP3/AAC/FLAC 流；发布不可变快照与小体积播放状态 | `event_bus`；HTTP、cJSON、esp_audio_codec、esp_new_jpeg、NVS、audio_service、time_service 与 FreeRTOS（私有） |
 | `chore_service` | 单一后台杂活 worker：任意任务可提交一次性或周期 job（固定槽位池、协作式取消、挂起后不追补），用于不便在 GUI worker 或调用上下文执行的短时有界工作；禁止 LVGL 调用与长阻塞 | `mt_log`、`esp_timer`、`freertos`、`heap`（私有） |
-| `device_link` | Device Link 1.1 fixed-binary 编解码与单 slot 操作引擎；不拥有 NimBLE | 无 |
+| `device_link` | Device Link 1.1 fixed-binary 编解码与单 slot 操作引擎；独立于蓝牙主机 | 无 |
 
 ## 目录结构
 
@@ -202,7 +203,7 @@ cmake --build /tmp/mt-device-link
 ctest --test-dir /tmp/mt-device-link --output-on-failure
 ```
 
-运行 NimBLE/Device Link runtime 和 service owner 套件（需要先导出
+运行 BLE/Device Link runtime 和 service owner 套件（需要先导出
 ESP-IDF v6.1 的 `IDF_PATH`）：
 
 ```sh
