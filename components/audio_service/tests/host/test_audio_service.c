@@ -1178,6 +1178,149 @@ static void _test_volume_reset_persisted_state(void)
     assert(audio_service_deinit() == ESP_OK);
 }
 
+typedef struct test_output_fake
+{
+    uint32_t start_count, stop_count, write_count, gain_count;
+    esp_err_t start_result;
+    audio_service_config_t start_config;
+    uint8_t gain_percent, written_byte;
+    bool gain_muted;
+} test_output_fake_t;
+static test_output_fake_t s_out;
+static esp_err_t _out_start(const audio_service_config_t *config)
+{
+    ++s_out.start_count;
+    s_out.start_config = *config;
+    return s_out.start_result;
+}
+static void _out_stop(void)
+{
+    ++s_out.stop_count;
+}
+static esp_err_t _out_write(void *data, size_t bytes, size_t *written,
+                            uint32_t timeout_ms)
+{
+    assert(data != NULL && written != NULL && bytes != 0U);
+    (void)timeout_ms;
+    s_out.written_byte = ((const uint8_t *)data)[0];
+    *written = bytes;
+    ++s_out.write_count;
+    return ESP_OK;
+}
+static void _out_set_gain(uint8_t percent, bool muted)
+{
+    ++s_out.gain_count;
+    s_out.gain_percent = percent;
+    s_out.gain_muted = muted;
+}
+static const audio_service_output_t s_output =
+{
+    .start = _out_start, .stop = _out_stop,
+    .write = _out_write, .set_gain = _out_set_gain,
+};
+static void _test_external_output_lifecycle(void)
+{
+    audio_service_fakes_reset();
+    s_out = (test_output_fake_t)
+    {
+        0
+    };
+    audio_service_fake_state_t *fake = audio_service_fakes_state();
+    fake->expose_ops = true;
+    assert(audio_service_init(&s_init_config) == ESP_OK);
+    audio_service_config_t ext = {.sample_rate_hz = 44100U, .bits_per_sample = 16U,
+                                  .channels = 1U, .mclk_multiple = 256U
+                                 };
+    audio_service_lease_t lease = {.token = 9U, .generation = 9U};
+    assert(audio_service_acquire_output(&s_output, &ext, &lease) == ESP_OK);
+    assert(lease.token != 0U && lease.generation != 0U && s_out.start_count == 1U);
+    assert(s_out.start_config.sample_rate_hz == 44100U);
+    assert(s_out.start_config.channels == 1U && s_out.start_config.mclk_multiple == 256U);
+    assert(s_out.gain_count == 1U && s_out.gain_percent == 60U && !s_out.gain_muted);
+    assert(fake->start_count == 0U && fake->write_count == 0U && fake->read_count == 0U);
+    assert(audio_service_get_state() == AUDIO_SERVICE_STATE_RUNNING);
+    audio_service_lease_t other = {0};
+    assert(audio_service_acquire(AUDIO_SERVICE_SESSION_PLAYBACK, &other) ==
+           ESP_ERR_INVALID_STATE && other.token == 0U && other.generation == 0U);
+    assert(audio_service_acquire(AUDIO_SERVICE_SESSION_RECORD, &other) == ESP_ERR_INVALID_STATE);
+    assert(audio_service_set_volume(73U) == ESP_OK);
+    assert(s_out.gain_count == 2U && s_out.gain_percent == 73U && !s_out.gain_muted);
+    assert(fake->volume == 73U && audio_service_set_mute(true) == ESP_OK);
+    assert(s_out.gain_count == 3U && s_out.gain_percent == 73U && s_out.gain_muted);
+    uint8_t data = 0x5aU;
+    size_t transferred = 0U;
+    assert(audio_service_write_leased(lease, &data, 1U, &transferred, 250U) == ESP_OK);
+    assert(transferred == 1U && s_out.write_count == 1U && s_out.written_byte == 0x5aU);
+    assert(fake->write_count == 0U);
+    transferred = 99U;
+    assert(audio_service_read_leased(lease, &data, 1U, &transferred, 0U) ==
+           ESP_ERR_INVALID_STATE);
+    assert(transferred == 0U && fake->read_count == 0U);
+    ext.sample_rate_hz = 8000U;
+    bool resume_required = false;
+    assert(audio_service_suspend(100U, &resume_required) == ESP_OK);
+    assert(resume_required && s_out.stop_count == 1U);
+    assert(audio_service_get_state() == AUDIO_SERVICE_STATE_READY);
+    transferred = 99U;
+    assert(audio_service_write_leased(lease, &data, 1U, &transferred, 0U) ==
+           ESP_ERR_INVALID_STATE);
+    assert(transferred == 0U && s_out.write_count == 1U);
+    assert(audio_service_resume(100U) == ESP_OK);
+    assert(s_out.start_count == 2U && s_out.start_config.sample_rate_hz == 44100U);
+    assert(audio_service_get_state() == AUDIO_SERVICE_STATE_RUNNING);
+    assert(audio_service_release(lease) == ESP_OK);
+    assert(s_out.stop_count == 2U && !audio_service_is_leased());
+    transferred = 99U;
+    assert(audio_service_write_leased(lease, &data, 1U, &transferred, 0U) ==
+           ESP_ERR_INVALID_STATE && audio_service_release(lease) == ESP_ERR_INVALID_STATE);
+    assert(transferred == 0U && s_out.write_count == 1U && s_out.stop_count == 2U);
+    assert(audio_service_acquire(AUDIO_SERVICE_SESSION_PLAYBACK, &other) == ESP_OK);
+    assert(fake->start_count == 1U);
+    uint8_t bsp_data = 0x11U;
+    transferred = 0U;
+    assert(audio_service_write_leased(other, &bsp_data, 1U, &transferred, 0U) == ESP_OK);
+    assert(transferred == 1U && fake->write_count == 1U && s_out.write_count == 1U);
+    assert(audio_service_release(other) == ESP_OK);
+    assert(fake->stop_count == 1U && s_out.stop_count == 2U);
+    assert(audio_service_deinit() == ESP_OK);
+}
+
+static void _test_external_output_start_failure(void)
+{
+    audio_service_fakes_reset();
+    s_out = (test_output_fake_t)
+    {
+        0
+    };
+    audio_service_fake_state_t *fake = audio_service_fakes_state();
+    fake->expose_ops = true;
+    assert(audio_service_init(&s_init_config) == ESP_OK);
+    s_out.start_result = ESP_ERR_TIMEOUT;
+    audio_service_config_t ext = s_init_config.stream;
+    audio_service_lease_t lease = {.token = 7U, .generation = 7U};
+    assert(audio_service_acquire_output(&s_output, &ext, &lease) == ESP_ERR_TIMEOUT);
+    assert(lease.token == 0U && lease.generation == 0U);
+    assert(s_out.start_count == 1U && s_out.stop_count == 1U && !audio_service_is_leased());
+    assert(audio_service_get_state() == AUDIO_SERVICE_STATE_READY);
+    assert(fake->start_count == 0U && fake->stop_count == 0U);
+    s_out.start_result = ESP_OK;
+    assert(audio_service_acquire_output(&s_output, &ext, &lease) == ESP_OK);
+    bool resume = false;
+    assert(audio_service_suspend(100U, &resume) == ESP_OK && resume);
+    s_out.start_result = ESP_ERR_NO_MEM;
+    assert(audio_service_resume(100U) == ESP_ERR_NO_MEM);
+    assert(s_out.stop_count == 3U && audio_service_is_leased());
+    assert(audio_service_get_state() == AUDIO_SERVICE_STATE_READY);
+    s_out.start_result = ESP_OK;
+    assert(audio_service_resume(100U) == ESP_OK);
+    assert(audio_service_release(lease) == ESP_OK);
+    audio_service_lease_t next = {0};
+    assert(audio_service_acquire(AUDIO_SERVICE_SESSION_PLAYBACK, &next) == ESP_OK);
+    assert(fake->start_count == 1U && s_out.stop_count == 4U);
+    assert(audio_service_release(next) == ESP_OK);
+    assert(audio_service_deinit() == ESP_OK);
+}
+
 int main(void)
 {
     _test_missing_hal();
@@ -1206,6 +1349,8 @@ int main(void)
     _test_volume_persist_skipped_without_audio_path();
     _test_volume_restore();
     _test_volume_reset_persisted_state();
+    _test_external_output_lifecycle();
+    _test_external_output_start_failure();
     puts("audio service host tests passed");
     return 0;
 }

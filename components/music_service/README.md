@@ -28,12 +28,16 @@ audio I/O itself.
   avatar) so revisiting a page reuses the decoded frame instead of downloading
   it again.
 - Playback: `music_service_play_playlist()`, `music_service_play_playlist_snapshot()`
-  (uses a playlist snapshot already held by the caller), `play_pause()`, `next()`,
+  (uses a playlist snapshot already held by the caller), `play_pause()`,
+  `music_service_set_paused(bool)` for explicit pause and resume, `next()`,
   `prev()`, `set_mode()`, `stop()`, and
   `music_service_get_player_status()`. When a track has no playable URL, the
   service advances to the next queue entry (repeat-one also advances) up to the
   queue length; if every candidate is unavailable it reports `NO_PERMISSION`.
   `seek()` is reserved and returns `ESP_ERR_NOT_SUPPORTED`.
+  `music_service_set_output()` borrows a static external PLAYBACK endpoint for
+  the lifetime of its connection. The default output uses the BSP. Disconnection pauses the track.
+  Playback waits for manual resume even after the output reconnects.
 - Queue: `music_service_queue_acquire()` / `release()` expose the bounded
   materialized window around the current playback position. The snapshot
   carries the source playlist reference, logical `total`, window `offset`,
@@ -169,7 +173,13 @@ table, and writes PCM through `audio_service_write_leased()`. Partial network
 reads and PCM writes are completed without dropping bytes, and a PCM write
 that makes no progress is retried a bounded number of times before reporting
 a playback error. When the BSP has no 24-bit clock pair for the decoded rate,
-PCM is converted in place to 16-bit before the write. Pause releases the
+PCM is converted in place to 16-bit before the write. On an attached external
+output route, `music_service_set_output()` can switch the same track to the
+external PLAYBACK endpoint at the PCM boundary while keeping the decoder,
+Wi-Fi or phone fetch and pending PCM. Both paths use the same exclusive
+lease, volume and mute policy. At end of track the worker waits up to one
+second for buffered external PCM to drain. A pause, stop or route change
+interrupts the wait. Pause releases the
 exclusive audio lease and restores the default audio configuration so other
 audio consumers can use the device while the decoder and any pending
 compressed input or partial PCM remain alive. Resume reconfigures the saved
@@ -193,6 +203,8 @@ header validation, the queue removal transition table, and the queue
 window/page/removal mapping helpers have standalone host tests.
 Tests also cover cancellation during a save, NVS task creation failures and
 cleanup, signed FLAC URLs and in-place PCM conversion.
+Command and route tests are in `music_play_request_test.c`. Physical routing
+requires hardware.
 Queue view tests also cover filtering across pages, short responses, fetch
 errors, and the request limit. The simulator exercises login, session expiry,
 late-page cleanup and the UI states

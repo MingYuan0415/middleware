@@ -67,6 +67,8 @@ typedef enum
     MUSIC_API_CMD_IMAGE,
     MUSIC_API_CMD_PLAY,
     MUSIC_API_CMD_PLAY_SNAPSHOT,
+    MUSIC_API_CMD_TOGGLE,
+    MUSIC_API_CMD_RESUME,
     MUSIC_API_CMD_PAUSE,
     MUSIC_API_CMD_QUEUE_PLAY,
     MUSIC_API_CMD_QUEUE_REMOVE,
@@ -105,6 +107,7 @@ typedef enum
 typedef struct music_api_command
 {
     music_api_cmd_type_t type;
+    uint32_t output_generation;
     uint32_t credential_generation;
     music_playlist_ref_t playlist;
     music_playlist_snapshot_t *playlist_snapshot;
@@ -172,6 +175,7 @@ typedef struct music_service_runtime
     uint32_t image_used[MUSIC_IMAGE_CACHE_SLOTS];
     uint32_t image_clock;
     uint32_t play_generation;
+    uint32_t output_generation;
     uint32_t login_session;
     uint32_t lyric_request_id;
     uint16_t play_skip_count;
@@ -269,6 +273,10 @@ esp_err_t music_stream_init(uint32_t priority);
 esp_err_t music_stream_deinit(void);
 esp_err_t music_stream_play(const char *url, uint32_t duration_ms,
                             uint32_t generation);
+/* Update the route under the service lock. A true result requires releasing
+ * the paused audio lease after dropping that lock. */
+bool music_stream_set_output(const struct audio_service_output *output, uint32_t hold_generation);
+void music_stream_release_paused_audio(void);
 esp_err_t music_stream_pause(bool pause);
 esp_err_t music_stream_stop(void);
 bool music_stream_is_playing(void);

@@ -436,6 +436,17 @@ esp_err_t music_service_play_playlist_snapshot(
 /** @brief Toggle pause/resume of the current queue. */
 esp_err_t music_service_play_pause(void);
 
+/** @brief Request an explicit playback state for the current queue item. */
+esp_err_t music_service_set_paused(bool paused);
+
+struct audio_service_output;
+
+/**
+ * @brief Select a music-only external playback endpoint for the lifetime of its connection.
+ * @param output Static endpoint, or NULL on loss. Loss pauses the current track.
+ */
+void music_service_set_output(const struct audio_service_output *output);
+
 /** @brief Skip to the next/previous queue entry. */
 esp_err_t music_service_next(void);
 esp_err_t music_service_prev(void);

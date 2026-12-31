@@ -42,6 +42,8 @@ typedef struct audio_service_context
     bool io_admitted;
     bool drain_waiting;
     bool stop_required;
+    const audio_service_output_t *output;
+    audio_service_config_t output_config;
     audio_service_lease_t lease;
     audio_service_session_kind_t session_kind;
     uint32_t lease_generation;
@@ -151,6 +153,10 @@ static esp_err_t _acquire_io_lease(audio_service_lease_t lease, bool read,
     }
     audio_service_io_op_t operation = read ? s_audio_service.ops.read :
                                       s_audio_service.ops.write;
+    if (s_audio_service.output)
+    {
+        operation = s_audio_service.output->write;
+    }
     if (!s_audio_service.initialized || !_lease_valid_locked(&lease) ||
             !s_audio_service.io_admitted ||
             s_audio_service.state != AUDIO_SERVICE_STATE_RUNNING ||
@@ -180,6 +186,34 @@ static void _release_io_lease(void)
         (void)xSemaphoreGive(s_audio_service.drained);
     }
     _unlock_service();
+}
+
+static void _apply_gain_locked(void)
+{
+    if (s_audio_service.output)
+    {
+        s_audio_service.output->set_gain(s_audio_service.ops.get_volume(), s_audio_service.ops.get_mute());
+    }
+}
+
+static esp_err_t _start_locked(void)
+{
+    if (!s_audio_service.output)
+    {
+        return s_audio_service.ops.start();
+    }
+    _apply_gain_locked();
+    return s_audio_service.output->start(&s_audio_service.output_config);
+}
+
+static esp_err_t _stop_locked(void)
+{
+    if (!s_audio_service.output)
+    {
+        return s_audio_service.ops.stop();
+    }
+    s_audio_service.output->stop();
+    return ESP_OK;
 }
 
 static esp_err_t _quiesce(audio_quiesce_mode_t mode,
@@ -258,7 +292,7 @@ static esp_err_t _quiesce(audio_quiesce_mode_t mode,
             goto exit;
         }
     }
-    result = s_audio_service.ops.stop();
+    result = _stop_locked();
     if (result != ESP_OK && mode == AUDIO_QUIESCE_DEINIT && !_ops_available_locked())
     {
         result = ESP_OK;
@@ -273,6 +307,7 @@ static esp_err_t _quiesce(audio_quiesce_mode_t mode,
 commit:
     if (mode != AUDIO_QUIESCE_SUSPEND)
     {
+        s_audio_service.output = NULL;
         s_audio_service.leased = false;
         memset(&s_audio_service.lease, 0, sizeof(s_audio_service.lease));
         s_audio_service.session_kind = AUDIO_SERVICE_SESSION_RECORD;
@@ -487,8 +522,8 @@ exit:
     return result;
 }
 
-esp_err_t audio_service_acquire(audio_service_session_kind_t kind,
-                                audio_service_lease_t *lease)
+static esp_err_t _acquire(audio_service_session_kind_t kind, const audio_service_output_t *output,
+                          const audio_service_config_t *config, audio_service_lease_t *lease)
 {
     if (lease == NULL ||
             (unsigned)kind > (unsigned)AUDIO_SERVICE_SESSION_MAINTENANCE)
@@ -521,7 +556,12 @@ esp_err_t audio_service_acquire(audio_service_session_kind_t kind,
         }
         s_audio_service.state = AUDIO_SERVICE_STATE_READY;
     }
-    result = s_audio_service.ops.start();
+    if (output)
+    {
+        s_audio_service.output = output;
+        s_audio_service.output_config = *config;
+    }
+    result = _start_locked();
     if (result == ESP_OK)
     {
         uint32_t generation = ++s_audio_service.lease_generation;
@@ -539,7 +579,8 @@ esp_err_t audio_service_acquire(audio_service_session_kind_t kind,
     }
     else
     {
-        const esp_err_t cleanup = s_audio_service.ops.stop();
+        const esp_err_t cleanup = _stop_locked();
+        s_audio_service.output = NULL;
         s_audio_service.state = cleanup == ESP_OK ? AUDIO_SERVICE_STATE_READY :
                                 AUDIO_SERVICE_STATE_ERROR;
         s_audio_service.io_admitted = false;
@@ -548,6 +589,21 @@ esp_err_t audio_service_acquire(audio_service_session_kind_t kind,
 exit:
     _unlock_service();
     return result;
+}
+
+esp_err_t audio_service_acquire(audio_service_session_kind_t kind, audio_service_lease_t *lease)
+{
+    return _acquire(kind, NULL, NULL, lease);
+}
+
+esp_err_t audio_service_acquire_output(const audio_service_output_t *output,
+                                       const audio_service_config_t *config, audio_service_lease_t *lease)
+{
+    if (!output || !config || !output->start || !output->stop || !output->write || !output->set_gain)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return _acquire(AUDIO_SERVICE_SESSION_PLAYBACK, output, config, lease);
 }
 
 esp_err_t audio_service_release(audio_service_lease_t lease)
@@ -605,7 +661,15 @@ esp_err_t audio_service_resume(uint32_t timeout_ms)
         result = ESP_ERR_INVALID_STATE;
         goto exit;
     }
-    result = s_audio_service.ops.start();
+    result = _start_locked();
+    if (result != ESP_OK && s_audio_service.output)
+    {
+        /* A failed resume may have allocated an encoder or its buffers.
+         * Keep the suspended lease so its owner can retry or release it. */
+        s_audio_service.output->stop();
+        s_audio_service.state = AUDIO_SERVICE_STATE_READY;
+        goto exit;
+    }
     s_audio_service.state = result == ESP_OK ? AUDIO_SERVICE_STATE_RUNNING :
                             AUDIO_SERVICE_STATE_ERROR;
     s_audio_service.io_admitted = result == ESP_OK;
@@ -694,6 +758,16 @@ exit:
     return result;
 }
 
+static esp_err_t _sync_gain(esp_err_t result)
+{
+    if (result == ESP_OK && _lock_service() == ESP_OK)
+    {
+        _apply_gain_locked();
+        _unlock_service();
+    }
+    return result;
+}
+
 esp_err_t audio_service_set_volume(uint8_t percent)
 {
     if (percent > 100U)
@@ -714,8 +788,7 @@ esp_err_t audio_service_set_volume(uint8_t percent)
      * stream I/O admission uses the same mutex on the audio worker. */
     const bsp_audio_ops_t ops = s_audio_service.ops;
     _unlock_service();
-    result = ops.set_volume(percent);
-    return result;
+    return _sync_gain(ops.set_volume(percent));
 }
 
 /* The commit cannot run on the caller's task: the LVGL worker, which settles
@@ -836,7 +909,7 @@ esp_err_t audio_service_set_mute(bool muted)
     }
     const bsp_audio_ops_t ops = s_audio_service.ops;
     _unlock_service();
-    return ops.set_mute(muted);
+    return _sync_gain(ops.set_mute(muted));
 }
 
 esp_err_t audio_service_get_mute(bool *muted)

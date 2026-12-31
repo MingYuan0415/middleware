@@ -27,10 +27,13 @@ MicroTech 的 QQ 音乐账号、曲库、封面、歌词与流媒体播放服务
   下载。
 - 播放：`music_service_play_playlist()`、
   `music_service_play_playlist_snapshot()`（复用调用方已持有的歌单快照）、
-  `play_pause()`、`next()`、`prev()`、`set_mode()`、`stop()` 与
+  `play_pause()`、`music_service_set_paused(bool)`（显式暂停与恢复）、`next()`、
+  `prev()`、`set_mode()`、`stop()` 与
   `music_service_get_player_status()`。歌曲没有可用播放 URL 时，服务会尝试
   下一条队列项（单曲循环也会前进），最多尝试整个队列；全部不可用时报告
   `NO_PERMISSION`。`seek()` 为保留接口，返回 `ESP_ERR_NOT_SUPPORTED`。
+  `music_service_set_output()` 借用静态外部 PLAYBACK 端点，连接期间有效。
+  默认输出使用 BSP。输出断开时暂停播放，重新连接后也需手动恢复。
 - 队列：`music_service_queue_acquire()` / `release()` 暴露当前播放位置附近
   有界物化窗口；快照携带来源歌单引用、逻辑 `total`、窗口 `offset` 与窗口
   `count`。`music_service_queue_view_acquire()` 按页物化完整逻辑队列视图；
@@ -123,6 +126,10 @@ HTTP 206 响应。无法确认资源一致或重试耗尽时，保留当前曲�
 `esp_audio_simple_dec` 的解码结果按采样率、声道数和位深映射到 BSP 支持的格式。
 若 BSP 缺少对应采样率的 24 位时钟配置，写入前将 PCM 原地转换为 16 位。
 `audio_service_write_leased()` 短写时继续写入剩余 PCM，连续无进展时报告播放错误。
+在已连接的外部输出路由上，`music_service_set_output()` 可在 PCM 边界将同一曲目切换到
+外部 PLAYBACK 端点，同时保留解码器、Wi-Fi 或手机预取以及尚未写完的 PCM。两条路径共用
+独占租约、音量与静音策略。曲目自然结束时，工作任务最多等待一秒，让外部输出
+播放完缓存的 PCM。暂停、停止或切换输出会中断等待。
 
 暂停会释放独占音频租约并恢复默认音频配置，保留解码器、待处理的压缩输入和
 尚未写完的 PCM。恢复时按原格式重新申请音频租约。预取和解码任务均不调用 LVGL。
@@ -137,7 +144,8 @@ HTTP 206 响应。无法确认资源一致或重试耗尽时，保留当前曲�
 ## 测试边界
 
 QQ 登录协议解析、凭证语法校验、引用计数快照分配器、流环形缓冲、HTTP range 续传头校验、队列删除状态转移以及队列窗口/分页/移除映射已有独立 host 测试。测试也覆盖凭证写入期间取消、NVS 任务
-创建失败与回收、带签名的 FLAC 地址和 PCM 原地转换。队列视图测试还覆盖跨页过滤、返回数量不足、
+创建失败与回收、带签名的 FLAC 地址和 PCM 原地转换。命令与路由测试位于
+`music_play_request_test.c`，物理路由需要硬件验证。队列视图测试还覆盖跨页过滤、返回数量不足、
 请求失败和请求次数上限。模拟器覆盖登录、会话过期、迟到页面清理，
 以及待验证和保存失败两类 UI 状态。网络、TLS、NVS、真实服务端验证响应与播放
 仍需真实账号或板端验证。Wi-Fi、I2S/DMA、ES8311 与电池行为不在 host 测试范围

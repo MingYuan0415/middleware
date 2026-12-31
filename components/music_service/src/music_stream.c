@@ -48,6 +48,7 @@ typedef struct music_stream_runtime
     music_stream_status_t status;
     audio_service_config_t default_audio;
     audio_service_lease_t lease;
+    _Atomic(const audio_service_output_t *) active_output;
     bool lease_held;
     atomic_bool pause;
     atomic_bool audio_released;
@@ -58,6 +59,10 @@ typedef struct music_stream_runtime
     atomic_int public_state;
 } music_stream_runtime_t;
 
+/* Routing may change before the first track lazily creates the decoder. */
+static _Atomic(const audio_service_output_t *) s_output;
+static atomic_uint s_hold_generation;
+static atomic_bool s_output_changed;
 static music_stream_runtime_t s_stream;
 
 static void _stream_set_status(music_playback_state_t state,
@@ -99,6 +104,8 @@ static esp_err_t _stream_open_audio(uint32_t sample_rate, uint8_t bits,
     {
         return ESP_ERR_INVALID_STATE;
     }
+    atomic_store(&s_output_changed, false);
+    const audio_service_output_t *output = atomic_load(&s_output);
     if (atomic_load_explicit(&s_stream.pause, memory_order_acquire))
     {
         (void)xSemaphoreGive(s_stream.audio_lock);
@@ -111,19 +118,28 @@ static esp_err_t _stream_open_audio(uint32_t sample_rate, uint8_t bits,
         .channels = channels,
         .mclk_multiple = bits == 24U ? 384U : 256U,
     };
-    esp_err_t result = audio_service_configure(&config);
-    if (result == ESP_OK)
+    esp_err_t result;
+    if (output)
     {
-        result = audio_service_acquire(AUDIO_SERVICE_SESSION_PLAYBACK, &s_stream.lease);
+        result = audio_service_acquire_output(output, &config, &s_stream.lease);
+    }
+    else
+    {
+        result = audio_service_configure(&config);
         if (result == ESP_OK)
         {
-            s_stream.lease_held = true;
-            atomic_store(&s_stream.audio_released, false);
+            result = audio_service_acquire(AUDIO_SERVICE_SESSION_PLAYBACK, &s_stream.lease);
+            if (result != ESP_OK)
+            {
+                (void)audio_service_configure(&s_stream.default_audio);
+            }
         }
-        else
-        {
-            (void)audio_service_configure(&s_stream.default_audio);
-        }
+    }
+    if (result == ESP_OK)
+    {
+        s_stream.active_output = output;
+        s_stream.lease_held = true;
+        atomic_store(&s_stream.audio_released, false);
     }
     (void)xSemaphoreGive(s_stream.audio_lock);
     return result;
@@ -145,17 +161,34 @@ static esp_err_t _stream_close_audio_locked(void)
             return result;
         }
         s_stream.lease_held = false;
+        if (!s_stream.active_output)
+        {
+            (void)audio_service_configure(&s_stream.default_audio);
+        }
+        s_stream.active_output = NULL;
     }
-    (void)audio_service_configure(&s_stream.default_audio);
     return ESP_OK;
 }
 
-static esp_err_t _stream_close_audio(void)
+static esp_err_t _stream_close_audio(bool drain)
 {
     if (s_stream.audio_lock == NULL ||
             xSemaphoreTake(s_stream.audio_lock, portMAX_DELAY) != pdTRUE)
     {
         return ESP_ERR_INVALID_STATE;
+    }
+    /* A successful write transfers ownership to the output ring. At EOF
+     * let the sink consume the tail. Pause and cancellation still cut in. */
+    const audio_service_output_t *output = atomic_load(&s_stream.active_output);
+    if (drain && output && output->buffered)
+    {
+        const TickType_t start = xTaskGetTickCount();
+        while (!atomic_load(&s_stream.io.stop) && !atomic_load(&s_stream.pause) &&
+                !atomic_load(&s_output_changed) && output->buffered() &&
+                xTaskGetTickCount() - start < pdMS_TO_TICKS(1000))
+        {
+            vTaskDelay(1);
+        }
     }
     const esp_err_t result = _stream_close_audio_locked();
     (void)xSemaphoreGive(s_stream.audio_lock);
@@ -165,7 +198,7 @@ static esp_err_t _stream_close_audio(void)
 /* User pause must not keep the exclusive audio lease: another application
  * may open the codec while the music stream is paused. The stream task
  * reopens it with the saved PCM format on resume. */
-static esp_err_t _stream_pause_audio(void)
+static esp_err_t _stream_pause_audio(bool only_if_paused)
 {
     if (s_stream.audio_lock == NULL ||
             xSemaphoreTake(s_stream.audio_lock, portMAX_DELAY) != pdTRUE)
@@ -173,7 +206,7 @@ static esp_err_t _stream_pause_audio(void)
         return ESP_ERR_INVALID_STATE;
     }
     esp_err_t result = ESP_OK;
-    if (s_stream.lease_held)
+    if (s_stream.lease_held && (!only_if_paused || atomic_load(&s_stream.pause)))
     {
         result = _stream_close_audio_locked();
         if (result == ESP_OK)
@@ -222,15 +255,20 @@ static void _stream_play_url(const char *url, uint32_t duration_ms,
     uint8_t source_bits = 16U;
     bool convert_24_to_16 = false;
 
-    _stream_set_status(MUSIC_PLAYBACK_BUFFERING,
-                       MUSIC_SERVICE_FAILURE_NONE);
-    if (s_stream.io.lock != NULL &&
-            xSemaphoreTake(s_stream.io.lock, portMAX_DELAY) == pdTRUE)
+    xSemaphoreTake(s_stream.io.lock, portMAX_DELAY);
+    const bool held = generation && generation == atomic_load(&s_hold_generation);
+    atomic_store(&s_stream.pause, held);
+    s_stream.status = (music_stream_status_t)
     {
-        s_stream.status.duration_ms = duration_ms;
-        s_stream.status.position_ms = 0U;
-        s_stream.status.generation = generation;
-        (void)xSemaphoreGive(s_stream.io.lock);
+        .state = held ? MUSIC_PLAYBACK_PAUSED : MUSIC_PLAYBACK_BUFFERING,
+        .duration_ms = duration_ms,
+        .generation = generation,
+    };
+    atomic_store(&s_stream.public_state, s_stream.status.state);
+    xSemaphoreGive(s_stream.io.lock);
+    if (!_stream_wait_for_resume())
+    {
+        goto cleanup;
     }
     failure_reason = music_stream_source_open(&source, url, duration_ms);
     if (atomic_load(&s_stream.io.stop))
@@ -387,11 +425,19 @@ static void _stream_play_url(const char *url, uint32_t duration_ms,
             {
                 size_t offset = 0U;
                 size_t write_size = output.decoded_size;
-                bool prepared = false;
+                bool converted = false;
                 uint32_t write_retries = 0U;
                 esp_err_t write_result = ESP_OK;
                 while (offset < write_size && _stream_wait_for_resume())
                 {
+                    /* Reopen on the next unwritten PCM frame, preserving the
+                     * decoder, source and byte offset across a route change. */
+                    if (audio_ready && !atomic_load(&s_stream.audio_released) &&
+                            atomic_load(&s_output_changed) && _stream_pause_audio(false) != ESP_OK)
+                    {
+                        write_result = ESP_FAIL;
+                        break;
+                    }
                     if (!audio_ready || atomic_load(&s_stream.audio_released))
                     {
                         if (!audio_ready)
@@ -406,14 +452,14 @@ static void _stream_play_url(const char *url, uint32_t duration_ms,
                         }
                         const uint8_t bits = convert_24_to_16 ? 16U : source_bits;
                         esp_err_t result = _stream_open_audio(sample_rate, bits, channels);
-                        if (!audio_ready && result != ESP_OK && source_bits == 24U)
+                        if (result != ESP_OK && bits == 24U && !atomic_load(&s_stream.pause))
                         {
                             result = _stream_open_audio(sample_rate, 16U, channels);
                             convert_24_to_16 = result == ESP_OK;
                         }
                         if (result != ESP_OK)
                         {
-                            if (atomic_load(&s_stream.pause))
+                            if (atomic_load(&s_stream.pause) || atomic_load(&s_output_changed))
                             {
                                 continue;
                             }
@@ -427,18 +473,21 @@ static void _stream_play_url(const char *url, uint32_t duration_ms,
                         audio_ready = true;
                         _stream_set_status(MUSIC_PLAYBACK_PLAYING, MUSIC_SERVICE_FAILURE_NONE);
                     }
-                    if (!prepared && convert_24_to_16)
+                    if (convert_24_to_16 && !converted)
                     {
+                        /* A route change may require 16-bit output partway
+                         * through a decoded block. Preserve the sample cursor. */
                         write_size = _music_stream_pcm24_to_pcm16(output.buffer, write_size);
-                        if (!write_size)
+                        if (!write_size || offset % 3U)
                         {
                             failure_reason = MUSIC_SERVICE_FAILURE_DECODE;
                             failed = true;
                             fatal = true;
                             break;
                         }
+                        offset = offset / 3U * 2U;
+                        converted = true;
                     }
-                    prepared = true;
 #if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
                     const int64_t now = esp_timer_get_time();
                     if (!first_pcm)
@@ -450,15 +499,20 @@ static void _stream_play_url(const char *url, uint32_t duration_ms,
                         max_gap_us = now - last_pcm;
                     }
 #endif
+                    if (atomic_load(&s_stream.pause) || atomic_load(&s_output_changed))
+                    {
+                        continue;
+                    }
                     size_t written = 0;
+                    const bool external = atomic_load(&s_stream.active_output) != NULL;
                     write_result = audio_service_write_leased(s_stream.lease, output.buffer + offset,
-                        write_size - offset, &written, 1000U);
+                        write_size - offset, &written, external ? 50U : 1000U);
 #if CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS
                     last_pcm = esp_timer_get_time();
 #endif
                     offset += written;
-                    if (write_result == ESP_ERR_INVALID_STATE &&
-                            (atomic_load(&s_stream.pause) || atomic_load(&s_stream.audio_released)))
+                    if (atomic_load(&s_stream.pause) || atomic_load(&s_output_changed) ||
+                            (write_result == ESP_ERR_INVALID_STATE && atomic_load(&s_stream.audio_released)))
                     {
                         write_result = ESP_OK;
                         continue;
@@ -471,7 +525,7 @@ static void _stream_play_url(const char *url, uint32_t duration_ms,
                     {
                         write_retries = 0U;
                     }
-                    else if (++write_retries > 2U)
+                    else if (++write_retries >= (external ? 60U : 3U))
                     {
                         write_result = ESP_ERR_TIMEOUT;
                         break;
@@ -546,7 +600,7 @@ static void _stream_play_url(const char *url, uint32_t duration_ms,
 cleanup:
     if (audio_ready)
     {
-        if (_stream_close_audio() != ESP_OK)
+        if (_stream_close_audio(!failed) != ESP_OK)
         {
             failed = true;
             failure_reason = MUSIC_SERVICE_FAILURE_AUDIO_BUSY;
@@ -688,7 +742,6 @@ static void _stream_task(void *argument)
         }
 #endif
         atomic_store_explicit(&s_stream.io.stop, false, memory_order_release);
-        atomic_store_explicit(&s_stream.pause, false, memory_order_release);
         if (atomic_load(&s_stream.shutdown))
         {
             break;
@@ -785,7 +838,7 @@ esp_err_t music_stream_init(uint32_t priority)
     {
         memset(&s_stream.default_audio, 0, sizeof(s_stream.default_audio));
     }
-    /* Leave core 0 to NimBLE, the relay and HTTPS prefetch on dual-core boards. */
+    /* Leave core 0 to Bluetooth, the relay and HTTPS prefetch on dual-core boards. */
     if (xTaskCreatePinnedToCoreWithCaps(_stream_task, "music_stream",
                                         CONFIG_MUSIC_SERVICE_AUDIO_TASK_STACK_SIZE,
                                         NULL, priority, &s_stream.task, CONFIG_FREERTOS_NUMBER_OF_CORES - 1,
@@ -807,8 +860,10 @@ esp_err_t music_stream_init(uint32_t priority)
 
 esp_err_t music_stream_deinit(void)
 {
+    atomic_store(&s_hold_generation, 0);
     if (!s_stream.initialized)
     {
+        atomic_store(&s_output, NULL);
         return ESP_OK;
     }
     atomic_store_explicit(&s_stream.shutdown, true, memory_order_release);
@@ -853,7 +908,7 @@ esp_err_t music_stream_deinit(void)
     }
     if (s_stream.audio_lock != NULL)
     {
-        result = _stream_close_audio();
+        result = _stream_close_audio(false);
         if (result != ESP_OK)
         {
             LOG_E("audio lease release failed during deinit: %s",
@@ -885,6 +940,7 @@ esp_err_t music_stream_deinit(void)
     }
     _stream_unregister_decoders();
     memset(&s_stream, 0, sizeof(s_stream));
+    atomic_store(&s_output, NULL);
     return result;
 }
 
@@ -912,38 +968,60 @@ esp_err_t music_stream_play(const char *url, uint32_t duration_ms,
     return ESP_OK;
 }
 
+static void _stream_control(uint32_t hold_generation)
+{
+    xSemaphoreTake(s_stream.io.lock, portMAX_DELAY);
+    atomic_store(&s_hold_generation, hold_generation);
+    atomic_store(&s_stream.pause, hold_generation != 0);
+    /* Keep EOF visible to the player if the route disappears after drain. */
+    if (s_stream.status.state != MUSIC_PLAYBACK_IDLE)
+    {
+        s_stream.status.state = hold_generation ? MUSIC_PLAYBACK_PAUSED : MUSIC_PLAYBACK_BUFFERING;
+        s_stream.status.failure = MUSIC_SERVICE_FAILURE_NONE;
+        atomic_store(&s_stream.public_state, s_stream.status.state);
+    }
+    xSemaphoreGive(s_stream.io.lock);
+    xEventGroupSetBits(s_stream.io.events, MUSIC_STREAM_EVENT_STATE_CHANGED);
+}
+
+bool music_stream_set_output(const audio_service_output_t *output, uint32_t hold_generation)
+{
+    if (hold_generation)
+    {
+        /* Loss can precede URL resolution and even the first decoder task. */
+        if (s_stream.initialized)
+        {
+            _stream_control(hold_generation);
+        }
+        else
+        {
+            atomic_store(&s_hold_generation, hold_generation);
+        }
+    }
+    atomic_store(&s_output, output);
+    atomic_store(&s_output_changed, true);
+    return hold_generation && s_stream.initialized;
+}
+
 esp_err_t music_stream_pause(bool pause)
 {
     if (!s_stream.initialized)
     {
         return ESP_ERR_INVALID_STATE;
     }
-    if (pause)
-    {
-        atomic_store_explicit(&s_stream.pause, true, memory_order_release);
-        _stream_set_status(MUSIC_PLAYBACK_PAUSED, MUSIC_SERVICE_FAILURE_NONE);
-        if (s_stream.io.events != NULL)
-        {
-            (void)xEventGroupSetBits(s_stream.io.events,
-                                     MUSIC_STREAM_EVENT_STATE_CHANGED);
-        }
-        const esp_err_t result = _stream_pause_audio();
-        if (result != ESP_OK)
-        {
-            LOG_W("audio pause release failed: %s",
-                  esp_err_to_name(result));
-        }
-        return result;
-    }
-
-    atomic_store_explicit(&s_stream.pause, false, memory_order_release);
-    _stream_set_status(MUSIC_PLAYBACK_BUFFERING, MUSIC_SERVICE_FAILURE_NONE);
-    if (s_stream.io.events != NULL)
-    {
-        (void)xEventGroupSetBits(s_stream.io.events,
-                                 MUSIC_STREAM_EVENT_STATE_CHANGED);
-    }
+    _stream_control(pause ? atomic_load(&s_stream.play_generation) : 0);
     return ESP_OK;
+}
+
+void music_stream_release_paused_audio(void)
+{
+    /* Control already closed admission. A newer resume can overtake this
+     * drain, so recheck the request under the audio lock. */
+    const esp_err_t result = _stream_pause_audio(true);
+    if (result != ESP_OK)
+    {
+        LOG_W("audio pause release failed: %s", esp_err_to_name(result));
+    }
 }
 
 esp_err_t music_stream_stop(void)

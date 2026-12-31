@@ -2,9 +2,10 @@
 
 # audio_service
 
-Singleton service providing full-duplex PCM playback and capture on top of the
-board-level BSP audio device. It manages the exclusive lease, lifecycle, volume,
-mute, and the NS4150B power-amplifier enable.
+This service owns the exclusive PCM lease, lifecycle, system volume, mute and
+NS4150B amplifier controls. The BSP supports playback and capture. Playback
+can also target an external output supplied by the caller. The consumer
+contract lives in [Audio session leases](../../../../doc/audio-session-lease.md).
 
 ## Public API
 
@@ -20,20 +21,25 @@ Public header `include/audio_service.h`:
   reservation conflict returns `ESP_ERR_INVALID_STATE`; it neither queues nor
   preempts. Release accepts only the current token/generation, a mismatch does
   not stop DMA, and a failure retains the lease for a same-generation retry.
-  Kinds are RECORD (read/write), PLAYBACK (write-only), and MAINTENANCE
-  (read/write, the maintenance path).
+  Kinds are RECORD (read/write), PLAYBACK (write-only, BSP or external output),
+  and MAINTENANCE (read/write, the maintenance path).
+- `audio_service_acquire_output()` reserves an external output for write-only
+  PLAYBACK. Keep the descriptor alive through release. Start, stop and gain run
+  under the service lock. The gain callback receives system volume and mute,
+  runs without blocking and must avoid reentry. The same exclusive lease and
+  suspend/resume rules apply to both outputs. The lease owner may poll an
+  optional nonblocking `buffered()` callback to drain queued audio before
+  releasing the output.
 - `audio_service_configure()`: set the PCM format while READY and without a
   lease.
 - `audio_service_suspend()` / `audio_service_resume()`: quiet the stream within
   a bounded wait before system sleep; the lease is retained across suspend and
   the stream restarts on demand at resume; `resume_required` indicates whether
   it was running before.
-- `audio_service_write_leased()` / `audio_service_read_leased()`: validate the
-  lease, state, admission, and permission and register the in-flight I/O in the
-  same critical section, then call the BSP outside the lock; when the service
-  rejects, a non-empty transferred output is zeroed. A BSP error may still
-  report partial progress, so the caller must handle the already-transferred
-  tail position.
+- `audio_service_write_leased()` and `audio_service_read_leased()` check the
+  lease, state, admission and permissions as they register in-flight I/O.
+  They call the backend outside the lock. A rejected request reports zero
+  bytes transferred. On a backend error, resume at the reported byte offset.
 - `audio_service_set_volume()` / `get_volume()`, `set_mute()` / `get_mute()`,
   `set_pa()` / `get_pa()`: system-level volume, mute, and power-amplifier
   control, which do not participate in the lease.
@@ -105,13 +111,10 @@ Public header `include/audio_service.h`:
   must not preempt a background consumer or overwrite an old handle. System
   volume/mute/PA requests are not reset by release.
 
-The full consumer and error-recovery contract is in
-[`doc/audio-session-lease.md`](../../../../doc/audio-session-lease.md).
-
 ## Test Boundary
 
-- `tests/host` exists; it uses host BSP/audio device fakes to cover the
-  lifecycle, lease exclusion, stale handles, I/O admission, and the
-  suspend/resume handshake.
+- `tests/host/test_audio_service.c` exercises lease exclusion, stale handles,
+  I/O admission, suspend/resume, recovery from start failure and gain delivery
+  with BSP and external playback fakes.
 - The host does not cover on-device I2S/DMA timing, codec and power-amplifier
   electrical behavior, hardware clocks, or power consumption.

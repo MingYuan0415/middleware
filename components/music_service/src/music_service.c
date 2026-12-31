@@ -37,7 +37,7 @@ static atomic_bool s_api_exited;
 static atomic_bool s_login_exited;
 
 static esp_err_t _music_service_queue_play_internal(uint16_t index,
-        uint32_t skip_generation);
+        uint32_t expected_generation, uint16_t skip_count);
 static bool _music_service_skip_unavailable(uint32_t play_generation);
 static uint32_t _music_service_next_play_generation_locked(void);
 static void _music_service_request_session_check(void);
@@ -901,8 +901,13 @@ static void _music_log_api_stack(const char *phase)
 
 static esp_err_t _music_service_ensure_stream(void)
 {
-    const esp_err_t result = music_stream_init(
-                                 s_music.config.audio_task_priority);
+    /* A first track and an output change can arrive on different workers. */
+    if (music_service_lock() != ESP_OK)
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const esp_err_t result = music_stream_init(s_music.config.audio_task_priority);
+    music_service_unlock();
     return result == ESP_ERR_INVALID_STATE ? ESP_OK : result;
 }
 
@@ -1125,7 +1130,10 @@ static void _music_service_set_queue_player(const music_song_t *song,
         music_service_unlock();
         return;
     }
-    s_music.player.state = MUSIC_PLAYBACK_BUFFERING;
+    if (s_music.player.state != MUSIC_PLAYBACK_PAUSED)
+    {
+        s_music.player.state = MUSIC_PLAYBACK_BUFFERING;
+    }
     s_music.player.failure = MUSIC_SERVICE_FAILURE_NONE;
     s_music.status.failure = MUSIC_SERVICE_FAILURE_NONE;
     (void)snprintf(s_music.player.title, sizeof(s_music.player.title), "%s",
@@ -1259,11 +1267,6 @@ static esp_err_t _music_service_start_queue_index(
         s_music.player.quality = actual_quality;
         stream_result = music_stream_play(url, song->duration_ms,
                                           play_generation);
-        if (stream_result == ESP_OK)
-        {
-            atomic_store_explicit(&s_playing, true,
-                                  memory_order_release);
-        }
         music_service_unlock();
     }
     if (stream_result != ESP_OK)
@@ -1320,7 +1323,7 @@ static bool _music_service_skip_unavailable(uint32_t play_generation)
     {
         return false;
     }
-    return _music_service_queue_play_internal(next, play_generation) == ESP_OK;
+    return _music_service_queue_play_internal(next, play_generation, skipped + 1U) == ESP_OK;
 }
 
 static void _music_service_replace_queue_if_current(
@@ -1788,6 +1791,55 @@ static esp_err_t _music_service_ensure_login_worker(void)
     }
     music_service_unlock();
     return created == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
+static void _music_service_apply_transport(const music_api_command_t *command)
+{
+    if (music_service_lock() != ESP_OK)
+    {
+        return;
+    }
+    if (!s_music.play_valid || s_music.player.play_generation != command->token ||
+            s_music.output_generation != command->output_generation)
+    {
+        music_service_unlock();
+        return;
+    }
+    music_playback_state_t state = s_music.player.state;
+    music_stream_status_t stream;
+    bool paused_at_end = false;
+    if (music_stream_get_status(&stream) == ESP_OK && stream.generation == command->token)
+    {
+        /* The decoder may have released its last buffer while a disconnect
+         * was pausing the player. Only an explicit resume can advance it. */
+        paused_at_end = state == MUSIC_PLAYBACK_PAUSED && stream.state == MUSIC_PLAYBACK_IDLE;
+        if (!paused_at_end)
+        {
+            state = stream.state;
+        }
+    }
+    const bool playing = state == MUSIC_PLAYBACK_PLAYING || state == MUSIC_PLAYBACK_BUFFERING;
+    const bool pause = command->type == MUSIC_API_CMD_TOGGLE ? playing : command->type == MUSIC_API_CMD_PAUSE;
+    if ((pause ? !playing : state != MUSIC_PLAYBACK_PAUSED) ||
+            (!paused_at_end && music_stream_pause(pause) != ESP_OK))
+    {
+        music_service_unlock();
+        return;
+    }
+    atomic_store(&s_playing, !pause);
+    s_music.player.state = pause ? MUSIC_PLAYBACK_PAUSED : MUSIC_PLAYBACK_BUFFERING;
+    s_music.player.failure = MUSIC_SERVICE_FAILURE_NONE;
+    music_service_unlock();
+    if (paused_at_end)
+    {
+        music_service_stream_finished(command->token);
+        return;
+    }
+    if (pause)
+    {
+        music_stream_release_paused_audio();
+    }
+    music_service_publish(MUSIC_SERVICE_MSG_SUB_TYPE_PLAYER, 0U);
 }
 
 static void _api_task(void *argument)
@@ -2617,54 +2669,11 @@ static void _api_task(void *argument)
             }
             break;
         }
+        case MUSIC_API_CMD_TOGGLE:
+        case MUSIC_API_CMD_RESUME:
         case MUSIC_API_CMD_PAUSE:
         {
-            if (command->token != 0U)
-            {
-                music_service_lock();
-                const bool current = s_music.play_valid &&
-                                     s_music.player.play_generation ==
-                                     command->token;
-                music_service_unlock();
-                if (!current)
-                {
-                    break;
-                }
-            }
-            music_stream_status_t stream_status;
-            if (music_stream_get_status(&stream_status) == ESP_OK)
-            {
-                if (stream_status.state == MUSIC_PLAYBACK_PLAYING)
-                {
-                    if (music_stream_pause(true) == ESP_OK)
-                    {
-                        atomic_store_explicit(&s_playing, false,
-                                              memory_order_release);
-                        music_service_lock();
-                        s_music.player.state = MUSIC_PLAYBACK_PAUSED;
-                        s_music.player.failure =
-                            MUSIC_SERVICE_FAILURE_NONE;
-                        music_service_unlock();
-                        music_service_publish(
-                            MUSIC_SERVICE_MSG_SUB_TYPE_PLAYER, 0U);
-                    }
-                }
-                else if (stream_status.state == MUSIC_PLAYBACK_PAUSED)
-                {
-                    if (music_stream_pause(false) == ESP_OK)
-                    {
-                        atomic_store_explicit(&s_playing, true,
-                                              memory_order_release);
-                        music_service_lock();
-                        s_music.player.state = MUSIC_PLAYBACK_BUFFERING;
-                        s_music.player.failure =
-                            MUSIC_SERVICE_FAILURE_NONE;
-                        music_service_unlock();
-                        music_service_publish(
-                            MUSIC_SERVICE_MSG_SUB_TYPE_PLAYER, 0U);
-                    }
-                }
-            }
+            _music_service_apply_transport(command);
             break;
         }
         default:
@@ -3668,7 +3677,7 @@ static uint32_t _music_service_next_play_generation_locked(void)
 }
 
 static esp_err_t _music_service_submit_play(music_api_command_t *command,
-        uint32_t skip_generation)
+        uint32_t expected_generation, uint16_t skip_count)
 {
     if (s_music.api_queue == NULL || music_service_lock() != ESP_OK)
     {
@@ -3676,8 +3685,9 @@ static esp_err_t _music_service_submit_play(music_api_command_t *command,
     }
     const bool from_queue = command->type == MUSIC_API_CMD_QUEUE_PLAY;
     if (s_music.credential_state != MUSIC_CREDENTIAL_VALIDATED ||
-            (skip_generation != 0U && (!s_music.play_valid ||
-                                       s_music.play_generation != skip_generation)))
+            (expected_generation != 0U && (!s_music.play_valid ||
+                                           s_music.player.state == MUSIC_PLAYBACK_PAUSED ||
+                                           s_music.play_generation != expected_generation)))
     {
         music_service_unlock();
         return ESP_ERR_INVALID_STATE;
@@ -3709,7 +3719,7 @@ static esp_err_t _music_service_submit_play(music_api_command_t *command,
         };
     }
     s_music.play_valid = from_queue;
-    s_music.play_skip_count = skip_generation != 0U ? s_music.play_skip_count + 1U : 0U;
+    s_music.play_skip_count = skip_count;
     s_music.player.play_generation = command->token;
     s_music.player.state = MUSIC_PLAYBACK_BUFFERING;
     s_music.player.failure = MUSIC_SERVICE_FAILURE_NONE;
@@ -3737,7 +3747,7 @@ esp_err_t music_service_play_playlist(const music_playlist_ref_t *ref,
         .playlist = *ref,
         .offset = start_index,
     };
-    return _music_service_submit_play(&command, 0U);
+    return _music_service_submit_play(&command, 0U, 0U);
 }
 
 esp_err_t music_service_play_playlist_snapshot(
@@ -3758,7 +3768,7 @@ esp_err_t music_service_play_playlist_snapshot(
     {
         return ESP_ERR_INVALID_ARG;
     }
-    const esp_err_t result = _music_service_submit_play(&command, 0U);
+    const esp_err_t result = _music_service_submit_play(&command, 0U, 0U);
     if (result != ESP_OK)
     {
         music_snapshot_release(command.playlist_snapshot);
@@ -3767,19 +3777,19 @@ esp_err_t music_service_play_playlist_snapshot(
 }
 
 static esp_err_t _music_service_queue_play_internal(uint16_t index,
-        uint32_t skip_generation)
+        uint32_t expected_generation, uint16_t skip_count)
 {
     music_api_command_t command =
     {
         .type = MUSIC_API_CMD_QUEUE_PLAY,
         .offset = index,
     };
-    return _music_service_submit_play(&command, skip_generation);
+    return _music_service_submit_play(&command, expected_generation, skip_count);
 }
 
 esp_err_t music_service_queue_play(uint16_t index)
 {
-    return _music_service_queue_play_internal(index, 0U);
+    return _music_service_queue_play_internal(index, 0U, 0U);
 }
 
 esp_err_t music_service_queue_remove(uint16_t index)
@@ -3811,7 +3821,7 @@ esp_err_t music_service_queue_remove(uint16_t index)
            pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
-esp_err_t music_service_play_pause(void)
+static esp_err_t _music_service_transport(music_api_cmd_type_t type)
 {
     if (s_music.api_queue == NULL)
     {
@@ -3827,20 +3837,60 @@ esp_err_t music_service_play_pause(void)
         music_service_unlock();
         return ESP_ERR_INVALID_STATE;
     }
-    const uint32_t credential_generation = s_music.credential_generation;
-    const uint32_t play_generation = s_music.player.play_generation;
-    music_service_unlock();
     const music_api_command_t command =
     {
-        .type = MUSIC_API_CMD_PAUSE,
-        .credential_generation = credential_generation,
-        .token = play_generation,
+        .type = type,
+        .credential_generation = s_music.credential_generation,
+        .token = s_music.player.play_generation,
+        .output_generation = s_music.output_generation,
     };
+    music_service_unlock();
     return xQueueSend(s_music.api_queue, &command, pdMS_TO_TICKS(100U)) ==
            pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
-esp_err_t music_service_next(void)
+esp_err_t music_service_play_pause(void)
+{
+    return _music_service_transport(MUSIC_API_CMD_TOGGLE);
+}
+
+esp_err_t music_service_set_paused(bool paused)
+{
+    return _music_service_transport(paused ? MUSIC_API_CMD_PAUSE : MUSIC_API_CMD_RESUME);
+}
+
+void music_service_set_output(const struct audio_service_output *output)
+{
+    if (music_service_lock() != ESP_OK)
+    {
+        return;
+    }
+    const bool pause = !output && (s_music.player.state == MUSIC_PLAYBACK_PLAYING ||
+                                   s_music.player.state == MUSIC_PLAYBACK_BUFFERING ||
+                                   atomic_load(&s_playing));
+    const bool release = music_stream_set_output(output, pause ? s_music.play_generation : 0);
+    if (!output)
+    {
+        /* A queued toggle from the departed sink must never resume the speaker. */
+        ++s_music.output_generation;
+    }
+    if (pause)
+    {
+        atomic_store(&s_playing, false);
+        s_music.player.state = MUSIC_PLAYBACK_PAUSED;
+    }
+    music_service_unlock();
+    if (release)
+    {
+        music_stream_release_paused_audio();
+    }
+    if (pause)
+    {
+        music_service_publish(MUSIC_SERVICE_MSG_SUB_TYPE_PLAYER, 0U);
+    }
+}
+
+static esp_err_t _music_service_next(uint32_t finished_generation)
 {
     if (music_service_lock() != ESP_OK)
     {
@@ -3878,7 +3928,12 @@ esp_err_t music_service_next(void)
         }
         target = 0U;
     }
-    return music_service_queue_play((uint16_t)target);
+    return _music_service_queue_play_internal((uint16_t)target, finished_generation, 0U);
+}
+
+esp_err_t music_service_next(void)
+{
+    return _music_service_next(0U);
 }
 
 esp_err_t music_service_prev(void)
@@ -3940,10 +3995,16 @@ esp_err_t music_service_set_mode(music_play_mode_t mode)
     return ESP_OK;
 }
 
-esp_err_t music_service_stop(void)
+static esp_err_t _music_service_stop(uint32_t finished_generation)
 {
     if (music_service_lock() != ESP_OK)
     {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (finished_generation && (s_music.play_generation != finished_generation ||
+                                !s_music.play_valid || s_music.player.state == MUSIC_PLAYBACK_PAUSED))
+    {
+        music_service_unlock();
         return ESP_ERR_INVALID_STATE;
     }
     (void)_music_service_next_play_generation_locked();
@@ -3990,6 +4051,11 @@ esp_err_t music_service_stop(void)
     return ESP_OK;
 }
 
+esp_err_t music_service_stop(void)
+{
+    return _music_service_stop(0U);
+}
+
 esp_err_t music_service_get_status(music_service_status_t *status)
 {
     if (status == NULL)
@@ -4023,7 +4089,10 @@ esp_err_t music_service_get_player_status(music_player_status_t *status)
     if (play_valid && music_stream_get_status(&stream_status) == ESP_OK &&
             stream_status.generation == play_generation)
     {
-        status->state = stream_status.state;
+        if (status->state != MUSIC_PLAYBACK_PAUSED || stream_status.state != MUSIC_PLAYBACK_IDLE)
+        {
+            status->state = stream_status.state;
+        }
         status->position_ms = stream_status.position_ms;
         status->duration_ms = stream_status.duration_ms != 0U ?
                               stream_status.duration_ms : status->duration_ms;
@@ -4092,20 +4161,11 @@ void music_service_stream_failed(music_service_failure_t failure,
 
 void music_service_stream_finished(uint32_t play_generation)
 {
-    if (music_service_lock() != ESP_OK)
+    /* The sink can disappear while computing the next index. Check the
+     * completed generation at the point each action commits. */
+    if (play_generation && _music_service_next(play_generation) != ESP_OK)
     {
-        return;
-    }
-    const bool valid = s_music.play_valid &&
-                       s_music.play_generation == play_generation;
-    music_service_unlock();
-    if (!valid)
-    {
-        return;
-    }
-    if (music_service_next() != ESP_OK)
-    {
-        (void)music_service_stop();
+        (void)_music_service_stop(play_generation);
     }
 }
 

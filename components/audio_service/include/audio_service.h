@@ -128,6 +128,31 @@ typedef struct audio_service_lease
 esp_err_t audio_service_acquire(audio_service_session_kind_t kind,
                                 audio_service_lease_t *lease);
 
+/** @brief External playback endpoint. The descriptor must outlive its lease.
+ * Start and stop run under the service lock. A failed start is followed by
+ * stop. Writes run outside that lock and drain before stop. A gain change
+ * must be nonblocking and must not reenter the service.
+ */
+typedef struct audio_service_output
+{
+    esp_err_t (*start)(const audio_service_config_t *config);
+    void (*stop)(void);
+    esp_err_t (*write)(void *data, size_t bytes, size_t *written, uint32_t timeout_ms);
+    void (*set_gain)(uint8_t percent, bool muted);
+    /** Optional nonblocking query for PCM still waiting for the external consumer. */
+    bool (*buffered)(void);
+} audio_service_output_t;
+
+/**
+ * @brief Acquire exclusive playback on an external output.
+ * @param output Endpoint with start, stop, write and set_gain callbacks. buffered is optional.
+ * @param config Input PCM format, copied on success.
+ * @param lease Receives the playback lease.
+ * @return ESP_OK, an argument or state error, or the endpoint's start error.
+ */
+esp_err_t audio_service_acquire_output(const audio_service_output_t *output,
+                                       const audio_service_config_t *config, audio_service_lease_t *lease);
+
 /**
  * @brief Release one lease and stop DMA after draining in-flight I/O.
  *
