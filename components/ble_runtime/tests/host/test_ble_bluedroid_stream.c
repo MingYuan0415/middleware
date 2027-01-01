@@ -7,6 +7,7 @@
 #include "ble_stream.h"
 #include "esp_ble_l2cap_api.h"
 #include "esp_gatt_common_api.h"
+#include "esp_timer.h"
 
 #define FIRST 0x40U
 #define SECOND 0x41U
@@ -25,9 +26,15 @@ static struct
     unsigned grants;
     unsigned received;
     unsigned closed;
+    unsigned disconnect_calls;
+    unsigned wakes;
+    int64_t now;
     void *channel;
     size_t limit;
     esp_err_t result;
+    bool fail_auto_credit;
+    bool fail_disconnect;
+    bool fail_accept;
 } s_host;
 
 void ble_bd_lock(void)
@@ -40,6 +47,16 @@ void ble_bd_unlock(void)
 {
     assert(s_host.locked);
     s_host.locked = false;
+}
+
+int64_t esp_timer_get_time(void)
+{
+    return s_host.now;
+}
+
+void ble_bd_wake(void)
+{
+    ++s_host.wakes;
 }
 
 uint16_t esp_ble_get_sendable_packets_num(void)
@@ -85,13 +102,14 @@ esp_err_t esp_ble_l2cap_accept(uint16_t conn, uint8_t id, uint16_t cid, bool acc
 esp_err_t esp_ble_l2cap_set_auto_credit(uint16_t cid, bool enable)
 {
     assert(!enable && (cid == FIRST || cid == SECOND));
-    return ESP_OK;
+    return s_host.fail_auto_credit ? ESP_FAIL : ESP_OK;
 }
 
 esp_err_t esp_ble_l2cap_disconnect(uint16_t cid)
 {
     s_host.disconnected = cid;
-    return ESP_OK;
+    ++s_host.disconnect_calls;
+    return s_host.fail_disconnect ? ESP_FAIL : ESP_OK;
 }
 
 esp_err_t esp_ble_l2cap_recv_ready(uint16_t cid)
@@ -118,6 +136,10 @@ esp_err_t ble_stream_accept(void *channel, uint16_t handle, uint32_t generation,
                             const uint8_t *binding)
 {
     assert(handle == 1 && generation == s_host.generation && binding == s_binding);
+    if (s_host.fail_accept)
+    {
+        return ESP_FAIL;
+    }
     s_host.channel = channel;
     s_host.limit = tx_limit;
     return ESP_OK;
@@ -234,6 +256,89 @@ static void _test_receive(void *first, void *second)
     assert(s_host.received == BLE_STREAM_RX_SLOTS);
 }
 
+static uint64_t _poll(int64_t now)
+{
+    s_host.now = now;
+    ble_bd_lock();
+    uint64_t remaining = ble_bd_stream_poll(now);
+    ble_bd_unlock();
+    return remaining;
+}
+
+static void _disconnected(uint16_t cid)
+{
+    esp_ble_l2cap_cb_param_t param = { .coc_disconnected = { .conn_id = 1, .chan_handle = cid } };
+    s_host.cb(ESP_BLE_L2CAP_COC_DISCONNECTED_EVT, &param);
+}
+
+static void _data(uint16_t cid)
+{
+    uint8_t byte = 0x5a;
+    esp_ble_l2cap_cb_param_t param = { .data_received = { .chan_handle = cid, .len = 1, .data = &byte } };
+    s_host.cb(ESP_BLE_L2CAP_COC_DATA_RECEIVED_EVT, &param);
+}
+
+static void _test_reject_retry(void)
+{
+    const unsigned closed = s_host.closed;
+    const unsigned received = s_host.received;
+    const unsigned wakes = s_host.wakes;
+    s_host.fail_auto_credit = true;
+    s_host.fail_disconnect = true;
+    s_host.disconnect_calls = 0;
+    s_host.now = 0;
+    _accept(FIRST, BLE_STREAM_PSM, true);
+    assert(!_connect(FIRST, 400, 200));
+    assert(s_host.disconnected == FIRST && s_host.disconnect_calls == 1 && s_host.wakes > wakes);
+    _accept(SECOND, BLE_STREAM_PSM, true);
+    _accept(SECOND + 1, BLE_STREAM_PSM, false);
+    _data(FIRST);
+    assert(s_host.received == received);
+    assert(_poll(49999) == 1 && s_host.disconnect_calls == 1);
+    s_host.fail_disconnect = false;
+    assert(_poll(50000) == 2000000 && s_host.disconnect_calls == 2);
+    assert(_poll(51000) == 1999000 && s_host.disconnect_calls == 2);
+    _disconnected(FIRST);
+    assert(s_host.closed == closed && _poll(52000) == UINT64_MAX);
+    s_host.fail_auto_credit = false;
+    _accept(FIRST, BLE_STREAM_PSM, true);
+    assert(_connect(FIRST, 400, 200));
+    assert(_connect(SECOND, 400, 200));
+    ble_bd_stream_detach();
+    assert(s_host.closed == closed + 2);
+}
+
+static void _test_close_escalation(void)
+{
+    const unsigned closed = s_host.closed;
+    s_host.fail_accept = true;
+    s_host.fail_disconnect = true;
+    s_host.disconnect_calls = 0;
+    s_host.now = 0;
+    _accept(FIRST, BLE_STREAM_PSM, true);
+    assert(!_connect(FIRST, 400, 200));
+    assert(_poll(50000) == 50000 && s_host.disconnect_calls == 2);
+    assert(_poll(100000) == 50000 && s_host.disconnect_calls == 3);
+    assert(_poll(149999) == 1);
+    assert(_poll(150000) == 0 && s_host.disconnect_calls == 3);
+    ble_bd_stream_detach();
+    assert(_poll(200000) == UINT64_MAX);
+
+    assert(!_connect(SECOND, 400, 200));
+    assert(_poll(200000) == 0);
+    ble_bd_stream_detach();
+    assert(_poll(200000) == UINT64_MAX);
+
+    /* BTU accepted the request but never delivered DISCONNECTED. */
+    s_host.fail_disconnect = false;
+    _accept(FIRST, BLE_STREAM_PSM, true);
+    assert(!_connect(FIRST, 400, 200));
+    assert(_poll(2199999) == 1);
+    assert(_poll(2200000) == 0 && s_host.disconnect_calls == 5);
+    ble_bd_stream_detach();
+    assert(s_host.closed == closed);
+}
+
 int main(void)
 {
     assert(ble_stream_start() == ESP_OK && s_host.online && s_host.cb);
@@ -247,6 +352,8 @@ int main(void)
     _accept(SECOND + 1, BLE_STREAM_PSM, false);
     _test_send(first, second);
     _test_receive(first, second);
+    _test_reject_retry();
+    _test_close_escalation();
     ble_stream_release();
     assert(!s_host.online && !s_host.locked);
     return 0;

@@ -56,6 +56,7 @@ typedef struct ble_port_event
     bool indication; /**< TX was an indication on NOTIFY_TX events. */
     bool accepted;   /**< CONNECT passed connection admission. */
     bool host_reset_pending; /**< ADV_COMPLETE preceded the host reset callback. */
+    bool adv_start_uncertain; /**< Submitted START needs a confirmed STOP before reuse. */
     ble_port_tx_result_t tx_result; /**< TX outcome on NOTIFY_TX events. */
     uint32_t generation; /**< Command generation on ADV_STARTED/STOPPED. */
 } ble_port_event_t;

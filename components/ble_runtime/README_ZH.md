@@ -330,8 +330,9 @@ MPS 为 23 时的 OPEN、Stream Consumed 授权及校验、窗口耗尽和恢复
 
 `test_device_stream_window` 使用同一模拟传输层验证 Bluedroid 接收策略，
 覆盖信用归还重试与双通道背压。流测试还检查 OPEN 延迟、间隔更新和超时回退。
-`test_ble_bluedroid_stream` 以模拟 SDK 回调驱动
-Bluedroid CoC 适配层，覆盖接纳、ATT 容量预留、信用计数、失败重试和通道释放。
+`test_ble_bluedroid_adv` 覆盖迟到的 START 回调，并验证恢复广播前会重试失败的 STOP。
+`test_ble_bluedroid_stream` 以模拟 SDK 回调驱动 Bluedroid CoC 适配层，
+覆盖接纳、ATT 容量预留、信用计数、关闭重试，以及被拒绝的通道无法关闭时请求断开 ACL。
 `test_ble_bluedroid_store` 覆盖迁移、中断后继续清理、
 密钥和身份匹配、重新配对提示及订阅持久化。main 的宿主测试覆盖 BTU 派发与分片接收信用。
 SDK 回调时序、断电后的持久化、射频行为和 Android 互操作性需要在硬件上验证。

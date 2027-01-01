@@ -92,6 +92,7 @@ foreach(test_target IN ITEMS
              test_ble_nimble_store_restore_audit
              test_ble_nimble_store_reset
              test_ble_bluedroid_store
+             test_ble_bluedroid_adv
              test_ble_bluedroid_stream
              test_ble_revoke_journal
              test_ble_nimble_tx_tracker
@@ -178,6 +179,16 @@ foreach(test_target IN ITEMS
         target_include_directories(${test_target} PRIVATE "fakes/bluedroid" "${ESP_ERR}" "fakes/stream")
         target_compile_definitions(${test_target} PRIVATE CONFIG_BT_SMP_MAX_BONDS=7)
         target_link_libraries(${test_target} PRIVATE crypto)
+    elseif(test_target STREQUAL test_ble_bluedroid_adv)
+        add_executable(${test_target}
+            ${test_target}.c
+            "${COMPONENT}/src/ble_bluedroid_adv.c"
+            "${COMPONENT}/src/ble_adv_manager.c")
+        target_include_directories(${test_target} PRIVATE "fakes/bluedroid")
+        target_compile_definitions(${test_target} PRIVATE
+            CONFIG_BLE_RUNTIME_ADV_FAST_INTERVAL_MS=100
+            CONFIG_BLE_RUNTIME_ADV_SLOW_INTERVAL_MS=700
+            CONFIG_BLE_RUNTIME_ADV_FAST_WINDOW_MS=30000)
     elseif(test_target STREQUAL test_ble_bluedroid_stream)
         add_executable(${test_target}
             ${test_target}.c
@@ -281,6 +292,7 @@ set(BLE_RUNTIME_TESTS
     ble_nimble_store_restore_audit
     ble_nimble_store_reset
     ble_bluedroid_store
+    ble_bluedroid_adv
     ble_bluedroid_stream
     ble_revoke_journal
     ble_nimble_tx_tracker

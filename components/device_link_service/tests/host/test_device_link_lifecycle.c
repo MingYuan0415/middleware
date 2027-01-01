@@ -739,6 +739,33 @@ static void _wait_revoke_complete(void)
     assert(!_status().revoke_pending);
 }
 
+static void _unexpected_cancel(void)
+{
+    assert(!"numeric comparison cancel called before host start");
+}
+
+static void test_offline_revoke_after_cold_boot_disabled_skips_cancel(void)
+{
+    _init();
+    assert(device_link_service_set_enabled(false, 2000U) == ESP_OK);
+    _deinit();
+    fake_lifecycle_reset();
+    ble_runtime_host_port_t runtime = fake_runtime_port;
+    runtime.numeric_comparison_cancel = _unexpected_cancel;
+    device_link_service_config_t config = s_config;
+    config.runtime_port = &runtime;
+    assert(device_link_service_init(&config) == ESP_OK);
+    assert(atomic_load(&fake_start_calls) == 0U);
+    assert(!_status().enabled && _status().binding_unknown);
+    assert(device_link_service_revoke_binding() == ESP_OK);
+    _wait_count(&fake_location_clears, 1U);
+    assert(atomic_load(&fake_revoke_pending) && _status().revoke_pending);
+    assert(atomic_load(&fake_start_calls) == 0U);
+    _deinit();
+    assert(atomic_load(&fake_revoke_pending));
+    assert(atomic_load(&fake_start_calls) == 0U);
+}
+
 static void test_revoke_failure_preserves_binding_and_retry(void)
 {
     _init();
@@ -1085,6 +1112,7 @@ int main(void)
     test_cleanup_timeout_recovers_without_another_request();
     test_barrier_timeout_keeps_stop_phase();
     test_revoke_retries_location_clear_without_radio();
+    test_offline_revoke_after_cold_boot_disabled_skips_cancel();
     test_revoke_failure_preserves_binding_and_retry();
     test_shutdown_waits_for_revoke();
     test_delayed_adv_completion_updates_idle_service();

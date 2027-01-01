@@ -31,6 +31,9 @@ esp_err_t ble_bd_gatt_init(void);
 esp_err_t ble_bd_send(uint16_t conn, uint16_t attr, const uint8_t *bytes, size_t length, bool confirm);
 void ble_bd_restore_subscriptions(uint16_t conn, uint32_t generation);
 void ble_bd_stream_detach(void);
+/* Under the link lock. Return microseconds to the next rejected-channel
+ * deadline, UINT64_MAX if idle, or zero to retire the ACL. */
+uint64_t ble_bd_stream_poll(int64_t now);
 
 #ifdef __cplusplus
 }

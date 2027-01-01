@@ -415,9 +415,11 @@ SDK credit delivery requires hardware verification.
 `test_device_stream_window` exercises the Bluedroid receive policy with
 the same transport fake, including grant retries and dual-channel backpressure.
 The stream tests cover OPEN deferral, interval updates and timeout fallback.
-`test_ble_bluedroid_stream` runs the Bluedroid CoC adapter against fake SDK
-callbacks to check admission, ATT capacity, credit
-accounting, failure retries and channel teardown.
+`test_ble_bluedroid_adv` covers late START completions and confirms that a failed
+STOP is retried before advertising resumes. `test_ble_bluedroid_stream` runs
+the Bluedroid CoC adapter against fake SDK callbacks to check admission, ATT
+capacity, credit accounting, close retries and escalation to ACL teardown
+when a rejected channel fails to close.
 `test_ble_bluedroid_store` checks migration, interrupted cleanup, key and identity
 matching, repair prompts and subscription persistence. The main host suite
 checks BTU dispatch and fragmented receive credits. SDK callback timing,

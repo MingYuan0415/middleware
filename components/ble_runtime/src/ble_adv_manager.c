@@ -676,7 +676,13 @@ esp_err_t ble_adv_manager_handle_event(const ble_port_event_t *event)
         if (s_manager.state == BLE_ADV_MANAGER_STATE_STARTING &&
                 event->generation == s_manager.start_generation)
         {
-            if (event->status == 0)
+            if (event->adv_start_uncertain)
+            {
+                /* Drain an unconfirmed START even if the lease still wants
+                 * advertising. STOP completion re-evaluates the current target. */
+                result = _ble_adv_manager_stop();
+            }
+            else if (event->status == 0)
             {
                 _ble_adv_manager_clear_retry();
                 s_manager.state =

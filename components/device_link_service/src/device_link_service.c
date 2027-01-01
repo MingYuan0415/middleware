@@ -955,7 +955,11 @@ static void _device_link_service_cancel_pending_suspend_locked(void)
 
 static void _device_link_service_clear_link_session(void)
 {
-    s_service.config.runtime_port->numeric_comparison_cancel();
+    /* Offline revocation can precede the first host initialization. */
+    if (s_service.runtime_started)
+    {
+        s_service.config.runtime_port->numeric_comparison_cancel();
+    }
     ble_link_service_clear_session_state();
 }
 

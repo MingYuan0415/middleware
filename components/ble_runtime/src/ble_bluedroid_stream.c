@@ -5,20 +5,28 @@
 #include "ble_stream.h"
 #include "esp_gatt_common_api.h"
 #include "esp_ble_l2cap_api.h"
+#include "esp_timer.h"
 
 #include <string.h>
 
+#define REJECT_RETRY_US 50000
+#define REJECT_TIMEOUT_US 2000000
+#define REJECT_ATTEMPTS 3U
+
 typedef struct coc_channel
 {
+    int64_t close_deadline;
     uint16_t cid;
     uint16_t conn;
     uint32_t generation;
     unsigned outstanding;
+    uint8_t close_attempts;
     bool connected;
 } coc_channel_t;
 
 static coc_channel_t s_channels[BLE_STREAM_CHANNELS];
 static bool s_online;
+static bool s_orphaned;
 
 static coc_channel_t *_channel(uint16_t cid)
 {
@@ -43,6 +51,7 @@ static void _release(coc_channel_t *channel)
 
 void ble_bd_stream_detach(void)
 {
+    s_orphaned = false;
     for (unsigned i = 0; i < BLE_STREAM_CHANNELS; ++i)
     {
         _release(&s_channels[i]);
@@ -65,6 +74,53 @@ static void _accept(const esp_ble_l2cap_cb_param_t *param)
     }
 }
 
+/* Rejected channels never enter the stream pump. Keep their CIDs reserved
+ * until DISCONNECTED, even after the BTU queue accepts a close request. */
+static void _reject(coc_channel_t *slot, int64_t now)
+{
+    if (esp_ble_l2cap_disconnect(slot->cid) == ESP_OK)
+    {
+        slot->close_attempts = REJECT_ATTEMPTS;
+        slot->close_deadline = now + REJECT_TIMEOUT_US;
+    }
+    else
+    {
+        ++slot->close_attempts;
+        slot->close_deadline = now + REJECT_RETRY_US;
+    }
+}
+
+uint64_t ble_bd_stream_poll(int64_t now)
+{
+    if (s_orphaned)
+    {
+        return 0;
+    }
+    uint64_t wait = UINT64_MAX;
+    for (unsigned i = 0; i < BLE_STREAM_CHANNELS; ++i)
+    {
+        coc_channel_t *slot = &s_channels[i];
+        if (!slot->close_attempts)
+        {
+            continue;
+        }
+        if (now >= slot->close_deadline)
+        {
+            if (slot->close_attempts == REJECT_ATTEMPTS)
+            {
+                return 0;
+            }
+            _reject(slot, now);
+        }
+        const uint64_t remaining = slot->close_deadline - now;
+        if (remaining < wait)
+        {
+            wait = remaining;
+        }
+    }
+    return wait;
+}
+
 static void _connected(const esp_ble_l2cap_cb_param_t *param)
 {
     const uint16_t cid = param->coc_connected.chan_handle;
@@ -73,7 +129,8 @@ static void _connected(const esp_ble_l2cap_cb_param_t *param)
         /* An asynchronous accept failure can be reported with CID zero. */
         for (unsigned i = 0; i < BLE_STREAM_CHANNELS; ++i)
         {
-            if (s_channels[i].cid && !s_channels[i].connected && s_channels[i].conn == param->coc_connected.conn_id)
+            if (s_channels[i].cid && !s_channels[i].connected && !s_channels[i].close_attempts &&
+                    s_channels[i].conn == param->coc_connected.conn_id)
             {
                 _release(&s_channels[i]);
                 break;
@@ -82,6 +139,10 @@ static void _connected(const esp_ble_l2cap_cb_param_t *param)
         return;
     }
     coc_channel_t *slot = _channel(cid);
+    if (slot && (slot->connected || slot->close_attempts))
+    {
+        return;
+    }
     if (param->coc_connected.status)
     {
         if (slot)
@@ -100,12 +161,23 @@ static void _connected(const esp_ble_l2cap_cb_param_t *param)
     {
         limit = BLE_STREAM_TX_MAX;
     }
-    if (!slot || slot->conn != param->coc_connected.conn_id ||
-            slot->generation != ble_stream_authorized_generation(slot->conn, true) ||
+    if (!slot || slot->conn != param->coc_connected.conn_id)
+    {
+        /* Without a reservation there is no safe CID to retry after reuse. */
+        if (esp_ble_l2cap_disconnect(cid) != ESP_OK &&
+                ble_stream_authorized_generation(param->coc_connected.conn_id, true))
+        {
+            s_orphaned = true;
+            ble_bd_wake();
+        }
+        return;
+    }
+    if (slot->generation != ble_stream_authorized_generation(slot->conn, true) ||
             !limit || esp_ble_l2cap_set_auto_credit(cid, false) != ESP_OK ||
             ble_stream_accept(slot, slot->conn, slot->generation, limit, ble_stream_binding_id()) != ESP_OK)
     {
-        esp_ble_l2cap_disconnect(cid);
+        _reject(slot, esp_timer_get_time());
+        ble_bd_wake();
         return;
     }
     slot->connected = true;
@@ -186,6 +258,7 @@ void ble_stream_release(void)
     {
         s_online = false;
         ble_stream_host_online(false);
+        s_orphaned = false;
         memset(s_channels, 0, sizeof(s_channels));
         esp_ble_l2cap_delete_server(BLE_STREAM_PSM);
         esp_ble_l2cap_deinit();

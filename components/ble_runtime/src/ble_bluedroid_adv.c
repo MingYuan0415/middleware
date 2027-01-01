@@ -18,8 +18,8 @@ static StaticSemaphore_t s_done_buffer;
 static SemaphoreHandle_t s_lock;
 static SemaphoreHandle_t s_done;
 static ble_port_adv_config_t s_command;
-static atomic_bool s_advertising;
-static atomic_int s_expected;
+static atomic_bool s_stop_required;
+static int s_expected;
 static esp_bt_status_t s_result;
 
 static void _lock(void *arg)
@@ -74,8 +74,8 @@ void ble_bd_adv_init(const ble_port_ops_t *ops)
     }
     config.ops = ops;
     s_command.generation = 0;
-    atomic_store(&s_expected, -1);
-    atomic_store(&s_advertising, false);
+    s_expected = -1;
+    atomic_store(&s_stop_required, false);
     ble_adv_manager_init(&config);
 }
 
@@ -98,13 +98,17 @@ esp_err_t ble_bd_adv_stop(uint32_t generation)
 
 void ble_bd_adv_connected(void)
 {
-    atomic_store(&s_advertising, false);
+    atomic_store(&s_stop_required, false);
 }
 
 void ble_bd_adv_event(esp_gap_ble_cb_event_t event, const esp_ble_gap_cb_param_t *param)
 {
-    if (atomic_load(&s_expected) != (int)event)
+    /* A timeout must retire the waiter and its semaphore together. A late
+     * START cannot signal a STOP waiter or discharge its obligation. */
+    _lock(NULL);
+    if (s_expected != (int)event)
     {
+        _unlock(NULL);
         return;
     }
     switch (event)
@@ -117,42 +121,44 @@ void ble_bd_adv_event(esp_gap_ble_cb_event_t event, const esp_ble_gap_cb_param_t
         break;
     case ESP_GAP_BLE_EXT_ADV_START_COMPLETE_EVT:
         s_result = param->ext_adv_start.status;
-        atomic_store(&s_advertising, s_result == ESP_BT_STATUS_SUCCESS);
         break;
     case ESP_GAP_BLE_EXT_ADV_STOP_COMPLETE_EVT:
         s_result = param->ext_adv_stop.status;
         if (s_result == ESP_BT_STATUS_SUCCESS)
         {
-            atomic_store(&s_advertising, false);
+            atomic_store(&s_stop_required, false);
         }
         break;
     default:
+        _unlock(NULL);
         return;
     }
     xSemaphoreGive(s_done);
+    _unlock(NULL);
 }
 
 static void _expect(esp_gap_ble_cb_event_t event)
 {
+    _lock(NULL);
     xSemaphoreTake(s_done, 0);
-    atomic_store(&s_expected, event);
+    s_expected = event;
+    _unlock(NULL);
 }
 
 static esp_err_t _wait(esp_err_t result)
 {
-    if (result == ESP_OK)
+    if (result == ESP_OK && xSemaphoreTake(s_done, pdMS_TO_TICKS(2000)) != pdTRUE)
     {
-        if (xSemaphoreTake(s_done, pdMS_TO_TICKS(2000)) != pdTRUE)
-        {
-            result = ESP_ERR_TIMEOUT;
-        }
-        else if (s_result != ESP_BT_STATUS_SUCCESS)
-        {
-            LOG_W("advertising event=%d status=%d", atomic_load(&s_expected), s_result);
-            result = ESP_FAIL;
-        }
+        result = ESP_ERR_TIMEOUT;
     }
-    atomic_store(&s_expected, -1);
+    _lock(NULL);
+    if (result == ESP_OK && s_result != ESP_BT_STATUS_SUCCESS)
+    {
+        LOG_W("advertising event=%d status=%d", s_expected, s_result);
+        result = ESP_FAIL;
+    }
+    s_expected = -1;
+    _unlock(NULL);
     return result;
 }
 
@@ -189,21 +195,28 @@ static esp_err_t _start(const ble_port_adv_config_t *config)
     {
         const esp_ble_gap_ext_adv_t instance = {0};
         _expect(ESP_GAP_BLE_EXT_ADV_START_COMPLETE_EVT);
+        /* Mark the radio before submission so that a CONNECT racing the
+         * completion can clear it. Timeout leaves the physical state unknown. */
+        atomic_store(&s_stop_required, true);
         result = _wait(esp_ble_gap_ext_adv_start(1, &instance));
+        if (result != ESP_OK && result != ESP_ERR_TIMEOUT)
+        {
+            atomic_store(&s_stop_required, false);
+        }
     }
     return result;
 }
 
 static esp_err_t _stop(void)
 {
-    if (!atomic_load(&s_advertising))
+    if (!atomic_load(&s_stop_required))
     {
         return ESP_OK;
     }
     const uint8_t instance = 0;
     _expect(ESP_GAP_BLE_EXT_ADV_STOP_COMPLETE_EVT);
     esp_err_t result = _wait(esp_ble_gap_ext_adv_stop(1, &instance));
-    return atomic_load(&s_advertising) ? result : ESP_OK;
+    return atomic_load(&s_stop_required) ? result : ESP_OK;
 }
 
 uint32_t ble_bd_adv_poll(void)
@@ -220,11 +233,13 @@ uint32_t ble_bd_adv_poll(void)
     if (command.generation)
     {
         const bool start = command.interval_ms != 0;
+        const esp_err_t result = start ? _start(&command) : _stop();
         const ble_port_event_t event =
         {
             .type = start ? BLE_PORT_EVENT_ADV_STARTED : BLE_PORT_EVENT_ADV_STOPPED,
             .generation = command.generation,
-            .status = start ? _start(&command) : _stop(),
+            .status = result,
+            .adv_start_uncertain = start && result == ESP_ERR_TIMEOUT && atomic_load(&s_stop_required),
         };
         ble_adv_manager_handle_event(&event);
         ble_event_router_dispatch(&event);

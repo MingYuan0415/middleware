@@ -608,6 +608,19 @@ static uint32_t _link_poll(uint32_t wait)
         _close();
         ble_tx_scheduler_handle_indication_timeout(timed_out);
     }
+    if (!s_link.closing)
+    {
+        const uint64_t remaining = ble_bd_stream_poll(now);
+        if (!remaining)
+        {
+            LOG_W("CoC rejection timed out, closing link");
+            _close();
+        }
+        else
+        {
+            wait = _remaining(wait, remaining);
+        }
+    }
     if (s_link.closing)
     {
         if (now >= s_link.disconnect_retry)
