@@ -8,3 +8,7 @@ idf_component_register(
         esp_driver_gpio
         esp_hw_support
 )
+
+if(IDF_TARGET STREQUAL "esp32s31")
+    target_sources(${COMPONENT_LIB} PRIVATE "src/system_pm_idle.c")
+endif()

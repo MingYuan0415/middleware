@@ -23,6 +23,7 @@ typedef struct time_service_config
     const char *timezone;    /**< POSIX timezone string copied at startup. */
     const char *sntp_server; /**< SNTP server name copied at startup. */
     uint32_t task_priority;  /**< FreeRTOS synchronization worker priority. */
+    bool restore_retained_clock; /**< Restore retained clock after trusted deep sleep. */
 } time_service_config_t;
 
 /** @brief Calendar fields compared by the recurring RTC alarm. */

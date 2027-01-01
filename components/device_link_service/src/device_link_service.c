@@ -3355,6 +3355,28 @@ bool device_link_service_is_active(void)
     return active;
 }
 
+bool device_link_service_can_idle(void)
+{
+    if (!_device_link_service_api_acquire())
+    {
+        return false;
+    }
+    xSemaphoreTake(s_service.mutex, portMAX_DELAY);
+    const device_link_service_status_t *status = &s_service.snapshot;
+    const bool idle = s_service.startup_gate_released && !s_service.suspended &&
+                      !s_service.shutdown_queued && !s_suspend_pending_count &&
+                      !s_service.close_pending && !s_service.window_open_pending &&
+                      status->enabled && status->desired_enabled && !status->transitioning &&
+                      status->bound && !status->binding_unknown && !status->revoke_pending &&
+                      !status->active && !status->pending_confirmation &&
+                      (!s_service.client_connected || status->authenticated) &&
+                      !status->recovery_pending && !status->activity_flags &&
+                      (!s_service.config.runtime_port->is_busy || !s_service.config.runtime_port->is_busy());
+    xSemaphoreGive(s_service.mutex);
+    _device_link_service_api_release();
+    return idle;
+}
+
 bool device_link_service_is_busy(void)
 {
     bool busy = false;

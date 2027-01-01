@@ -38,6 +38,8 @@ unsigned system_pm_fakes_release_count(void);
 unsigned system_pm_fakes_delete_count(void);
 /** @brief Count light-sleep entries. */
 unsigned system_pm_fakes_sleep_count(void);
+/** @brief Count deep-sleep attempts. */
+unsigned system_pm_fakes_deep_sleep_count(void);
 /** @brief Read the mask of the most recent EXT1 enable. */
 uint64_t system_pm_fakes_last_ext1_mask(void);
 /** @brief Read the mode of the most recent EXT1 enable. */

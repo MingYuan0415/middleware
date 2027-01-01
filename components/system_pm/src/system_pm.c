@@ -44,6 +44,7 @@ typedef struct system_pm_armed
 {
     uint64_t rtc_mask;
     int digital_gpio;
+    bool deep_sleep;
     bool ext1;
     bool timer;
 } system_pm_armed_t;
@@ -156,6 +157,13 @@ static esp_err_t _cleanup_stopped_resources(void)
         return ESP_ERR_INVALID_STATE;
     }
 
+#if CONFIG_IDF_TARGET_ESP32S31
+    esp_err_t idle_result = system_pm_idle_deinit();
+    if (idle_result != ESP_OK)
+    {
+        return idle_result;
+    }
+#endif
     esp_err_t result = _cleanup_cpu_lock();
     if (result == ESP_OK)
     {
@@ -306,6 +314,11 @@ static esp_err_t _enable_wake_sources(system_pm_armed_t *armed)
         s_config.plan_wake(&plan, s_config.sleep_hook_context);
         gpio_mask &= plan.gpio_mask;
     }
+    armed->deep_sleep = plan.deep_sleep;
+    if (plan.deep_sleep && digital)
+    {
+        gpio_mask &= ~(UINT64_C(1) << digital->gpio_num);
+    }
     if (!gpio_mask)
     {
         return ESP_ERR_INVALID_STATE;
@@ -339,7 +352,7 @@ static esp_err_t _enable_wake_sources(system_pm_armed_t *armed)
             result = _prepare_wake_pin(source);
         }
     }
-    if (result == ESP_OK && plan.deadline_us > 0)
+    if (result == ESP_OK && !plan.deep_sleep && plan.deadline_us > 0)
     {
         const int64_t remaining = plan.deadline_us - esp_timer_get_time();
         result = remaining > 0 ? esp_sleep_enable_timer_wakeup((uint64_t)remaining) :
@@ -574,9 +587,9 @@ static bool _run_standby_request(uint32_t generation)
             {
                 s_config.commit_callback(generation, s_config.commit_context);
             }
-            LOG_I("entering light sleep");
+            LOG_I("entering %s sleep", armed.deep_sleep ? "deep" : "light");
             const int64_t started_us = esp_timer_get_time();
-            sleep_result = esp_light_sleep_start();
+            sleep_result = armed.deep_sleep ? esp_deep_sleep_try_to_start() : esp_light_sleep_start();
             /* ESP_ERR_SLEEP_REJECT aliases the guard's ESP_ERR_INVALID_STATE. */
             sleep_rejected = sleep_result == ESP_ERR_SLEEP_REJECT;
             if (sleep_result == ESP_OK)
@@ -694,6 +707,13 @@ static esp_err_t _create_system_pm_resources(void)
 {
     esp_err_t result;
     esp_pm_lock_handle_t lock = NULL;
+#if CONFIG_IDF_TARGET_ESP32S31
+    result = system_pm_idle_init();
+    if (result != ESP_OK)
+    {
+        return result;
+    }
+#endif
 
     s_cpu_lock_count = 0;
     result = esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0,

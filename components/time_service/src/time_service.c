@@ -678,6 +678,19 @@ static esp_err_t _restore_initial_clock(void)
             LOG_W("RTC is available but its UTC time is invalid");
         }
     }
+    if (s_quality != TIME_SERVICE_QUALITY_RTC &&
+            s_config.restore_retained_clock)
+    {
+        int64_t retained_epoch = 0;
+        struct tm retained_utc;
+        if (_get_system_epoch(&retained_epoch) == ESP_OK &&
+                retained_epoch > 0 &&
+                time_service_core_epoch_to_utc(retained_epoch, &retained_utc))
+        {
+            s_quality = TIME_SERVICE_QUALITY_RTC;
+            return ESP_OK;
+        }
+    }
     return _set_system_epoch(initial_epoch);
 }
 
@@ -789,7 +802,9 @@ esp_err_t time_service_init(const time_service_config_t *config)
     {
         return strcmp(s_config.timezone, config->timezone) == 0 &&
                strcmp(s_config.sntp_server, config->sntp_server) == 0 &&
-               s_config.task_priority == config->task_priority ?
+               s_config.task_priority == config->task_priority &&
+               s_config.restore_retained_clock ==
+               config->restore_retained_clock ?
                ESP_OK : ESP_ERR_INVALID_STATE;
     }
 

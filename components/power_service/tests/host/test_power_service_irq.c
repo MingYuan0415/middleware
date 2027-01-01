@@ -686,6 +686,17 @@ static void _test_sleep_stats(void)
     assert(stats.wakes[POWER_WAKE_FAILED] == 1U);
     assert(stats.wake_count == 2U);
     assert(stats.last_wake == POWER_WAKE_TIMER);
+
+    power_service_record_idle(4000);
+    power_service_record_idle(-5000);
+    assert(power_service_get_stats(&stats) == ESP_OK);
+    assert(stats.modes[POWER_MODE_STANDBY].duration_ms == 29U);
+    assert(stats.modes[POWER_MODE_STANDBY].samples == 0U);
+    assert(stats.wakes[POWER_WAKE_KEY] == 1U);
+    assert(stats.wakes[POWER_WAKE_TIMER] == 1U);
+    assert(stats.wakes[POWER_WAKE_FAILED] == 1U);
+    assert(stats.wake_count == 2U);
+    assert(stats.last_wake == POWER_WAKE_TIMER);
 }
 
 static esp_err_t _power_read_gauge(power_gauge_metric_t metric, int32_t *value)

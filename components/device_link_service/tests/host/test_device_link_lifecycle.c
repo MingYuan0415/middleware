@@ -517,6 +517,7 @@ static void test_bound_reconnect_blocks_standby_until_disabled(void)
     assert(device_link_service_resume(1000U) == ESP_OK);
     assert(device_link_service_set_enabled(false, 2000U) == ESP_OK);
     assert(_status().bound && !_status().enabled);
+    assert(!device_link_service_can_idle());
     assert(!device_link_service_is_busy());
     const unsigned starts = atomic_load(&fake_start_calls);
     const unsigned writes = host_nv_storage_set_count();
@@ -1061,6 +1062,7 @@ static void test_bound_link_status_changes(void)
     fake_lifecycle_event(BLE_PORT_EVENT_CONNECT);
     for (unsigned i = 0U; i < 1000U && !_status().client_connected; ++i) vTaskDelay(1U);
     assert(_status().bound && _status().client_connected && !_status().authenticated);
+    assert(!device_link_service_can_idle());
     /* Only owner wakes after CONNECT. The service must notice these transitions
      * without a poll or another connection callback. */
     atomic_store(&fake_recovery_pending, true);
@@ -1072,11 +1074,14 @@ static void test_bound_link_status_changes(void)
     fake_lifecycle_adv_complete(BLE_ADV_MANAGER_STATE_STOPPED);
     for (unsigned i = 0U; i < 1000U && !_status().authenticated; ++i) vTaskDelay(1U);
     assert(_status().authenticated && !_status().recovery_pending && !_status().control_ready);
+    assert(device_link_service_can_idle());
+    assert(device_link_service_is_busy());
     atomic_store(&fake_control_ready, true);
     atomic_store(&fake_activity, BLE_RUNTIME_ACTIVITY_NETWORK | BLE_RUNTIME_ACTIVITY_PLAYBACK);
     fake_lifecycle_adv_complete(BLE_ADV_MANAGER_STATE_STOPPED);
     for (unsigned i = 0U; i < 1000U && !_status().activity_flags; ++i) vTaskDelay(1U);
     assert(_status().control_ready && (_status().activity_flags & BLE_RUNTIME_ACTIVITY_PLAYBACK));
+    assert(!device_link_service_can_idle());
     fake_lifecycle_event(BLE_PORT_EVENT_DISCONNECT);
     fake_lifecycle_adv_complete(BLE_ADV_MANAGER_STATE_FAST);
     for (unsigned i = 0U; i < 1000U && !_status().fast_reconnect; ++i) vTaskDelay(1U);
@@ -1086,7 +1091,9 @@ static void test_bound_link_status_changes(void)
     fake_lifecycle_adv_complete(BLE_ADV_MANAGER_STATE_SLOW);
     for (unsigned i = 0U; i < 1000U && _status().fast_reconnect; ++i) vTaskDelay(1U);
     assert(!_status().fast_reconnect && _status().public_discovery);
+    assert(device_link_service_can_idle());
     assert(device_link_service_prepare_shutdown(1000U) == ESP_OK);
+    assert(!device_link_service_can_idle());
     assert(!fake_recovery_permitted());
     _deinit();
     assert(!fake_recovery_permitted());

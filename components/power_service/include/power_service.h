@@ -162,6 +162,9 @@ void power_service_set_display_mode(power_mode_t mode);
 /** @brief Attribute measured sleep time to standby and record the wake source. */
 void power_service_record_wake(power_wake_reason_t reason, int64_t sleep_us);
 
+/** @brief Attribute measured automatic sleep time to standby without a wake. */
+void power_service_record_idle(int64_t sleep_us);
+
 /** @brief Copy the current statistics, including the ongoing display interval. */
 esp_err_t power_service_get_stats(power_service_stats_t *stats);
 

@@ -1,6 +1,7 @@
 #include "host_freertos.h"
 #include "host_time_port.h"
 #include "time_service.h"
+#include "time_service_port.h"
 #include "test_time_config.h"
 
 #include <assert.h>
@@ -254,8 +255,32 @@ static bool _wait_for_port_state(bool running, unsigned starts,
     return false;
 }
 
+static void _run_retained_clock_scenario(int64_t retained_epoch,
+        bool restore_retained_clock, time_service_quality_t expected_quality,
+        int64_t expected_epoch)
+{
+    host_time_port_reset();
+    assert(time_service_port_clock_set(retained_epoch) == ESP_OK);
+    time_service_config_t config = *test_time_config();
+    config.restore_retained_clock = restore_retained_clock;
+    assert(time_service_init(&config) == ESP_OK);
+    assert(time_service_get_quality() == expected_quality);
+    int64_t epoch = -1;
+    assert(time_service_port_clock_get(&epoch) == ESP_OK);
+    assert(epoch == expected_epoch);
+    assert(time_service_deinit() == ESP_OK);
+    assert(host_freertos_wait_for_tasks(1000U));
+}
+
 int main(void)
 {
+    _run_retained_clock_scenario(INT64_C(1704067265), true,
+                                 TIME_SERVICE_QUALITY_RTC,
+                                 INT64_C(1704067265));
+    _run_retained_clock_scenario(0, true,
+                                 TIME_SERVICE_QUALITY_INVALID, 0);
+    _run_retained_clock_scenario(INT64_C(1704067265), false,
+                                 TIME_SERVICE_QUALITY_INVALID, 0);
     host_time_port_reset();
     _set_block_poll(true);
     const time_service_rtc_ops_t ops =

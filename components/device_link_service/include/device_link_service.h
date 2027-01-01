@@ -274,6 +274,9 @@ bool device_link_service_is_active(void);
  */
 bool device_link_service_is_busy(void);
 
+/** @brief True for an idle authenticated ACL or bound reconnection advertising. */
+bool device_link_service_can_idle(void);
+
 #ifdef __cplusplus
 }
 #endif

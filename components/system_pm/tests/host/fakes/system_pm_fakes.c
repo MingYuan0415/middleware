@@ -39,6 +39,7 @@ static unsigned s_acquire_count;
 static unsigned s_release_count;
 static unsigned s_delete_count;
 static unsigned s_sleep_count;
+static unsigned s_deep_sleep_count;
 static unsigned s_ext1_enable_count;
 static unsigned s_ext1_disable_count;
 static int64_t s_time_us;
@@ -74,6 +75,7 @@ void system_pm_fakes_reset(void)
     s_release_count = 0U;
     s_delete_count = 0U;
     s_sleep_count = 0U;
+    s_deep_sleep_count = 0U;
     s_ext1_enable_count = 0U;
     s_ext1_disable_count = 0U;
     s_time_us = INT64_C(1000000);
@@ -151,6 +153,11 @@ unsigned system_pm_fakes_delete_count(void)
 unsigned system_pm_fakes_sleep_count(void)
 {
     return s_sleep_count;
+}
+
+unsigned system_pm_fakes_deep_sleep_count(void)
+{
+    return s_deep_sleep_count;
 }
 
 uint64_t system_pm_fakes_last_ext1_mask(void)
@@ -474,6 +481,12 @@ esp_err_t esp_light_sleep_start(void)
         s_time_us += INT64_C(300000);
     }
     return s_light_sleep_result;
+}
+
+esp_err_t esp_deep_sleep_try_to_start(void)
+{
+    ++s_deep_sleep_count;
+    return ESP_ERR_SLEEP_REJECT;
 }
 
 uint32_t esp_sleep_get_wakeup_causes(void)

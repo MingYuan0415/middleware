@@ -294,6 +294,28 @@ void power_service_set_display_mode(power_mode_t mode)
     _notify_update(worker);
 }
 
+static void _move_sleep_from_screen_off_locked(int64_t sleep_us)
+{
+    _account_display_time();
+    /* Move only actual sleep time out of the display-off interval, capped by
+     * the elapsed interval and excluding preparation and restoration. */
+    uint64_t *off = &s_stats.modes[POWER_MODE_SCREEN_OFF].duration_ms;
+    const uint64_t ms = sleep_us > 0 ? (uint64_t)sleep_us / 1000U : 0;
+    const uint64_t elapsed = ms < *off ? ms : *off;
+    *off -= elapsed;
+    s_stats.modes[POWER_MODE_STANDBY].duration_ms += elapsed;
+}
+
+void power_service_record_idle(int64_t sleep_us)
+{
+    taskENTER_CRITICAL(&s_state_lock);
+    if (s_initialized)
+    {
+        _move_sleep_from_screen_off_locked(sleep_us);
+    }
+    taskEXIT_CRITICAL(&s_state_lock);
+}
+
 void power_service_record_wake(power_wake_reason_t reason, int64_t sleep_us)
 {
     if (reason <= POWER_WAKE_NONE || reason >= POWER_WAKE_COUNT)
@@ -303,20 +325,13 @@ void power_service_record_wake(power_wake_reason_t reason, int64_t sleep_us)
     taskENTER_CRITICAL(&s_state_lock);
     if (s_initialized)
     {
-        _account_display_time();
+        _move_sleep_from_screen_off_locked(sleep_us);
         ++s_stats.wakes[reason];
         if (reason != POWER_WAKE_FAILED)
         {
             s_stats.last_wake = reason;
             ++s_stats.wake_count;
         }
-        /* The display stays off across manual sleep. Move only actual sleep
-         * time out of that interval, excluding preparation and restoration. */
-        uint64_t *off = &s_stats.modes[POWER_MODE_SCREEN_OFF].duration_ms;
-        const uint64_t ms = sleep_us > 0 ? (uint64_t)sleep_us / 1000U : 0;
-        const uint64_t elapsed = ms < *off ? ms : *off;
-        *off -= elapsed;
-        s_stats.modes[POWER_MODE_STANDBY].duration_ms += elapsed;
     }
     taskEXIT_CRITICAL(&s_state_lock);
 }

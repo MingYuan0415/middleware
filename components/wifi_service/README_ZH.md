@@ -57,6 +57,10 @@ control 等待；旧 `wifi_service_init()` 保留无限等待兼容包装。
 退避序列。该预算只属于被采纳的那次尝试，并与 worker 凭据一起被擦除。
 `wifi_service_request_connect()` 就是使用编译期重试上限与阶段截止时间的同一次调用。
 
+ESP32-S31 可通过默认关闭的 `CONFIG_WIFI_SERVICE_ITWT_EXPERIMENT` 试用单播 TWT。
+每次 HE20 关联首次获取 IP 后请求一次，建立事件记录 AP 响应和协商间隔。
+协商失败时沿用驱动的常规调制解调器节电策略。
+
 ## 验证边界
 
 `tests/connectivity` 在受控射频边界下链接真实执行器与管理器，并另外针对 SDK

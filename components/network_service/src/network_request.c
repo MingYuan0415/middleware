@@ -22,7 +22,7 @@ esp_err_t network_request_init(network_request_t *request, esp_http_client_confi
     {
         return ESP_ERR_INVALID_STATE;
     }
-    request->path = network_service_acquire(_request_now_ms());
+    request->path = network_service_request_begin(_request_now_ms());
     const bool phone = request->path.route == NETWORK_ROUTE_PHONE;
     if (request->path.route == NETWORK_ROUTE_OFFLINE || (phone && !secure))
     {
@@ -32,6 +32,7 @@ esp_err_t network_request_init(network_request_t *request, esp_http_client_confi
     if (result != ESP_OK)
     {
         network_service_report(request->path, NETWORK_RESULT_IGNORED, _request_now_ms());
+        network_service_request_end(request->path.route);
         return result;
     }
     request->client = network_http_client(request->http);
@@ -82,4 +83,5 @@ void network_request_finish(network_request_t *request, esp_err_t error)
     const network_result_t result = _request_result(request, error);
     network_http_cleanup(request->http);
     network_service_report(request->path, result, _request_now_ms());
+    network_service_request_end(request->path.route);
 }

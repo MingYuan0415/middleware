@@ -6,6 +6,9 @@
 #include <stdbool.h>
 
 #include "esp_err.h"
+#ifdef ESP_PLATFORM
+    #include "sdkconfig.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -110,7 +113,8 @@ typedef void (*system_pm_commit_callback_t)(uint32_t generation, void *context);
 typedef struct system_pm_wake_plan
 {
     uint64_t gpio_mask;     /**< Starts with all registered pins. The callback may remove pins. */
-    int64_t deadline_us;    /**< Absolute esp_timer time or zero to leave the timer disabled. */
+    int64_t deadline_us;    /**< Absolute light-sleep deadline, zero disables the timer. */
+    bool deep_sleep;        /**< Use only the selected RTC inputs and restart on wake. */
 } system_pm_wake_plan_t;
 
 /**
@@ -194,6 +198,25 @@ esp_err_t system_pm_acquire_cpu_max_freq(void);
  * @return ESP_OK on success, otherwise an ESP-IDF error.
  */
 esp_err_t system_pm_release_cpu_max_freq(void);
+
+#if CONFIG_IDF_TARGET_ESP32S31
+/** @brief One connected standby window. IDF reports elapsed entry/exit time. */
+typedef struct system_pm_idle_stats
+{
+    int64_t elapsed_us;
+    int64_t sleep_us;
+    uint32_t cycles;
+} system_pm_idle_stats_t;
+
+/** @brief Enable DFS with automatic sleep initially inhibited. */
+esp_err_t system_pm_idle_init(void);
+/** @brief Release the interactive lock after arming the board's active-low inputs. */
+esp_err_t system_pm_idle_begin(uint64_t active_low_inputs);
+/** @brief Inhibit automatic sleep before restoring UI or preparing manual sleep. */
+esp_err_t system_pm_idle_end(system_pm_idle_stats_t *stats);
+/** @brief Disable automatic sleep after the control task has stopped. */
+esp_err_t system_pm_idle_deinit(void);
+#endif
 
 #ifdef __cplusplus
 }

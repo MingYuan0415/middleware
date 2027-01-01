@@ -21,6 +21,9 @@ typedef struct network_state
     unsigned failures;
     int64_t recheck_ms;
     bool probing;
+    bool wifi_idle;
+    unsigned wifi_requests;
+    int64_t demand_until_ms;
     void (*notify)(void);
 } network_state_t;
 
@@ -110,18 +113,66 @@ network_status_t network_service_get_status(void)
     return status;
 }
 
-network_status_t network_service_acquire(int64_t now_ms)
+bool network_service_wifi_idle(bool idle, int64_t now_ms)
 {
     NETWORK_LOCK();
+    const bool pause = idle && !s_network.wifi_requests && now_ms >= s_network.demand_until_ms;
+    s_network.wifi_idle = pause;
+    NETWORK_UNLOCK();
+    return pause;
+}
+
+static network_status_t _acquire_locked(int64_t now_ms)
+{
     network_status_t request = s_network.status;
+    if (s_network.wifi_idle)
+    {
+        request.route = request.phone_available ? NETWORK_ROUTE_PHONE : NETWORK_ROUTE_OFFLINE;
+        request.wifi_available = false;
+        return request;
+    }
     if (request.route == NETWORK_ROUTE_PHONE && request.wifi_available &&
             !s_network.probing && now_ms >= s_network.recheck_ms)
     {
         s_network.probing = true;
         request.route = NETWORK_ROUTE_WIFI;
     }
+    return request;
+}
+
+network_status_t network_service_acquire(int64_t now_ms)
+{
+    NETWORK_LOCK();
+    const network_status_t request = _acquire_locked(now_ms);
     NETWORK_UNLOCK();
     return request;
+}
+
+network_status_t network_service_request_begin(int64_t now_ms)
+{
+    NETWORK_LOCK();
+    const network_status_t request = _acquire_locked(now_ms);
+    if (request.route == NETWORK_ROUTE_WIFI)
+    {
+        ++s_network.wifi_requests;
+    }
+    else if (request.route == NETWORK_ROUTE_OFFLINE && s_network.wifi_idle)
+    {
+        /* Give association and the caller's retry a window to complete. */
+        s_network.demand_until_ms = now_ms + 30000;
+    }
+    NETWORK_UNLOCK();
+    return request;
+}
+
+void network_service_request_end(network_route_t route)
+{
+    if (route == NETWORK_ROUTE_WIFI)
+    {
+        NETWORK_LOCK();
+        --s_network.wifi_requests;
+        NETWORK_UNLOCK();
+    }
 }
 
 void network_service_report(network_status_t request, network_result_t result, int64_t now_ms)

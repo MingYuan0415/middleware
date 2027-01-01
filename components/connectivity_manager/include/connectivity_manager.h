@@ -239,6 +239,13 @@ esp_err_t connectivity_manager_suspend(uint32_t timeout_ms);
 esp_err_t connectivity_manager_resume(uint32_t timeout_ms);
 
 /**
+ * @brief Request reversible radio parking on the policy worker.
+ * @param idle True when screen-off clients have released Wi-Fi. Foreground
+ * commands take precedence. The saved Wi-Fi preference is preserved.
+ */
+void connectivity_manager_set_idle(bool idle);
+
+/**
  * @brief Request one foreground Wi-Fi scan.
  *
  * @param out_operation_id receives the admitted operation generation.

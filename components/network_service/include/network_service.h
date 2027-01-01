@@ -63,6 +63,20 @@ void network_service_set_phone(bool available, bool metered);
 network_status_t network_service_get_status(void);
 
 /**
+ * @brief Coordinate a screen-off radio pause with HTTP request admission.
+ * @param idle Request a pause, or release it before foreground work.
+ * @param now_ms Monotonic milliseconds.
+ * @return True when the Wi-Fi radio can be paused.
+ */
+bool network_service_wifi_idle(bool idle, int64_t now_ms);
+
+/** @brief Reserve the selected transport for the lifetime of an HTTP request. */
+network_status_t network_service_request_begin(int64_t now_ms);
+
+/** @brief Release a request after cleanup, including failed HTTP initialization. */
+void network_service_request_end(network_route_t route);
+
+/**
  * @brief Pin a new connection, allowing one real Wi-Fi attempt after backoff.
  * @param now_ms Monotonic milliseconds.
  * @return Request snapshot to pass once to network_service_report().

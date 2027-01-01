@@ -24,6 +24,9 @@ Public header `include/system_pm.h`:
 - `plan_wake` in `system_pm_config_t`: optional callback that may narrow the
   authorized GPIO mask and set an absolute timer deadline (`deadline_us`;
   zero leaves the timer disabled).
+- A `deep_sleep` plan skips digital inputs and the timer, requires a selected
+  RTC source, and calls `esp_deep_sleep_try_to_start`. Rejection returns for the
+  same cleanup, and success cold boots.
 - `system_pm_wake_event_t.sleep_us`: elapsed successful sleep time in
   microseconds.
 - If light sleep returns `ESP_ERR_SLEEP_REJECT`, the worker checks armed
@@ -35,6 +38,12 @@ Public header `include/system_pm.h`:
   the EXT1 mask combined with the digital pin bit and identifies the first
   confirmed source. The shared digital wake cause identifies one input
   marked `digital`. Its GPIO peripheral must stay powered during light sleep.
+- On ESP32-S31, `system_pm_idle_begin` arms active-low GPIO wake before
+  releasing the maximum CPU frequency lock. The scheduler can then scale
+  frequency and enter automatic light sleep. `system_pm_idle_end` reacquires
+  the lock before display recovery. The returned `system_pm_idle_stats_t`
+  estimates time in sleep calls, including entry, exit and rejected attempts.
+  Service suspension hooks belong to the manual path.
 
 ## Configuration and Dependencies
 
@@ -60,5 +69,6 @@ Public header `include/system_pm.h`:
 - `tests/host` exists; it covers configuration validation, init rollback,
   standby cycle/wake reason classification, hook/commit failure, cancellation,
   CPU frequency lock refcounting and deinit retry.
+- The host also covers manual deep-sleep rejection and digital-only wake plans.
 - The host does not cover real light-sleep entry and wake, RTC GPIO electrical
   behavior, or power consumption.

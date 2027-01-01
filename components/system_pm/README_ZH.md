@@ -14,9 +14,11 @@
 - `system_pm_acquire_cpu_max_freq()` / `release_cpu_max_freq()`：获取或释放最高频率 PM 锁。
 - 类型：`system_pm_config_t`、`system_pm_wake_source_t`、`system_pm_wake_event_t`、`system_pm_sleep_hook_t`、`system_pm_commit_guard_t`、`system_pm_wake_reason_t`、`system_pm_wake_plan_t`。
 - `system_pm_config_t` 中的 `plan_wake`：可选回调，可收窄授权的 GPIO 掩码并设置绝对定时器截止时间（`deadline_us`；为零则保持定时器关闭）。
+- `deep_sleep` 计划会跳过数字输入和定时器，要求至少选中一个 RTC 源，并调用 `esp_deep_sleep_try_to_start`。被拒绝时返回以执行相同的清理，成功时冷启动。
 - `system_pm_wake_event_t.sleep_us`：成功睡眠经过的时间，单位为微秒。
 - 轻睡眠返回 `ESP_ERR_SLEEP_REJECT` 时，worker 在恢复 GPIO 路由后检查已启用的专用输入。若按键仍按下，则上报 GPIO 唤醒事件，保留原始 `sleep_result`，`sleep_us` 为零。
 - worker 按触发极性为选中的 RTC 输入设置上拉或下拉，使其空闲时保持非触发电平。唤醒后先解除引脚保持并恢复数字 GPIO，再调用共享引脚的可选 `confirm` 回调检查设备锁存状态，最后恢复各外设。事件合并 EXT1 掩码与数字 GPIO 唤醒位，并标明首个确认的唤醒源。共用的数字唤醒原因可对应一个标记为 `digital` 的输入，轻睡眠期间须保持 GPIO 外设供电。
+- 在 ESP32-S31 上，`system_pm_idle_begin` 配好低电平 GPIO 唤醒后释放 CPU 最高频率锁，允许调度器动态调频和自动轻睡眠。`system_pm_idle_end` 会在显示恢复前重新加锁。返回的 `system_pm_idle_stats_t` 估算睡眠调用耗时，包含进入、退出和被拒绝的尝试。服务挂起钩子只在手动待机时运行。
 
 ## 配置与依赖
 
@@ -34,4 +36,5 @@
 ## 测试边界
 
 - `tests/host` 覆盖配置校验、初始化回滚、待机与唤醒原因分类、hook 与提交失败、取消、CPU 频率锁引用计数和反初始化重试。
+- 宿主还覆盖手动深度睡眠拒绝与仅数字输入唤醒计划。
 - 宿主不覆盖真实 light sleep 进入与唤醒、RTC GPIO 电气与功耗。

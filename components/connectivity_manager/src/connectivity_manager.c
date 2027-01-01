@@ -98,6 +98,8 @@ typedef struct manager_shared
     atomic_uint_fast64_t control_completed_generation;
     atomic_int control_result;
     atomic_bool worker_stopping;
+    atomic_bool idle_requested;
+    bool idle_suspended; /**< Worker-owned, distinct from explicit standby. */
     atomic_uint_fast64_t rollback_generation;
     event_bus_sub_handle_t wifi_status_subscription;
     event_bus_sub_handle_t wifi_scan_subscription;
@@ -1812,10 +1814,22 @@ static void _manager_process_command(manager_worker_t *worker,
                                          CONNECTIVITY_MANAGER_FAILURE_NONE);
         return;
     }
-    if (command->type >= MANAGER_COMMAND_SCAN && command->type <= MANAGER_COMMAND_FORGET_NETWORK &&
-            !_manager_prepare_command(worker, command))
+    if (command->type >= MANAGER_COMMAND_SCAN && command->type <= MANAGER_COMMAND_FORGET_NETWORK)
     {
-        return;
+        if (s_manager.idle_suspended)
+        {
+            const esp_err_t result = _manager_worker_resume(worker, CONNECTIVITY_MANAGER_RADIO_WAIT_MS);
+            if (result != ESP_OK)
+            {
+                _manager_publish_command_terminal(worker, command, result, CONNECTIVITY_MANAGER_FAILURE_RADIO_UNAVAILABLE);
+                return;
+            }
+            s_manager.idle_suspended = false;
+        }
+        if (!_manager_prepare_command(worker, command))
+        {
+            return;
+        }
     }
     switch (command->type)
     {
@@ -1846,6 +1860,7 @@ static void _manager_process_command(manager_worker_t *worker,
         _manager_command_cancel(worker, command);
         break;
     case MANAGER_COMMAND_SUSPEND:
+        s_manager.idle_suspended = false;
         control_result = _manager_worker_suspend(
                              worker, _manager_control_budget(command));
         atomic_store_explicit(&s_manager.control_result, control_result,
@@ -1856,6 +1871,7 @@ static void _manager_process_command(manager_worker_t *worker,
         xSemaphoreGive(s_manager.control_done);
         break;
     case MANAGER_COMMAND_RESUME:
+        s_manager.idle_suspended = false;
         control_result = _manager_worker_resume(
                              worker, _manager_control_budget(command));
         atomic_store_explicit(&s_manager.control_result, control_result,
@@ -1998,6 +2014,47 @@ static void _manager_reconcile_radio(manager_worker_t *worker)
     }
 }
 
+void connectivity_manager_set_idle(bool idle)
+{
+    if (_manager_api_acquire())
+    {
+        if (atomic_exchange(&s_manager.idle_requested, idle) != idle)
+        {
+            _manager_wake();
+        }
+        _manager_api_release();
+    }
+}
+
+static void _manager_apply_idle(manager_worker_t *worker)
+{
+    if (worker->radio_retry_ms)
+    {
+        return;
+    }
+    const bool idle = atomic_load(&s_manager.idle_requested);
+    if (!idle && s_manager.idle_suspended)
+    {
+        if (_manager_worker_resume(worker, CONNECTIVITY_MANAGER_RADIO_WAIT_MS) == ESP_OK)
+        {
+            s_manager.idle_suspended = false;
+        }
+        else if (!worker->radio_retry_ms)
+        {
+            worker->lifecycle = MANAGER_RESUMING;
+            manager_radio_schedule_retry(worker);
+        }
+    }
+    else if (idle && worker->lifecycle == MANAGER_RUNNING && worker->desired_enabled &&
+             worker->radio_use != MANAGER_RADIO_PARKED && !worker->pending_command_valid &&
+             !atomic_load(&s_manager.outstanding) && worker->operation_kind == MANAGER_OPERATION_NONE &&
+             worker->mode != MANAGER_MODE_MANUAL && worker->mode != MANAGER_MODE_FOREGROUND)
+    {
+        s_manager.idle_suspended = true;
+        (void)_manager_worker_suspend(worker, CONNECTIVITY_MANAGER_RADIO_WAIT_MS);
+    }
+}
+
 static void _manager_worker_run(void *argument)
 {
     (void)argument;
@@ -2015,6 +2072,7 @@ static void _manager_worker_run(void *argument)
     while (!stop)
     {
         _manager_reconcile_radio(worker);
+        _manager_apply_idle(worker);
         (void)_manager_flush_terminal_outbox();
         _manager_continue_policy(worker);
         const TickType_t wait = s_manager.terminal_outbox_count ? 1U :

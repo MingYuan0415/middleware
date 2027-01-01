@@ -75,6 +75,11 @@ attempt and is wiped together with the worker credentials.
 `wifi_service_request_connect()` is the same call with the compiled retry limit
 and phase deadlines.
 
+On ESP32-S31, `CONFIG_WIFI_SERVICE_ITWT_EXPERIMENT` enables one individual
+TWT request on the first IP acquisition of each HE20 association. It is off
+by default. The setup event reports the AP's response and negotiated interval.
+A failed negotiation keeps the driver's ordinary modem power saving policy.
+
 ## Verification boundary
 
 `tests/connectivity` links the real executor and manager with a controlled radio

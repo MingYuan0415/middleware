@@ -5,6 +5,12 @@
 #include <stdint.h>
 #include <string.h>
 
+#if CONFIG_WIFI_SERVICE_ITWT_EXPERIMENT
+    #define DBG_TAG "wifi_service"
+    #include "mt_log.h"
+    #include "esp_wifi_he.h"
+#endif
+
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_netif_defaults.h"
@@ -334,6 +340,65 @@ static bool _wifi_service_port_map_ip_event(
     return mapped;
 }
 
+#if CONFIG_WIFI_SERVICE_ITWT_EXPERIMENT
+/* All notifications run on the default event loop. Each association gets
+ * one attempt, even if DHCP renews the address. The driver owns teardown. */
+static void _wifi_service_port_itwt(esp_event_base_t base, int32_t id,
+                                    const void *data, uint32_t epoch)
+{
+    static uint32_t requested_epoch;
+    if (base == WIFI_EVENT)
+    {
+        if (id == WIFI_EVENT_STA_CONNECTED || id == WIFI_EVENT_STA_DISCONNECTED)
+        {
+            requested_epoch = 0;
+        }
+        else if (id == WIFI_EVENT_ITWT_SETUP && data)
+        {
+            const wifi_event_sta_itwt_setup_t *setup = data;
+            LOG_I("iTWT %s status=%u flow=%u interval_us=%llu",
+                  setup->status == 1 ? "accepted" : "fallback",
+                  (unsigned)setup->status, (unsigned)setup->config.flow_id,
+                  (unsigned long long)setup->config.wake_invl_mant << setup->config.wake_invl_expn);
+        }
+        else if (id == WIFI_EVENT_ITWT_TEARDOWN && data)
+        {
+            const wifi_event_sta_itwt_teardown_t *teardown = data;
+            LOG_I("iTWT teardown flow=%u", (unsigned)teardown->flow_id);
+        }
+        return;
+    }
+    if (id != IP_EVENT_STA_GOT_IP || requested_epoch == epoch)
+    {
+        return;
+    }
+    requested_epoch = epoch;
+    wifi_phy_mode_t phymode = WIFI_PHY_MODE_11B;
+    if (esp_wifi_sta_get_negotiated_phymode(&phymode) != ESP_OK ||
+            phymode != WIFI_PHY_MODE_HE20)
+    {
+        return;
+    }
+    /* WIFI_PS_MIN_MODEM remains the fallback when ITWT is not available. */
+    wifi_itwt_setup_config_t config =
+    {
+        .setup_cmd = TWT_REQUEST,
+        .flow_id = 0,
+        .twt_id = 0,
+        .flow_type = 0,
+        .min_wake_dura = 255,
+        .wake_duration_unit = 0,
+        .wake_invl_expn = 10,
+        .wake_invl_mant = 512,
+        .trigger = 1,
+        .timeout_time_ms = 5000,
+    };
+    esp_err_t result = esp_wifi_sta_itwt_setup(&config);
+    LOG_I("itwt setup request flow_id=%u result=%s",
+          (unsigned)config.flow_id, esp_err_to_name(result));
+}
+#endif
+
 static void _wifi_service_port_event_handler(void *argument,
         esp_event_base_t event_base, int32_t event_id, void *event_data)
 {
@@ -349,6 +414,9 @@ static void _wifi_service_port_event_handler(void *argument,
 
     if (submit && event_base == WIFI_EVENT)
     {
+#if CONFIG_WIFI_SERVICE_ITWT_EXPERIMENT
+        _wifi_service_port_itwt(event_base, event_id, event_data, epoch);
+#endif
         submit = _wifi_service_port_map_wifi_event(
                      event_id, event_data, &event);
     }
@@ -371,6 +439,12 @@ static void _wifi_service_port_event_handler(void *argument,
     if (submit)
     {
         (void)wifi_service_port_submit_event(&event);
+#if CONFIG_WIFI_SERVICE_ITWT_EXPERIMENT
+        if (event_base == IP_EVENT)
+        {
+            _wifi_service_port_itwt(event_base, event_id, event_data, epoch);
+        }
+#endif
     }
 }
 
