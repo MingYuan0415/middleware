@@ -10,7 +10,7 @@
 
 - `weather_service_init()` / `deinit()` / `suspend()` / `resume()`：生命周期与待机。
 - `weather_service_set_network_ready()` 通知路由就绪状态与代次。首次就绪或代次变化时启动定位会话并使过期工作失效。定位和各数据集请求的单次预算为 12 秒。`network_service` 选择传输路径。手机共享要求 HTTPS 与可信时钟，私有 HTTP 端点仅限 Wi-Fi。
-- `weather_service_request_refresh()`：请求一次用户发起的刷新，受本地与上游 Retry-After 限制。
+- `weather_service_request_refresh()`：请求一次用户发起的刷新，受本地与上游 Retry-After 限制。待机已暂停 Wi-Fi 且手机路由不可用时，定时刷新到期或手动刷新获准后会请求 Wi-Fi 重连，路由就绪后才发起 HTTP 请求。
 - `weather_service_notify_time_changed()`：时间同步后通知 worker 重新评估快照新鲜度。
 - `weather_service_get_status()`：小型状态快照。
 - `weather_service_set_phone_location()` 持久化或清除手机坐标。

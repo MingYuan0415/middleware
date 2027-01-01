@@ -8,6 +8,7 @@ Selects an Internet route for each new weather or music transfer. The runtime ow
 
 - `network_service_set_wifi()` supplies the IPv4 lease. Zero clears it. `network_service_set_phone()` supplies the authorized sharing and metering levels.
 - `network_service_get_status()` copies the current preference. A route or active Wi-Fi address change advances the generation. Metering alone preserves it.
+- `network_service_wifi_idle()` allows a pause when Wi-Fi requests have finished and the reassociation interval has expired. `network_service_wifi_parked()` reports a standby pause with no phone route. In that state, consumers waiting for a route can call `network_service_request_wifi()` to allow 30 seconds for reassociation.
 - `network_service_acquire()` pins a path. Report each outcome with the acquired snapshot and monotonic milliseconds via `network_service_report()`. Stale completions have no effect.
 - `network_request_init()` checks clock quality for HTTPS and creates a `network_http` client on the selected path. On success the caller owns cleanup and borrows the client. On failure it owns no transport. Audio reports validated headers through `network_request_connected()`. After cancellation callers drain, the owner calls `network_request_finish()` once.
 

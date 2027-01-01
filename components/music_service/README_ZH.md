@@ -12,7 +12,7 @@ MicroTech 的 QQ 音乐账号、曲库、封面、歌词与流媒体播放服务
 
 - `music_service_init()` / `music_service_deinit()`、
   `music_service_set_network_ready()`、`music_service_set_time_ready()` 与
-  `music_service_retry()`。
+  `music_service_retry()`。待机已暂停 Wi-Fi 且手机共享不可用时，重试或尝试登录可请求 Wi-Fi 重连。登录仍需等待路由和时钟就绪。
 - 扫码登录：`music_service_login_begin()`、`music_service_login_qr_acquire()`、
   `music_service_login_cancel()`、`music_service_logout()` 与
   `music_service_reset_persisted_state()`。

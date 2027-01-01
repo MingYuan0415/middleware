@@ -8,6 +8,7 @@
 
 - `network_service_set_wifi()` 提交 IPv4 地址，零表示断开。`network_service_set_phone()` 提交已授权的共享状态与计费标记。
 - `network_service_get_status()` 复制首选路由。切换路由或更换当前 Wi-Fi 地址会推进代次。仅计费标记变化时保持代次。
+- Wi-Fi 请求全部结束且重连等待期已过时，`network_service_wifi_idle()` 允许暂停。待机已暂停 Wi-Fi 且手机路由不可用时，`network_service_wifi_parked()` 返回真。此时等待路由的服务可调用 `network_service_request_wifi()` 为重连预留 30 秒。
 - `network_service_acquire()` 为请求选定路径。使用原始快照与单调毫秒时间调用 `network_service_report()` 上报结果。过时代次的结果会被忽略。
 - `network_request_init()` 为 HTTPS 检查时钟可信度并在选定路径创建 `network_http` 客户端。成功时调用者负责回收并借用客户端，失败时无需释放传输资源。音频通过 `network_request_connected()` 报告已验证的响应头。等待取消调用结束后，由所有者调用一次 `network_request_finish()`。
 

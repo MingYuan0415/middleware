@@ -17,7 +17,9 @@ Public header `include/weather_service.h`:
   `network_service` selects the transport. Phone sharing requires HTTPS and
   a trusted clock. Private HTTP endpoints are Wi-Fi only.
 - `weather_service_request_refresh()`: requests one user-initiated refresh,
-  limited by the local and upstream Retry-After.
+  limited by the local and upstream Retry-After. If standby has paused
+  Wi-Fi and no phone route is available, a scheduled refresh or accepted
+  manual request asks Wi-Fi to reconnect. HTTP waits for a ready route.
 - `weather_service_notify_time_changed()`: asks the worker to re-evaluate
   snapshot freshness after time synchronization.
 - `weather_service_get_status()`: small status snapshot.

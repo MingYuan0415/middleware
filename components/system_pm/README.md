@@ -41,9 +41,15 @@ Public header `include/system_pm.h`:
 - On ESP32-S31, `system_pm_idle_begin` arms active-low GPIO wake before
   releasing the maximum CPU frequency lock. The scheduler can then scale
   frequency and enter automatic light sleep. `system_pm_idle_end` reacquires
-  the lock before display recovery. The returned `system_pm_idle_stats_t`
-  estimates time in sleep calls, including entry, exit and rejected attempts.
-  Service suspension hooks belong to the manual path.
+  the lock before display recovery. `system_pm_idle_available` reports
+  automatic idle availability. In the DFS-only fallback,
+  `system_pm_idle_begin` returns `ESP_ERR_NOT_SUPPORTED` and the interactive
+  CPU lock remains held. `system_pm_idle_stats_t.elapsed_us` covers the
+  entire idle window. When both `CONFIG_PM_LIGHT_SLEEP_CALLBACKS` and
+  `CONFIG_ESP_SLEEP_DEBUG` are enabled, `cycles` counts successful sleep
+  calls and `sleep_us` includes their entry and exit overhead. With measurement
+  disabled, `sleep_us` and `cycles` remain zero. Service suspension hooks
+  belong to the manual path.
 
 ## Configuration and Dependencies
 
@@ -70,5 +76,7 @@ Public header `include/system_pm.h`:
   standby cycle/wake reason classification, hook/commit failure, cancellation,
   CPU frequency lock refcounting and deinit retry.
 - The host also covers manual deep-sleep rejection and digital-only wake plans.
+  It also exercises pin rollback, lock ordering, rejected attempts and the
+  DFS-only fallback.
 - The host does not cover real light-sleep entry and wake, RTC GPIO electrical
   behavior, or power consumption.

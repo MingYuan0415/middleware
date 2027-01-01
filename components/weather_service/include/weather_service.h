@@ -351,6 +351,7 @@ esp_err_t weather_service_set_network_ready(bool ready,
 
 /**
  * @brief Request one user-initiated refresh cycle.
+ * @note An accepted request can bring Wi-Fi out of standby. HTTP waits for a ready route.
  *
  * @return ESP_OK when queued; ESP_ERR_INVALID_STATE when the service cannot
  *         currently execute a refresh; ESP_ERR_TIMEOUT when limited locally

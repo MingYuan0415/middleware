@@ -3,6 +3,7 @@
 
 #include "weather_service.h"
 #include "weather_service_internal.h"
+#include "network_service.h"
 #include "nv_storage.h"
 #include "nvs.h"
 
@@ -1345,7 +1346,7 @@ static int64_t _weather_kind_due_ms(weather_service_kind_t kind, bool anchor, bo
 
 static int64_t _weather_network_due_locked(bool force)
 {
-    if (!s_weather.network_ready)
+    if (!s_weather.network_ready && !network_service_wifi_parked())
     {
         return INT64_MAX;
     }
@@ -1551,7 +1552,14 @@ static uint32_t _weather_worker_wait_ms(void)
         const int64_t now_ms = weather_service_port_now_milliseconds();
         const int64_t expiry = _weather_expiry_wait_seconds_locked(weather_service_port_now_seconds());
         const int64_t due = _weather_network_due_locked(s_weather.force_refresh);
-        if (due != INT64_MAX)
+        const bool backing_off = s_weather.internal_retry_due_ms > now_ms && !s_weather.force_refresh;
+        if (!s_weather.network_ready && due <= now_ms && !backing_off)
+        {
+            /* Keep the old session's refresh deadline across a radio pause.
+             * Wait for a usable route before attempting HTTP. */
+            (void)network_service_request_wifi(now_ms);
+        }
+        else if (due != INT64_MAX)
         {
             wait_ms = due - now_ms;
         }
@@ -1560,7 +1568,6 @@ static uint32_t _weather_worker_wait_ms(void)
         {
             wait_ms = s_weather.account_retry_due_ms - now_ms;
         }
-        const bool backing_off = s_weather.internal_retry_due_ms > now_ms && !s_weather.force_refresh;
         if (backing_off)
         {
             wait_ms = s_weather.internal_retry_due_ms - now_ms;
@@ -2544,8 +2551,8 @@ esp_err_t weather_service_request_refresh(void)
     }
     int64_t now_ms = weather_service_port_now_milliseconds();
     xSemaphoreTake(s_weather.mutex, portMAX_DELAY);
-    if (!s_weather.config.configured || !s_weather.network_ready ||
-            s_weather.suspended || s_weather.stopping)
+    if (!s_weather.config.configured || s_weather.suspended || s_weather.stopping ||
+            (!s_weather.network_ready && !network_service_wifi_parked()))
     {
         xSemaphoreGive(s_weather.mutex);
         _weather_lifecycle_leave();
@@ -2559,6 +2566,12 @@ esp_err_t weather_service_request_refresh(void)
         xSemaphoreGive(s_weather.mutex);
         _weather_lifecycle_leave();
         return ESP_ERR_TIMEOUT;
+    }
+    if (!s_weather.network_ready && !network_service_request_wifi(now_ms))
+    {
+        xSemaphoreGive(s_weather.mutex);
+        _weather_lifecycle_leave();
+        return ESP_ERR_INVALID_STATE;
     }
     s_weather.last_manual_refresh_ms = now_ms;
     s_weather.force_refresh = true;

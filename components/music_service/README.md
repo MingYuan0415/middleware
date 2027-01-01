@@ -13,7 +13,9 @@ audio I/O itself.
 
 - `music_service_init()` / `music_service_deinit()`,
   `music_service_set_network_ready()`, `music_service_set_time_ready()`, and
-  `music_service_retry()`.
+  `music_service_retry()`. A retry or login attempt can request Wi-Fi
+  reassociation if standby has paused it and phone sharing is unavailable.
+  Login still requires a ready route and clock.
 - QR login: `music_service_login_begin()`, `music_service_login_qr_acquire()`,
   `music_service_login_cancel()`, `music_service_logout()`, and
   `music_service_reset_persisted_state()`.

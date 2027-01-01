@@ -83,6 +83,7 @@ add_executable(weather_service_worker_test
     weather_service_worker_test.c
     weather_service_worker_fakes.c
     "${INTEGRATION_HOST}/host_freertos.c"
+    ../../../network_service/src/network_service.c
     "${WEATHER_DIR}/src/weather_service.c")
 target_include_directories(weather_service_worker_test PRIVATE
     "${WEATHER_DIR}/../nv_storage/include"
@@ -90,7 +91,8 @@ target_include_directories(weather_service_worker_test PRIVATE
     include
     "${INTEGRATION_HOST}/include"
     "${WEATHER_DIR}/include"
-    "${WEATHER_DIR}/src")
+    "${WEATHER_DIR}/src"
+    ../../../network_service/include)
 target_compile_definitions(weather_service_worker_test PRIVATE
     WEATHER_SERVICE_TESTING=1
     _DEFAULT_SOURCE

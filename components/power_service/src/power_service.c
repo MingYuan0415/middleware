@@ -80,6 +80,12 @@ static bool s_battery_active;
 static bool s_refresh;
 static power_service_stats_t s_stats;
 static int64_t s_current_sum[POWER_MODE_COUNT];
+static struct
+{
+    uint32_t samples;
+    int64_t current_sum;
+    bool active;
+} s_idle_start;
 static int64_t s_mode_since_ms;
 static power_mode_t s_mode;
 static power_service_irq_event_t s_pending_irq_event;
@@ -288,6 +294,7 @@ void power_service_set_display_mode(power_mode_t mode)
             s_refresh = true;
         }
         s_mode = mode;
+        s_idle_start.active = false;
         worker = _pin_worker_locked();
     }
     taskEXIT_CRITICAL(&s_state_lock);
@@ -306,12 +313,32 @@ static void _move_sleep_from_screen_off_locked(int64_t sleep_us)
     s_stats.modes[POWER_MODE_STANDBY].duration_ms += elapsed;
 }
 
+void power_service_begin_idle(void)
+{
+    taskENTER_CRITICAL(&s_state_lock);
+    s_idle_start.active = s_initialized && s_mode == POWER_MODE_SCREEN_OFF;
+    s_idle_start.samples = s_stats.modes[POWER_MODE_SCREEN_OFF].samples;
+    s_idle_start.current_sum = s_current_sum[POWER_MODE_SCREEN_OFF];
+    taskEXIT_CRITICAL(&s_state_lock);
+}
+
 void power_service_record_idle(int64_t sleep_us)
 {
     taskENTER_CRITICAL(&s_state_lock);
     if (s_initialized)
     {
         _move_sleep_from_screen_off_locked(sleep_us);
+        /* The gauge averages over a window. Only attribute its readings to
+         * connected standby if the scheduler actually entered light sleep. */
+        if (s_idle_start.active && sleep_us > 0)
+        {
+            power_mode_usage_t *off = &s_stats.modes[POWER_MODE_SCREEN_OFF];
+            s_stats.modes[POWER_MODE_STANDBY].samples += off->samples - s_idle_start.samples;
+            s_current_sum[POWER_MODE_STANDBY] += s_current_sum[POWER_MODE_SCREEN_OFF] - s_idle_start.current_sum;
+            off->samples = s_idle_start.samples;
+            s_current_sum[POWER_MODE_SCREEN_OFF] = s_idle_start.current_sum;
+        }
+        s_idle_start.active = false;
     }
     taskEXIT_CRITICAL(&s_state_lock);
 }
@@ -1022,6 +1049,7 @@ esp_err_t power_service_init(const power_service_config_t *config)
         0
     };
     memset(s_current_sum, 0, sizeof(s_current_sum));
+    s_idle_start.active = false;
     s_mode = POWER_MODE_ACTIVE;
     s_mode_since_ms = esp_timer_get_time() / 1000;
 

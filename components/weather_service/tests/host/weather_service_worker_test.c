@@ -1,6 +1,7 @@
 #include "weather_service.h"
 #include "weather_service_host.h"
 #include "weather_service_test_hooks.h"
+#include "network_service.h"
 
 #include "esp_heap_caps.h"
 #include "host_freertos.h"
@@ -1742,6 +1743,69 @@ static void _test_phone_change_during_refresh(void)
     assert(weather_host_cache_writes() == 0U);
 }
 
+static bool _park_wifi(void)
+{
+    return network_service_wifi_idle(true, weather_service_port_now_milliseconds());
+}
+
+static void _test_wifi_demand_wake(void)
+{
+    network_service_reset();
+    _start();
+    weather_host_set_monotonic_milliseconds(0);
+    weather_host_set_wall_seconds(1000);
+    assert(weather_service_request_refresh() == ESP_ERR_INVALID_STATE);
+    network_service_set_wifi(1U);
+    assert(weather_service_set_network_ready(true, UINT32_C(0x01020304)) ==
+           ESP_OK);
+    assert(_wait_for_retry(WEATHER_SERVICE_STATE_LOCATING, 3U, 4000U));
+    _advance_and_wake(2400);
+    assert(_wait_for_state(WEATHER_SERVICE_STATE_READY, 4000U));
+    unsigned waits = _wait_for_sleep(600000U, 0U);
+
+    assert(_park_wifi());
+    network_service_set_wifi(0U);
+    assert(weather_service_set_network_ready(false, 0U) == ESP_OK);
+    assert(_wait_for_state(WEATHER_SERVICE_STATE_WAITING_NETWORK, 4000U));
+    waits = _wait_for_sleep(600000U, waits);
+    assert(_park_wifi());
+    _advance_and_wake(599000);
+    waits = _wait_for_sleep(1000U, waits);
+    assert(_park_wifi());
+    _advance_and_wake(1000);
+    /* Only the cached alerts' expiry remains scheduled while waiting for a route. */
+    _wait_for_sleep(3601000U, waits);
+    assert(!_park_wifi());
+    assert(weather_host_location_requests() == 1U);
+    for (weather_service_kind_t kind = WEATHER_SERVICE_KIND_CURRENT;
+            kind < WEATHER_SERVICE_KIND_COUNT; ++kind)
+    {
+        assert(weather_host_weather_requests(kind) == 1U);
+    }
+
+    network_service_set_wifi(1U);
+    assert(weather_service_set_network_ready(true, UINT32_C(0x05060708)) ==
+           ESP_OK);
+    assert(_wait_for_retry(WEATHER_SERVICE_STATE_LOCATING, 3U, 4000U));
+    _advance_and_wake(2400);
+    assert(_wait_for_requests(WEATHER_SERVICE_KIND_ALERTS, 2U, 4000U));
+    assert(_wait_for_state(WEATHER_SERVICE_STATE_READY, 4000U));
+    assert(weather_host_location_requests() == 2U);
+
+    /* Reassociation gets 30 seconds to finish before the radio can park again. */
+    assert(!_park_wifi());
+    _advance_and_wake(30000);
+    assert(_park_wifi());
+    network_service_set_wifi(0U);
+    assert(weather_service_set_network_ready(false, 0U) == ESP_OK);
+    assert(_wait_for_state(WEATHER_SERVICE_STATE_WAITING_NETWORK, 4000U));
+    assert(_park_wifi());
+    assert(weather_service_request_refresh() == ESP_OK);
+    assert(!_park_wifi());
+    _stop();
+    network_service_reset();
+}
+
 int main(void)
 {
     _test_phone_location();
@@ -1787,6 +1851,7 @@ int main(void)
     _test_suspend_retry_waits_for_parse();
     _test_deinit_uses_one_timeout_budget();
     _test_http_cancellation_races();
+    _test_wifi_demand_wake();
     puts("weather worker host tests passed");
     return 0;
 }

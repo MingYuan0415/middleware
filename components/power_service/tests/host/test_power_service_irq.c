@@ -98,12 +98,12 @@ static bool _power_available(void)
 static esp_err_t _power_get_info(power_info_t *info)
 {
     assert(info != NULL);
-    static const int16_t currents[] = {52, -125};
+    static const int16_t currents[] = {52, -125, 0, -37};
     const unsigned sample = atomic_load(&s_sample_calls);
     *info = (power_info_t)
     {
         .battery_voltage_mv = 4012U,
-        .battery_current_ma = sample < 2U ? currents[sample] : 0,
+        .battery_current_ma = sample < sizeof(currents) / sizeof(currents[0]) ? currents[sample] : 0,
         .battery_current_valid = true,
         .battery_percent = 73,
         .is_charging = true,
@@ -1007,6 +1007,7 @@ int main(void)
     assert(atomic_load_explicit(&s_irq_poll_calls, memory_order_acquire) ==
            paused_polls);
 
+    power_service_begin_idle();
     assert(power_service_resume(500U) == ESP_OK);
     assert(_wait_for_count(&s_sample_calls, paused_samples + 1U));
     assert(_wait_for_count(&s_irq_poll_calls, paused_polls + 1U));
@@ -1014,6 +1015,19 @@ int main(void)
     assert(power_service_get_snapshot(&sample) == ESP_OK && sample.valid);
     assert(sample.info.battery_current_valid && sample.info.battery_current_ma == 0);
     assert(sample.battery_power_mw == 0U);
+    power_service_record_idle(0);
+    power_service_begin_idle();
+    assert(power_service_resume(500U) == ESP_OK);
+    assert(_wait_for_count(&s_sample_calls, paused_samples + 2U));
+    assert(power_service_suspend(500U) == ESP_OK);
+    power_service_record_idle(3000);
+    power_service_stats_t stats;
+    assert(power_service_get_stats(&stats) == ESP_OK);
+    assert(stats.modes[POWER_MODE_STANDBY].samples == 1U);
+    assert(stats.modes[POWER_MODE_STANDBY].average_ma == -37);
+    assert(stats.modes[POWER_MODE_SCREEN_OFF].samples == 1U);
+    assert(stats.modes[POWER_MODE_SCREEN_OFF].average_ma == 0);
+    assert(stats.wake_count == 2U);
     assert(power_service_resume(500U) == ESP_OK);
     assert(power_service_deinit() == ESP_OK);
     assert(host_freertos_wait_for_tasks(1000U));

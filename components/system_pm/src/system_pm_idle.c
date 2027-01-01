@@ -8,20 +8,29 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 
+#define SYSTEM_PM_MEASURE_IDLE (CONFIG_PM_LIGHT_SLEEP_CALLBACKS && CONFIG_ESP_SLEEP_DEBUG)
+
+#if SYSTEM_PM_MEASURE_IDLE
+    #include "esp_private/esp_sleep_internal.h"
+#endif
+
 static esp_pm_lock_handle_t s_awake;
 static uint64_t s_inputs;
 static bool s_idle;
 static bool s_automatic;
 static int64_t s_started_us;
+
+#if SYSTEM_PM_MEASURE_IDLE
 static portMUX_TYPE s_stats_lock = portMUX_INITIALIZER_UNLOCKED;
 static system_pm_idle_stats_t s_stats;
+static esp_sleep_context_t s_entry;
 
-#if CONFIG_PM_LIGHT_SLEEP_CALLBACKS
-/* Called inside IDF's idle critical section. Publish elapsed time only. */
+/* IDF reports positive elapsed time even on rejection. Its wake cause may
+ * still describe the last deep boot, so use the current request result. */
 static esp_err_t IRAM_ATTR _idle_exit(int64_t elapsed_us, void *context)
 {
     (void)context;
-    if (elapsed_us > 0)
+    if (elapsed_us > 0 && s_entry.sleep_request_result == ESP_OK)
     {
         portENTER_CRITICAL(&s_stats_lock);
         ++s_stats.cycles;
@@ -36,6 +45,9 @@ static esp_pm_sleep_cbs_register_config_t s_callbacks = {.exit_cb = _idle_exit};
 
 static void _idle_disarm(void)
 {
+#if SYSTEM_PM_MEASURE_IDLE
+    esp_sleep_set_sleep_context(NULL);
+#endif
     while (s_inputs)
     {
         const int pin = __builtin_ctzll(s_inputs);
@@ -72,7 +84,7 @@ esp_err_t system_pm_idle_init(void)
         .light_sleep_enable = true,
 #endif
     };
-#if CONFIG_PM_LIGHT_SLEEP_CALLBACKS
+#if SYSTEM_PM_MEASURE_IDLE
     if (pm.light_sleep_enable && esp_pm_light_sleep_register_cbs(&s_callbacks) != ESP_OK)
     {
         pm.light_sleep_enable = false;
@@ -81,14 +93,14 @@ esp_err_t system_pm_idle_init(void)
     result = esp_pm_configure(&pm);
     if (result != ESP_OK && pm.light_sleep_enable)
     {
-#if CONFIG_PM_LIGHT_SLEEP_CALLBACKS
+#if SYSTEM_PM_MEASURE_IDLE
         esp_pm_light_sleep_unregister_cbs(&s_callbacks);
 #endif
         LOG_W("automatic sleep unavailable (%d), using DFS", (int)result);
         pm.light_sleep_enable = false;
         result = esp_pm_configure(&pm);
     }
-    s_automatic = pm.light_sleep_enable;
+    s_automatic = result == ESP_OK && pm.light_sleep_enable;
     if (s_automatic)
     {
         /* esp_pm_configure seeds a zero-length tickless timer. The first
@@ -104,13 +116,22 @@ esp_err_t system_pm_idle_init(void)
     return result;
 }
 
+bool system_pm_idle_available(void)
+{
+    return s_automatic;
+}
+
 esp_err_t system_pm_idle_begin(uint64_t active_low_inputs)
 {
     if (!s_awake || !active_low_inputs)
     {
         return ESP_ERR_INVALID_STATE;
     }
-    if (s_idle || !s_automatic)
+    if (!s_automatic)
+    {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    if (s_idle)
     {
         return ESP_OK;
     }
@@ -133,6 +154,9 @@ esp_err_t system_pm_idle_begin(uint64_t active_low_inputs)
     if (result == ESP_OK)
     {
         s_started_us = esp_timer_get_time();
+#if SYSTEM_PM_MEASURE_IDLE
+        esp_sleep_set_sleep_context(&s_entry);
+#endif
         result = esp_pm_lock_release(s_awake);
     }
     if (result != ESP_OK)
@@ -157,18 +181,22 @@ esp_err_t system_pm_idle_end(system_pm_idle_stats_t *stats)
     }
     s_idle = false;
     _idle_disarm();
+    system_pm_idle_stats_t window = {0};
+#if SYSTEM_PM_MEASURE_IDLE
     portENTER_CRITICAL(&s_stats_lock);
-    system_pm_idle_stats_t window = s_stats;
+    window = s_stats;
     s_stats = (system_pm_idle_stats_t)
     {
         0
     };
     portEXIT_CRITICAL(&s_stats_lock);
+#endif
     window.elapsed_us = esp_timer_get_time() - s_started_us;
     if (stats)
     {
         *stats = window;
     }
+#if SYSTEM_PM_MEASURE_IDLE
     if (!window.cycles && window.elapsed_us > 1000000)
     {
         esp_pm_lock_stats_t locks[ESP_PM_LOCK_MAX];
@@ -180,6 +208,7 @@ esp_err_t system_pm_idle_end(system_pm_idle_stats_t *stats)
                   (unsigned)locks[ESP_PM_NO_LIGHT_SLEEP].acquired);
         }
     }
+#endif
     return ESP_OK;
 }
 
@@ -204,7 +233,7 @@ esp_err_t system_pm_idle_deinit(void)
     {
         return result;
     }
-#if CONFIG_PM_LIGHT_SLEEP_CALLBACKS
+#if SYSTEM_PM_MEASURE_IDLE
     if (s_automatic)
     {
         esp_pm_light_sleep_unregister_cbs(&s_callbacks);

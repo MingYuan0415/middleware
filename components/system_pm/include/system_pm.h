@@ -200,7 +200,7 @@ esp_err_t system_pm_acquire_cpu_max_freq(void);
 esp_err_t system_pm_release_cpu_max_freq(void);
 
 #if CONFIG_IDF_TARGET_ESP32S31
-/** @brief One connected standby window. IDF reports elapsed entry/exit time. */
+/** @brief Successful automatic sleep calls in one connected standby window. */
 typedef struct system_pm_idle_stats
 {
     int64_t elapsed_us;
@@ -210,6 +210,8 @@ typedef struct system_pm_idle_stats
 
 /** @brief Enable DFS with automatic sleep initially inhibited. */
 esp_err_t system_pm_idle_init(void);
+/** @brief True when automatic sleep is available for a suspended display. */
+bool system_pm_idle_available(void);
 /** @brief Release the interactive lock after arming the board's active-low inputs. */
 esp_err_t system_pm_idle_begin(uint64_t active_low_inputs);
 /** @brief Inhibit automatic sleep before restoring UI or preparing manual sleep. */

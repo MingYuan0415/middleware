@@ -70,6 +70,16 @@ network_status_t network_service_get_status(void);
  */
 bool network_service_wifi_idle(bool idle, int64_t now_ms);
 
+/** @brief True when standby paused Wi-Fi and no phone route can serve a request. */
+bool network_service_wifi_parked(void);
+
+/**
+ * @brief Request reassociation for work gated on network readiness.
+ * @param now_ms Monotonic milliseconds.
+ * @return True when a standby pause can be lifted for this demand.
+ */
+bool network_service_request_wifi(int64_t now_ms);
+
 /** @brief Reserve the selected transport for the lifetime of an HTTP request. */
 network_status_t network_service_request_begin(int64_t now_ms);
 

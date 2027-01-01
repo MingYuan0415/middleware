@@ -21,6 +21,11 @@ uint32_t esp_random(void)
     return 1;
 }
 
+int64_t esp_timer_get_time(void)
+{
+    return 1000000;
+}
+
 BaseType_t xSemaphoreTake(SemaphoreHandle_t semaphore, TickType_t timeout)
 {
     assert(semaphore == s_music.lock && timeout == portMAX_DELAY && !s_locked);
@@ -130,6 +135,14 @@ int main(void)
     s_music.lock = &lock;
     s_music.api_queue = &commands;
     s_music.initialized = true;
+    network_service_set_wifi(1U);
+    assert(network_service_wifi_idle(true, 1000));
+    network_service_set_wifi(0);
+    assert(music_service_lock() == ESP_OK);
+    assert(!_music_service_request_network_locked());
+    music_service_unlock();
+    assert(!network_service_wifi_idle(true, 1000));
+    network_service_reset();
     s_music.credential_state = MUSIC_CREDENTIAL_VALIDATED;
     s_music.credential_generation = 1U;
     s_music.status.state = MUSIC_SERVICE_STATE_READY;

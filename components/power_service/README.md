@@ -43,6 +43,10 @@ Public header `include/power_service.h`:
   sleep_us)`: tracks display transitions, suppresses foreground magnetometer
   work while the screen is off, attributes measured sleep time to standby, and
   records wake sources including failures.
+- `power_service_begin_idle()` and `power_service_record_idle(sleep_us)`
+  mark an automatic idle window. A positive sleep duration assigns the
+  window's signed current samples to standby. With zero measured sleep,
+  the samples stay in the screen-off statistics. Wake counts are independent.
 - `power_service_get_stats()`: copies in-memory statistics for the service
   lifetime, including the ongoing display interval: per-mode duration,
   valid-sample count and signed current average (measured samples only), last

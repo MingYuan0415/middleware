@@ -2048,7 +2048,8 @@ static void _manager_apply_idle(manager_worker_t *worker)
     else if (idle && worker->lifecycle == MANAGER_RUNNING && worker->desired_enabled &&
              worker->radio_use != MANAGER_RADIO_PARKED && !worker->pending_command_valid &&
              !atomic_load(&s_manager.outstanding) && worker->operation_kind == MANAGER_OPERATION_NONE &&
-             worker->mode != MANAGER_MODE_MANUAL && worker->mode != MANAGER_MODE_FOREGROUND)
+             worker->mode != MANAGER_MODE_MANUAL && worker->mode != MANAGER_MODE_FOREGROUND &&
+             (!worker->ipv4 || manager_link_persisted(worker)))
     {
         s_manager.idle_suspended = true;
         (void)_manager_worker_suspend(worker, CONNECTIVITY_MANAGER_RADIO_WAIT_MS);

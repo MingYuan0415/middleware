@@ -101,9 +101,10 @@ While linked,
 `profile_persisted` compares the link's SSID, security mode, and password with
 the saved entry. Replacing the password clears the flag and saving the matching
 credentials restores it without reconnecting. Editing other profiles leaves
-this result intact. Removing the last unrelated saved profile keeps an
-unsaved link online. If that link is lost with
-no saved profiles, the radio enters the idle window.
+this result intact. A `connectivity_manager_set_idle(true)` request keeps a
+link with unsaved credentials online. Removing the last unrelated saved
+profile also preserves it. If that link is lost with no saved profiles,
+the radio enters the idle window.
 
 The pending target and established link have separate private credentials.
 Canceling a replacement before the executor takes it over preserves the old

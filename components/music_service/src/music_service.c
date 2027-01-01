@@ -16,6 +16,7 @@
 #include "esp_timer.h"
 #include "event_bus.h"
 #include "freertos/idf_additions.h"
+#include "network_service.h"
 #include "time_service.h"
 
 #include <stdatomic.h>
@@ -3051,6 +3052,15 @@ esp_err_t music_service_set_time_ready(bool ready)
     return ESP_OK;
 }
 
+static bool _music_service_request_network_locked(void)
+{
+    if (!s_music.status.network_ready)
+    {
+        (void)network_service_request_wifi(esp_timer_get_time() / 1000);
+    }
+    return s_music.status.network_ready;
+}
+
 esp_err_t music_service_retry(void)
 {
     if (music_service_lock() != ESP_OK)
@@ -3064,7 +3074,7 @@ esp_err_t music_service_retry(void)
     }
     music_service_state_t state;
     music_service_failure_t failure = MUSIC_SERVICE_FAILURE_NONE;
-    if (!s_music.status.network_ready)
+    if (!_music_service_request_network_locked())
     {
         state = MUSIC_SERVICE_STATE_WAITING_NETWORK;
     }
@@ -3120,7 +3130,7 @@ esp_err_t music_service_login_begin(music_login_type_t type)
                          !s_music.login_active &&
                          s_music.status.state !=
                          MUSIC_SERVICE_STATE_VALIDATING_SESSION &&
-                         s_music.status.network_ready &&
+                         _music_service_request_network_locked() &&
                          s_music.status.time_ready;
     uint32_t login_session = 0U;
     music_image_t *old_qr = NULL;

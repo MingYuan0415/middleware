@@ -97,6 +97,7 @@ add_test(NAME music_service_cache_test COMMAND music_service_cache_test)
 
 add_executable(music_play_request_test
     music_play_request_test.c
+    ../../../network_service/src/network_service.c
     ../../src/music_snapshot.c
 )
 target_include_directories(music_play_request_test PRIVATE
@@ -105,6 +106,7 @@ target_include_directories(music_play_request_test PRIVATE
     ../../../audio_service/include
     ../../../event_bus/include
     ../../../mt_log/include
+    ../../../network_service/include
     ../../../nv_storage/include
     ../../../time_service/include
     ${CMAKE_CURRENT_LIST_DIR}/../../../../../../sim/stubs/include
@@ -117,6 +119,7 @@ target_compile_definitions(music_play_request_test PRIVATE
 )
 target_compile_options(music_play_request_test PRIVATE -ffunction-sections -fdata-sections)
 target_link_options(music_play_request_test PRIVATE -Wl,--gc-sections)
+target_link_libraries(music_play_request_test PRIVATE Threads::Threads)
 configure_music_host_target(music_play_request_test)
 add_test(NAME music_play_request_test COMMAND music_play_request_test)
 

@@ -13,6 +13,7 @@
 #endif
 
 #define NETWORK_RECHECK_MS INT64_C(60000)
+#define NETWORK_REASSOCIATE_MS INT64_C(30000)
 
 typedef struct network_state
 {
@@ -122,6 +123,32 @@ bool network_service_wifi_idle(bool idle, int64_t now_ms)
     return pause;
 }
 
+bool network_service_wifi_parked(void)
+{
+    NETWORK_LOCK();
+    const bool parked = s_network.wifi_idle && !s_network.status.phone_available;
+    NETWORK_UNLOCK();
+    return parked;
+}
+
+static bool _request_wifi_locked(int64_t now_ms)
+{
+    if (!s_network.wifi_idle || s_network.status.phone_available)
+    {
+        return false;
+    }
+    s_network.demand_until_ms = now_ms + NETWORK_REASSOCIATE_MS;
+    return true;
+}
+
+bool network_service_request_wifi(int64_t now_ms)
+{
+    NETWORK_LOCK();
+    const bool requested = _request_wifi_locked(now_ms);
+    NETWORK_UNLOCK();
+    return requested;
+}
+
 static network_status_t _acquire_locked(int64_t now_ms)
 {
     network_status_t request = s_network.status;
@@ -156,10 +183,9 @@ network_status_t network_service_request_begin(int64_t now_ms)
     {
         ++s_network.wifi_requests;
     }
-    else if (request.route == NETWORK_ROUTE_OFFLINE && s_network.wifi_idle)
+    else if (request.route == NETWORK_ROUTE_OFFLINE)
     {
-        /* Give association and the caller's retry a window to complete. */
-        s_network.demand_until_ms = now_ms + 30000;
+        (void)_request_wifi_locked(now_ms);
     }
     NETWORK_UNLOCK();
     return request;

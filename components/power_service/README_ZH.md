@@ -21,6 +21,7 @@
   `gauge_design_mah` 为零时跳过比对，成功读取的设计容量最多缓存 1 小时。
   显示前用 `power_gauge_valid()` 检查各项是否有效。
 - `power_service_set_display_mode(mode)` / `power_service_record_wake(reason, sleep_us)`：跟踪显示状态变化，息屏时抑制前台磁力计采样，将实测休眠时间计入待机，并记录唤醒来源（含失败）。
+- `power_service_begin_idle()` 和 `power_service_record_idle(sleep_us)` 标记自动待机窗口。测得休眠时长大于零时，窗口内的有符号电流样本计入待机，否则计入息屏。两次调用均不增加唤醒次数。
 - `power_service_get_stats()`：复制服务生命周期内的内存统计（含当前进行中的显示区间）：各模式时长、有效采样数与有符号电流均值（仅实测采样）、最近唤醒原因及唤醒次数。
 - `power_service_haptic_request(effect, strength)` / `power_service_haptic_busy()`：无需等待硬件即可排队可选马达反馈，并报告马达输出及其稳定间隔。强度为 1–3，取消时忽略；告警在待机后保留；不支持的硬件、无效参数或交互反馈暂停时返回错误。
 - 发布 `POWER_SERVICE_MSG` 的 SNAPSHOT_UPDATE、AVAILABILITY_CHANGED、IRQ 子类型。
