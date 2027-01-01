@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <pthread.h>
 #include <stdio.h>
 #include "lifecycle.h"
 #include "host_freertos.h"
@@ -579,6 +580,46 @@ static void test_standby_releases_radio_without_changing_policy(void)
     _deinit();
 }
 
+static void *_complete_adv_stop(void *arg)
+{
+    _wait_count(&fake_cleanup_checks, *(const unsigned *)arg);
+    assert(atomic_load(&fake_adv_state) == BLE_ADV_MANAGER_STATE_STOPPING);
+    atomic_store(&fake_delay_adv_stop, false);
+    fake_lifecycle_adv_complete(BLE_ADV_MANAGER_STATE_STOPPED);
+    return NULL;
+}
+
+static void test_standby_waits_for_async_advertising_stop(void)
+{
+    _init();
+    _wait_advertising();
+    atomic_store(&fake_delay_adv_stop, true);
+    unsigned check = atomic_load(&fake_cleanup_checks) + 1U;
+    pthread_t host;
+    assert(!pthread_create(&host, NULL, _complete_adv_stop, &check));
+    assert(device_link_service_suspend(1000U) == ESP_OK);
+    assert(!pthread_join(host, NULL));
+    assert(atomic_load(&fake_adv_state) == BLE_ADV_MANAGER_STATE_STOPPED);
+    assert(atomic_load(&fake_stop_calls) == 1U);
+    assert(atomic_load(&fake_start_calls) == 1U);
+    assert(_status().state == DEVICE_LINK_SERVICE_STATE_SUSPENDED);
+    assert(device_link_service_resume(1000U) == ESP_OK);
+    _wait_advertising();
+    assert(atomic_load(&fake_start_calls) == 2U);
+    assert(atomic_load(&fake_stop_calls) == 1U);
+
+    atomic_store(&fake_delay_adv_stop, true);
+    check = atomic_load(&fake_cleanup_checks) + 1U;
+    assert(device_link_service_suspend(30U) == ESP_ERR_TIMEOUT);
+    assert(device_link_service_resume(1000U) == ESP_OK);
+    _complete_adv_stop(&check);
+    _wait_count(&fake_start_calls, 3U);
+    _wait_advertising();
+    assert(!device_link_service_is_busy());
+    assert(host_nv_storage_set_count() == 0U);
+    _deinit();
+}
+
 static void test_standby_rechecks_pairing_window_and_link(void)
 {
     _init();
@@ -1105,6 +1146,7 @@ int main(void)
     test_link_event_coalesced_with_startup();
     test_bound_reconnect_blocks_standby_until_disabled();
     test_standby_releases_radio_without_changing_policy();
+    test_standby_waits_for_async_advertising_stop();
     test_standby_rechecks_pairing_window_and_link();
     test_standby_timeout_and_late_resume();
     test_rejected_standby_and_wake_retry();

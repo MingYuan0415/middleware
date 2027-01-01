@@ -17,6 +17,7 @@ extern atomic_uint fake_journal_calls;
 extern atomic_uint fake_location_clears;
 extern atomic_bool fake_location_fail;
 extern atomic_bool fake_delay_adv;
+extern atomic_bool fake_delay_adv_stop;
 extern atomic_int fake_drain_result;
 extern atomic_int fake_revoke_result;
 extern atomic_uint fake_drain_calls;

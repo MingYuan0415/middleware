@@ -16,6 +16,7 @@ atomic_uint fake_journal_calls;
 atomic_uint fake_location_clears;
 atomic_bool fake_location_fail;
 atomic_bool fake_delay_adv;
+atomic_bool fake_delay_adv_stop;
 atomic_int fake_drain_result;
 atomic_int fake_revoke_result;
 atomic_uint fake_drain_calls;
@@ -69,6 +70,7 @@ void fake_lifecycle_reset(void)
     atomic_store(&fake_location_clears, 0U);
     atomic_store(&fake_location_fail, false);
     atomic_store(&fake_delay_adv, false);
+    atomic_store(&fake_delay_adv_stop, false);
     atomic_store(&fake_drain_result, ESP_OK);
     atomic_store(&fake_revoke_result, ESP_OK);
     atomic_store(&fake_drain_calls, 0U);
@@ -209,6 +211,12 @@ const ble_runtime_host_port_t fake_runtime_port =
 
 static void _adv_refresh(void)
 {
+    if ((atomic_load(&s_pauses) & BLE_ADV_MANAGER_PAUSE_REASON_SERVICE_SHUTDOWN) &&
+            atomic_load(&fake_delay_adv_stop))
+    {
+        atomic_store(&fake_adv_state, BLE_ADV_MANAGER_STATE_STOPPING);
+        return;
+    }
     const unsigned leases = atomic_load(&s_leases);
     atomic_store(&fake_adv_state, atomic_load(&s_pauses) != 0U || leases == 0U
                  ? BLE_ADV_MANAGER_STATE_STOPPED
@@ -218,7 +226,7 @@ static void _adv_refresh(void)
 }
 ble_adv_manager_state_t ble_adv_manager_get_state(void)
 {
-    return (ble_adv_manager_state_t)atomic_load(&fake_adv_state);
+    return atomic_load(&fake_adv_state);
 }
 esp_err_t ble_adv_manager_set_pause_reason(ble_adv_manager_pause_reason_t reason, bool active)
 {
@@ -373,8 +381,10 @@ esp_err_t ble_nimble_port_storage_error(void)
 
 bool ble_nimble_port_cleanup_pending(void)
 {
+    const bool pending = atomic_load(&fake_cleanup_pending) ||
+                         atomic_load(&fake_adv_state) == BLE_ADV_MANAGER_STATE_STOPPING;
     atomic_fetch_add(&fake_cleanup_checks, 1U);
-    return atomic_load(&fake_cleanup_pending);
+    return pending;
 }
 void ble_nimble_port_numeric_comparison_cancel(void) {}
 esp_err_t ble_nimble_port_numeric_comparison_reply(uint64_t token, bool accept)

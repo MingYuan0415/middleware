@@ -1415,7 +1415,7 @@ static void _device_link_service_request_restore_locked(void)
     s_service.bluetooth_retry_not_before = 0U;
 }
 
-static bool _device_link_service_prepare_standby_locked(void)
+static bool _device_link_service_prepare_standby_locked(uint32_t sequence)
 {
     /* Admission and execution are separated by other FIFO commands. */
     if (_device_link_service_busy_locked())
@@ -1435,7 +1435,24 @@ static bool _device_link_service_prepare_standby_locked(void)
          * until both the host and controller have been released. */
         s_service.bluetooth_operation_in_flight = true;
         xSemaphoreGive(s_service.mutex);
-        const esp_err_t result = _device_link_service_runtime_stop();
+        esp_err_t result = _device_link_service_runtime_stop();
+        if (result == ESP_ERR_NOT_FINISHED && s_service.stop_phase == DEVICE_LINK_SERVICE_STOP_DRAINING)
+        {
+            /* STOP completes on the host task. Its notification can race
+             * the first cleanup check. The caller owns the timeout and
+             * releases this claim when it stops waiting. */
+            const device_link_service_suspend_result_t *slot =
+                &s_suspend_results[sequence % DEVICE_LINK_SERVICE_SUSPEND_RESULT_SLOTS];
+            while (ble_adv_manager_get_state() == BLE_ADV_MANAGER_STATE_STOPPING &&
+                    atomic_load_explicit(&slot->packed, memory_order_acquire) == sequence)
+            {
+                (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(DEVICE_LINK_SERVICE_RETRY_MS));
+            }
+            if (!s_service.config.runtime_port->cleanup_pending())
+            {
+                result = _device_link_service_runtime_stop();
+            }
+        }
         xSemaphoreTake(s_service.mutex, portMAX_DELAY);
         s_service.bluetooth_operation_in_flight = false;
         s_service.bluetooth_cleanup_pending =
@@ -1528,7 +1545,7 @@ static void _device_link_service_handle_command(
     }
     case DEVICE_LINK_SERVICE_COMMAND_SUSPEND:
         _device_link_service_record_suspend_result_locked(
-            command->sequence, _device_link_service_prepare_standby_locked() ?
+            command->sequence, _device_link_service_prepare_standby_locked(command->sequence) ?
             DEVICE_LINK_SERVICE_SUSPEND_APPLIED : DEVICE_LINK_SERVICE_SUSPEND_REJECTED);
         break;
     case DEVICE_LINK_SERVICE_COMMAND_PREPARE_SHUTDOWN:
