@@ -436,7 +436,8 @@ esp_err_t music_service_play_playlist_snapshot(
 /** @brief Toggle pause/resume of the current queue. */
 esp_err_t music_service_play_pause(void);
 
-/** @brief Request an explicit playback state for the current queue item. */
+/** @brief Apply pause or resume to the current request, including while loading.
+ * Called from a worker. Pause drains the audio lease outside the player lock. */
 esp_err_t music_service_set_paused(bool paused);
 
 struct audio_service_output;

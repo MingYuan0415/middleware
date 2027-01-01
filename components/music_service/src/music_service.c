@@ -1793,25 +1793,34 @@ static esp_err_t _music_service_ensure_login_worker(void)
     return created == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
-static void _music_service_apply_transport(const music_api_command_t *command)
+/* UI toggles run on the API task. Explicit headset controls take effect
+ * immediately, even while that task is fetching a playlist or cover. */
+static esp_err_t _music_service_apply_transport(const music_api_command_t *toggle, bool pause)
 {
     if (music_service_lock() != ESP_OK)
     {
-        return;
+        return ESP_ERR_INVALID_STATE;
     }
-    if (!s_music.play_valid || s_music.player.play_generation != command->token ||
-            s_music.output_generation != command->output_generation)
+    const uint32_t generation = s_music.player.play_generation;
+    if (!generation || s_music.credential_state != MUSIC_CREDENTIAL_VALIDATED ||
+            atomic_load(&s_api_stop) ||
+            (toggle && (toggle->token != generation ||
+                        toggle->transport_generation != s_music.transport_generation)))
     {
         music_service_unlock();
-        return;
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!toggle)
+    {
+        /* Supersede older queued toggles, including on a repeated PAUSE. */
+        ++s_music.transport_generation;
     }
     music_playback_state_t state = s_music.player.state;
     music_stream_status_t stream;
     bool paused_at_end = false;
-    if (music_stream_get_status(&stream) == ESP_OK && stream.generation == command->token)
+    if (music_stream_get_status(&stream) == ESP_OK && stream.generation == generation)
     {
-        /* The decoder may have released its last buffer while a disconnect
-         * was pausing the player. Only an explicit resume can advance it. */
+        /* The decoder may have released its last buffer while pausing. */
         paused_at_end = state == MUSIC_PLAYBACK_PAUSED && stream.state == MUSIC_PLAYBACK_IDLE;
         if (!paused_at_end)
         {
@@ -1819,27 +1828,31 @@ static void _music_service_apply_transport(const music_api_command_t *command)
         }
     }
     const bool playing = state == MUSIC_PLAYBACK_PLAYING || state == MUSIC_PLAYBACK_BUFFERING;
-    const bool pause = command->type == MUSIC_API_CMD_TOGGLE ? playing : command->type == MUSIC_API_CMD_PAUSE;
-    if ((pause ? !playing : state != MUSIC_PLAYBACK_PAUSED) ||
-            (!paused_at_end && music_stream_pause(pause) != ESP_OK))
+    if (toggle)
+    {
+        pause = playing;
+    }
+    if (pause ? !playing : state != MUSIC_PLAYBACK_PAUSED)
     {
         music_service_unlock();
-        return;
+        return playing || state == MUSIC_PLAYBACK_PAUSED ? ESP_OK : ESP_ERR_INVALID_STATE;
     }
+    const bool release = !paused_at_end && music_stream_set_paused(generation, pause);
     atomic_store(&s_playing, !pause);
     s_music.player.state = pause ? MUSIC_PLAYBACK_PAUSED : MUSIC_PLAYBACK_BUFFERING;
     s_music.player.failure = MUSIC_SERVICE_FAILURE_NONE;
     music_service_unlock();
     if (paused_at_end)
     {
-        music_service_stream_finished(command->token);
-        return;
+        music_service_stream_finished(generation);
+        return ESP_OK;
     }
-    if (pause)
+    if (release)
     {
         music_stream_release_paused_audio();
     }
     music_service_publish(MUSIC_SERVICE_MSG_SUB_TYPE_PLAYER, 0U);
+    return ESP_OK;
 }
 
 static void _api_task(void *argument)
@@ -2670,10 +2683,8 @@ static void _api_task(void *argument)
             break;
         }
         case MUSIC_API_CMD_TOGGLE:
-        case MUSIC_API_CMD_RESUME:
-        case MUSIC_API_CMD_PAUSE:
         {
-            _music_service_apply_transport(command);
+            (void)_music_service_apply_transport(command, false);
             break;
         }
         default:
@@ -3821,42 +3832,33 @@ esp_err_t music_service_queue_remove(uint16_t index)
            pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
-static esp_err_t _music_service_transport(music_api_cmd_type_t type)
+esp_err_t music_service_play_pause(void)
 {
-    if (s_music.api_queue == NULL)
-    {
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (music_service_lock() != ESP_OK)
+    if (!s_music.api_queue || music_service_lock() != ESP_OK)
     {
         return ESP_ERR_INVALID_STATE;
     }
     if (s_music.credential_state != MUSIC_CREDENTIAL_VALIDATED ||
-            !s_music.play_valid)
+            !s_music.player.play_generation)
     {
         music_service_unlock();
         return ESP_ERR_INVALID_STATE;
     }
     const music_api_command_t command =
     {
-        .type = type,
+        .type = MUSIC_API_CMD_TOGGLE,
         .credential_generation = s_music.credential_generation,
         .token = s_music.player.play_generation,
-        .output_generation = s_music.output_generation,
+        .transport_generation = s_music.transport_generation,
     };
     music_service_unlock();
     return xQueueSend(s_music.api_queue, &command, pdMS_TO_TICKS(100U)) ==
            pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
-esp_err_t music_service_play_pause(void)
-{
-    return _music_service_transport(MUSIC_API_CMD_TOGGLE);
-}
-
 esp_err_t music_service_set_paused(bool paused)
 {
-    return _music_service_transport(paused ? MUSIC_API_CMD_PAUSE : MUSIC_API_CMD_RESUME);
+    return _music_service_apply_transport(NULL, paused);
 }
 
 void music_service_set_output(const struct audio_service_output *output)
@@ -3872,7 +3874,7 @@ void music_service_set_output(const struct audio_service_output *output)
     if (!output)
     {
         /* A queued toggle from the departed sink must never resume the speaker. */
-        ++s_music.output_generation;
+        ++s_music.transport_generation;
     }
     if (pause)
     {

@@ -970,49 +970,45 @@ esp_err_t music_stream_play(const char *url, uint32_t duration_ms,
     return ESP_OK;
 }
 
-static void _stream_control(uint32_t hold_generation)
+bool music_stream_set_paused(uint32_t generation, bool paused)
 {
-    xSemaphoreTake(s_stream.io.lock, portMAX_DELAY);
-    atomic_store(&s_hold_generation, hold_generation);
-    atomic_store(&s_stream.pause, hold_generation != 0);
-    /* Keep EOF visible to the player if the route disappears after drain. */
-    if (s_stream.status.state != MUSIC_PLAYBACK_IDLE)
+    /* A hold can precede the playlist, URL and even decoder creation. */
+    const uint32_t hold = paused ? generation : 0;
+    if (!s_stream.initialized)
     {
-        s_stream.status.state = hold_generation ? MUSIC_PLAYBACK_PAUSED : MUSIC_PLAYBACK_BUFFERING;
-        s_stream.status.failure = MUSIC_SERVICE_FAILURE_NONE;
-        atomic_store(&s_stream.public_state, s_stream.status.state);
+        atomic_store(&s_hold_generation, hold);
+        return false;
+    }
+    xSemaphoreTake(s_stream.io.lock, portMAX_DELAY);
+    atomic_store(&s_hold_generation, hold);
+    /* While the new URL resolves, a resume belongs to the new request only.
+     * Keep an older decoder asleep and discard its queued start. */
+    const uint32_t previous = atomic_load(&s_stream.play_generation);
+    if (previous && previous != generation)
+    {
+        atomic_store(&s_stream.cancel_generation, previous);
+    }
+    if (paused || s_stream.status.generation == generation)
+    {
+        atomic_store(&s_stream.pause, paused);
+        if (s_stream.status.state != MUSIC_PLAYBACK_IDLE)
+        {
+            s_stream.status.state = paused ? MUSIC_PLAYBACK_PAUSED : MUSIC_PLAYBACK_BUFFERING;
+            s_stream.status.failure = MUSIC_SERVICE_FAILURE_NONE;
+            atomic_store(&s_stream.public_state, s_stream.status.state);
+        }
     }
     xSemaphoreGive(s_stream.io.lock);
     xEventGroupSetBits(s_stream.io.events, MUSIC_STREAM_EVENT_STATE_CHANGED);
+    return paused;
 }
 
 bool music_stream_set_output(const audio_service_output_t *output, uint32_t hold_generation)
 {
-    if (hold_generation)
-    {
-        /* Loss can precede URL resolution and even the first decoder task. */
-        if (s_stream.initialized)
-        {
-            _stream_control(hold_generation);
-        }
-        else
-        {
-            atomic_store(&s_hold_generation, hold_generation);
-        }
-    }
+    const bool release = hold_generation && music_stream_set_paused(hold_generation, true);
     atomic_store(&s_output, output);
     atomic_store(&s_output_changed, true);
-    return hold_generation && s_stream.initialized;
-}
-
-esp_err_t music_stream_pause(bool pause)
-{
-    if (!s_stream.initialized)
-    {
-        return ESP_ERR_INVALID_STATE;
-    }
-    _stream_control(pause ? atomic_load(&s_stream.play_generation) : 0);
-    return ESP_OK;
+    return release;
 }
 
 void music_stream_release_paused_audio(void)

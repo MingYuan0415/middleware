@@ -179,7 +179,9 @@ external PLAYBACK endpoint at the PCM boundary while keeping the decoder,
 Wi-Fi or phone fetch and pending PCM. Both paths use the same exclusive
 lease, volume and mute policy. At end of track the worker waits up to one
 second for buffered external PCM to drain. A pause, stop or route change
-interrupts the wait. Pause releases the
+interrupts the wait. Explicit pause and resume apply directly to the current
+request during playlist and URL loading as well as playback. They invalidate
+earlier queued toggles. Pause releases the
 exclusive audio lease and restores the default audio configuration so other
 audio consumers can use the device while the decoder and any pending
 compressed input or partial PCM remain alive. Resume reconfigures the saved

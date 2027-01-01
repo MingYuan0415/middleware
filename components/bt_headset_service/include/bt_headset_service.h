@@ -41,6 +41,18 @@ typedef enum
     BT_HEADSET_DISCONNECTING,
 } bt_headset_state_t;
 
+/** @brief Operation responsible for the last reported error. */
+typedef enum
+{
+    BT_HEADSET_OP_NONE,
+    BT_HEADSET_OP_SCAN,
+    BT_HEADSET_OP_CONNECT,
+    BT_HEADSET_OP_SAVE,
+    BT_HEADSET_OP_FORGET,
+    BT_HEADSET_OP_MEDIA,
+    BT_HEADSET_OP_CLEANUP,
+} bt_headset_operation_t;
+
 /** @brief Coherent copy of the active peer, saved MRU and unsaved discovery results. */
 typedef struct bt_headset_status
 {
@@ -55,6 +67,7 @@ typedef struct bt_headset_status
     uint8_t saved_count;
     uint8_t nearby_count;
     esp_err_t last_error;
+    bt_headset_operation_t failed_operation;
     bt_headset_device_t saved[BT_HEADSET_SAVED_MAX];
     bt_headset_device_t nearby[BT_HEADSET_NEARBY_MAX];
 } bt_headset_status_t;

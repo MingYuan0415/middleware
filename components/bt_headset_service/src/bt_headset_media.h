@@ -18,6 +18,7 @@ typedef struct bt_headset_media
     uint32_t paused_request;
     uint8_t failures;
     bool streaming;
+    bool suspending; /**< Local SUSPEND can outlive the command retry deadline. */
 } bt_headset_media_t;
 
 /** @brief Reconcile the PCM lease and transport. Return true on start timeout. */

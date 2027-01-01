@@ -96,8 +96,6 @@ typedef struct headset_worker
     uint8_t cancel_attempts;
     bool await_start;
     bt_headset_media_t media;
-    bool pause_pending;
-    uint32_t pause_retry_at;
     bool volume_subscribed;
     uint8_t remote_volume;
     uint8_t channels;
@@ -589,7 +587,7 @@ static esp_err_t _load_history(void)
         return result;
     }
     /* A power loss after saving the list may leave a retired link key. */
-    status->last_error = _prune_bonds();
+    bt_headset_set_result(status, BT_HEADSET_OP_CLEANUP, _prune_bonds());
     return ESP_OK;
 }
 
@@ -636,7 +634,7 @@ static void _forget(const bt_headset_address_t *address)
     bt_headset_status_t *status = &s_worker.link.status;
     if (bt_headset_remove(status, address))
     {
-        status->last_error = _save_history(true);
+        bt_headset_set_result(status, BT_HEADSET_OP_FORGET, _save_history(true));
     }
 }
 
@@ -644,16 +642,6 @@ static void _set_volume(uint8_t volume)
 {
     audio_service_set_volume_persisted(volume);
     audio_service_set_mute(false);
-}
-
-static void _pause_player(void)
-{
-    const esp_err_t result = music_service_set_paused(true);
-    s_worker.pause_pending = result != ESP_OK && s_worker.media.paused_request;
-    if (s_worker.pause_pending)
-    {
-        s_worker.pause_retry_at = _now() + 250U;
-    }
 }
 
 static void _button(uint8_t key)
@@ -666,13 +654,12 @@ static void _button(uint8_t key)
         if (music_service_set_paused(false) == ESP_OK)
         {
             s_worker.media.paused_request = 0;
-            s_worker.pause_pending = false;
         }
         break;
     case ESP_AVRC_PT_CMD_STOP:
     case ESP_AVRC_PT_CMD_PAUSE:
         s_worker.media.paused_request = bt_headset_audio_request_id();
-        _pause_player();
+        (void)music_service_set_paused(true);
         break;
     case ESP_AVRC_PT_CMD_FORWARD:
         music_service_next();
@@ -733,7 +720,6 @@ static void _release_route(void)
         0
     };
     s_worker.volume_subscribed = false;
-    s_worker.pause_pending = false;
 }
 
 static void _cancel_discovery(void)
@@ -770,7 +756,7 @@ static void _discovery_poll(void)
         return;
     }
     status->scanning = false;
-    status->last_error = ESP_ERR_TIMEOUT;
+    bt_headset_set_result(status, BT_HEADSET_OP_SCAN, ESP_ERR_TIMEOUT);
     s_worker.await_start = true;
     _publish();
 }
@@ -790,7 +776,7 @@ static void _idle(void)
         const esp_err_t result = _prune_bonds();
         if (result != ESP_OK)
         {
-            status->last_error = result;
+            bt_headset_set_result(status, BT_HEADSET_OP_CLEANUP, result);
         }
     }
     if (status->last_error == ESP_OK)
@@ -865,7 +851,7 @@ static void _connected(void)
 {
     bt_headset_status_t *status = &s_worker.link.status;
     const bool overflow = bt_headset_remember(status, &status->target);
-    status->last_error = _save_history(overflow);
+    bt_headset_set_result(status, BT_HEADSET_OP_SAVE, _save_history(overflow));
     bt_headset_audio_configure(s_worker.rate, s_worker.channels);
     music_service_set_output(&bt_headset_output);
     s_worker.route_active = true;
@@ -887,8 +873,12 @@ static void _handle(const headset_event_t *event)
         else if (!status->scanning && (status->state == BT_HEADSET_IDLE || status->state == BT_HEADSET_CONNECTED))
         {
             status->nearby_count = 0;
-            status->last_error = esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, INQUIRY_LENGTH, 0);
-            status->scanning = status->last_error == ESP_OK;
+            const esp_err_t result = esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, INQUIRY_LENGTH, 0);
+            status->scanning = result == ESP_OK;
+            if (!status->scanning || status->failed_operation != BT_HEADSET_OP_SAVE)
+            {
+                bt_headset_set_result(status, BT_HEADSET_OP_SCAN, result);
+            }
             s_worker.inquiry_deadline = _now() + INQUIRY_TIMEOUT_MS;
             s_worker.cancel_attempts = 0;
             _publish();
@@ -920,7 +910,7 @@ static void _handle(const headset_event_t *event)
     case REQUEST_CONNECT:
         if (status->state == BT_HEADSET_IDLE && status->bond_cleanup_pending)
         {
-            status->last_error = _prune_bonds();
+            bt_headset_set_result(status, BT_HEADSET_OP_CLEANUP, _prune_bonds());
         }
         if (bt_headset_link_select(&s_worker.link, &event->peer.address, _now()))
         {
@@ -929,7 +919,7 @@ static void _handle(const headset_event_t *event)
         }
         else
         {
-            status->last_error = ESP_ERR_INVALID_STATE;
+            bt_headset_set_result(status, BT_HEADSET_OP_CONNECT, ESP_ERR_INVALID_STATE);
             _publish();
         }
         break;
@@ -987,7 +977,7 @@ static void _handle(const headset_event_t *event)
                 bt_headset_media_state(&s_worker.media, event->value, bt_headset_audio_request_id()) &&
                 s_worker.media.paused_request)
         {
-            _pause_player();
+            (void)music_service_set_paused(true);
         }
         break;
     case MEDIA_CHANGED:
@@ -1032,17 +1022,9 @@ static void _media_poll(void)
     if (bt_headset_media_poll(&s_worker.media, request, _now()))
     {
         s_worker.media.paused_request = request;
-        _pause_player();
-        s_worker.link.status.last_error = ESP_ERR_TIMEOUT;
+        (void)music_service_set_paused(true);
+        bt_headset_set_result(&s_worker.link.status, BT_HEADSET_OP_MEDIA, ESP_ERR_TIMEOUT);
         _publish();
-    }
-    else if (!s_worker.media.paused_request)
-    {
-        s_worker.pause_pending = false;
-    }
-    else if (s_worker.pause_pending && _due(s_worker.pause_retry_at))
-    {
-        _pause_player();
     }
 }
 
@@ -1086,7 +1068,7 @@ static void _task(void *arg)
         if (status->state == BT_HEADSET_IDLE && status->bond_cleanup_pending &&
                 _due(s_worker.bond_retry_at))
         {
-            status->last_error = _prune_bonds();
+            bt_headset_set_result(status, BT_HEADSET_OP_CLEANUP, _prune_bonds());
             if (status->last_error == ESP_OK)
             {
                 _publish();

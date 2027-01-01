@@ -9,6 +9,10 @@ static void _command(bt_headset_media_t *media, esp_a2d_media_ctrl_t command, ui
     if (esp_a2d_media_ctrl(command) == ESP_OK)
     {
         media->pending = command;
+        if (command == ESP_A2D_MEDIA_CTRL_SUSPEND)
+        {
+            media->suspending = true;
+        }
         media->deadline = now + MEDIA_ACK_MS;
     }
     else
@@ -37,6 +41,12 @@ bool bt_headset_media_poll(bt_headset_media_t *media, uint32_t request, uint32_t
     }
     if (media->pending)
     {
+        /* Resume must probe the SDK if both suspend callbacks were lost.
+         * START is idempotent when the stream is already running. */
+        if (requested && media->pending == ESP_A2D_MEDIA_CTRL_SUSPEND)
+        {
+            media->streaming = false;
+        }
         media->pending = ESP_A2D_MEDIA_CTRL_NONE;
         ++media->failures;
         if (requested == media->streaming)
@@ -63,6 +73,10 @@ void bt_headset_media_ack(bt_headset_media_t *media, esp_a2d_media_ctrl_t comman
     }
     media->pending = ESP_A2D_MEDIA_CTRL_NONE;
     media->deadline = 0;
+    if (command == ESP_A2D_MEDIA_CTRL_SUSPEND && status == ESP_A2D_MEDIA_CTRL_ACK_FAILURE)
+    {
+        media->suspending = false;
+    }
     if (status != ESP_A2D_MEDIA_CTRL_ACK_SUCCESS)
     {
         ++media->failures;
@@ -84,14 +98,18 @@ void bt_headset_media_ack(bt_headset_media_t *media, esp_a2d_media_ctrl_t comman
 
 bool bt_headset_media_state(bt_headset_media_t *media, bool streaming, uint32_t request)
 {
-    /* A local suspend can complete after the user already requested resume.
-     * Its state and ACK arrive on different SDK tasks, in either order. */
-    const bool remote = !streaming && media->streaming && media->pending != ESP_A2D_MEDIA_CTRL_SUSPEND;
+    /* Audio states arrive in order. Command ACKs can overtake them, even
+     * the ACK for a subsequent START. Retire the local intent on the state
+     * event, or when a new STARTED proves the old state was lost. */
+    const bool remote = !streaming && media->streaming && !media->suspending;
     media->streaming = streaming;
+    if (!streaming || media->pending != ESP_A2D_MEDIA_CTRL_SUSPEND)
+    {
+        media->suspending = false;
+    }
     if (remote)
     {
-        /* Keep the old lease paused even if the player queue is blocked.
-         * A rapid release and reacquire can occur between worker polls. */
+        /* A rapid release and reacquire can occur between worker polls. */
         media->paused_request = request;
         media->pending = ESP_A2D_MEDIA_CTRL_NONE;
         media->deadline = 0;

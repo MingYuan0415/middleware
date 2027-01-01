@@ -6,7 +6,7 @@
 
 ## 公共 API
 
-`include/bt_headset_service.h` 定义 `bt_headset_get_status()`、`bt_headset_scan(bool active)`、`bt_headset_connect()`、`bt_headset_disconnect()`、`bt_headset_forget()` 和 `bt_headset_is_busy()`。状态快照包含当前对端、已保存的 MRU 地址、发现结果、连接状态和最近错误。
+`include/bt_headset_service.h` 定义 `bt_headset_get_status()`、`bt_headset_scan(bool active)`、`bt_headset_connect()`、`bt_headset_disconnect()`、`bt_headset_forget()` 和 `bt_headset_is_busy()`。状态快照包含当前对端、已保存的 MRU 地址、发现结果、连接状态、最近错误和对应的失败操作。
 
 `include/bt_headset_host.h` 提供 `bt_headset_host_start()`、`bt_headset_host_stop()` 和 `bt_headset_host_reset()`。重置会移除所有经典蓝牙绑定和已保存耳机。
 
@@ -26,10 +26,10 @@
 
 取消连接后，worker 保留选定地址，直至 A2DP 确认断开。若此时收到连接成功事件，worker 会先断开该连接，再接受新选择。已保存列表决定要保留的经典蓝牙密钥。删除密钥失败时，`bond_cleanup_pending` 会阻止未保存设备连接，直至清理成功。worker 在空闲时每 3 秒重试一次，收到新的连接请求时也会重试。
 
-外部播放使用租约和共享增益与静音，按协商的 SBC 采样率和声道数将 PCM 转为 16 位有符号单声道或双声道样本并缓冲输出，仅路由音乐。远端暂停持续到当前 PCM 租约释放或收到明确的播放指令。耳机断开后暂停播放，等待用户手动恢复。
+外部播放使用租约和共享增益与静音，按协商的 SBC 采样率和声道数将 PCM 转为 16 位有符号单声道或双声道样本并缓冲输出，仅路由音乐。耳机暂停直接作用于当前播放请求，歌单或歌曲地址加载期间也能生效。本地主动挂起的回调即使迟于命令超时到达，也会按本地操作处理。耳机断开后暂停播放，等待用户手动恢复。
 
 ## 测试边界
 
 `tests/host/CMakeLists.txt` 构建 `test_bt_headset_list`、`test_bt_headset_link`、`test_bt_headset_media`、`test_bt_headset_pcm` 和 `test_bt_headset_audio`，分别覆盖搜索及已保存设备、连接超时与重试、A2DP 命令确认与挂起事件顺序、PCM 转换、环形缓冲区背压、清空和重启。
 
-设置 `IDF_PATH` 后，`test_bt_headset_service` 使用 SDK 回调类型运行实际 worker，模拟协议、存储和播放器操作，覆盖启动回滚、停止回调迟到、队列满、搜索结束事件缺失、历史记录保存失败和暂停延迟。主机测试的 sanitizer 取值为 `none`、`address` 和 `thread`。配对、音频播放、遥控按键以及与手机并发传输需要开发板和耳机验证。
+设置 `IDF_PATH` 后，`test_bt_headset_service` 使用 SDK 回调类型运行实际 worker，模拟协议、存储和播放器操作，覆盖启动回滚、停止回调迟到、队列满、搜索结束事件缺失、保存和忽略设备失败、加载期间暂停与远端挂起。主机测试的 sanitizer 取值为 `none`、`address` 和 `thread`。配对、音频播放、遥控按键以及与手机并发传输需要开发板和耳机验证。

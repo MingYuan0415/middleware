@@ -133,11 +133,64 @@ static void _test_remote_suspend_latch(void)
     assert(s_calls == 1 && s_last == ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
 }
 
+static void _test_late_local_suspend(void)
+{
+    for (unsigned order = 0; order < 2; ++order)
+    {
+        bt_headset_media_t media = {0};
+        _to_streaming(&media, 1000);
+        assert(!bt_headset_media_poll(&media, 0, 1010));
+        assert(s_last == ESP_A2D_MEDIA_CTRL_SUSPEND);
+        assert(!bt_headset_media_poll(&media, 2, 1020));
+        assert(!bt_headset_media_poll(&media, 2, 2011));
+        if (order == 0)
+        {
+            assert(!bt_headset_media_state(&media, false, 2));
+            bt_headset_media_ack(&media, ESP_A2D_MEDIA_CTRL_SUSPEND,
+                                 ESP_A2D_MEDIA_CTRL_ACK_SUCCESS, 2, 2020);
+        }
+        else
+        {
+            bt_headset_media_ack(&media, ESP_A2D_MEDIA_CTRL_SUSPEND,
+                                 ESP_A2D_MEDIA_CTRL_ACK_SUCCESS, 2, 2020);
+            assert(!bt_headset_media_state(&media, false, 2));
+        }
+        assert(!media.paused_request);
+        assert(!bt_headset_media_poll(&media, 2, 2040));
+        assert(s_calls == 2 && s_last == ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
+        bt_headset_media_ack(&media, s_last, ESP_A2D_MEDIA_CTRL_ACK_SUCCESS, 2, 2050);
+        assert(s_last == ESP_A2D_MEDIA_CTRL_START);
+        bt_headset_media_ack(&media, s_last, ESP_A2D_MEDIA_CTRL_ACK_SUCCESS, 2, 2060);
+        assert(bt_headset_media_state(&media, false, 2));
+        assert(media.paused_request == 2);
+    }
+}
+
+static void test_resume_ack_before_suspend_state(void)
+{
+    bt_headset_media_t media = {0};
+    _to_streaming(&media, 1000);
+    assert(!bt_headset_media_poll(&media, 0, 1010));
+    assert(s_last == ESP_A2D_MEDIA_CTRL_SUSPEND);
+    assert(!bt_headset_media_poll(&media, 2, 2011));
+    assert(s_last == ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
+    bt_headset_media_ack(&media, s_last, ESP_A2D_MEDIA_CTRL_ACK_SUCCESS, 2, 2020);
+    assert(s_last == ESP_A2D_MEDIA_CTRL_START);
+    bt_headset_media_ack(&media, s_last, ESP_A2D_MEDIA_CTRL_ACK_SUCCESS, 2, 2030);
+    assert(media.streaming && !media.pending);
+    assert(!bt_headset_media_state(&media, false, 2));
+    assert(!media.paused_request);
+    assert(!bt_headset_media_state(&media, true, 2));
+    assert(bt_headset_media_state(&media, false, 2));
+}
+
 int main(void)
 {
     _test_cancel_and_timeout();
     _test_retry_and_backoff();
     _test_suspend_orders();
     _test_remote_suspend_latch();
+    _test_late_local_suspend();
+    test_resume_ack_before_suspend_state();
     return 0;
 }

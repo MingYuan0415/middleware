@@ -6,7 +6,7 @@ The module provides classic headset management and music playback integration on
 
 ## Public API
 
-`include/bt_headset_service.h` defines `bt_headset_get_status()`, `bt_headset_scan(bool active)`, `bt_headset_connect()`, `bt_headset_disconnect()`, `bt_headset_forget()`, and `bt_headset_is_busy()`. The status snapshot carries the active peer, saved MRU addresses, discovery results, connection state, and last error.
+`include/bt_headset_service.h` defines `bt_headset_get_status()`, `bt_headset_scan(bool active)`, `bt_headset_connect()`, `bt_headset_disconnect()`, `bt_headset_forget()`, and `bt_headset_is_busy()`. The status snapshot carries the active peer, saved MRU addresses, discovery results, connection state, last error, and the operation that failed.
 
 `include/bt_headset_host.h` provides `bt_headset_host_start()`, `bt_headset_host_stop()`, and `bt_headset_host_reset()`. Reset removes all classic bonds and saved headsets for factory reset.
 
@@ -26,10 +26,10 @@ Five MRU addresses persist through `nv_storage`. A2DP Source and AVRCP Target su
 
 After cancellation, the worker keeps the selected address until A2DP confirms disconnection. It closes a late successful open before accepting another selection. The saved list identifies which classic keys to retain. If removing a key fails, `bond_cleanup_pending` blocks unsaved devices until cleanup succeeds. The worker retries every three seconds while idle and on a new connection request.
 
-External playback uses a lease with the shared gain and mute, resamples PCM to the negotiated SBC rate and channel count (mono or stereo, signed 16-bit), buffers output, and routes only music. A remote pause holds the current PCM lease until release or an explicit play command. Losing the headset pauses playback until the user resumes it.
+External playback uses a lease with the shared gain and mute, resamples PCM to the negotiated SBC rate and channel count (mono or stereo, signed 16-bit), buffers output, and routes only music. A headset pause applies directly to the current play request, including during playlist and URL resolution. A local suspend retains its origin across command timeouts. Losing the headset pauses playback until the user resumes it.
 
 ## Test Boundary
 
 `tests/host/CMakeLists.txt` builds `test_bt_headset_list`, `test_bt_headset_link`, `test_bt_headset_media`, `test_bt_headset_pcm` and `test_bt_headset_audio`. They cover discovery and saved devices, connection deadlines and retries, A2DP command acknowledgements and suspend ordering, PCM conversion and ring buffer backpressure, flush and restart.
 
-With `IDF_PATH` set, `test_bt_headset_service` runs the worker with SDK callback types and simulated profile, storage and player operations. It covers startup rollback, late shutdown, queue saturation, missing inquiry completion, failed history writes and delayed pause. The host-test sanitizer values are `none`, `address`, and `thread`. Pairing, audio playback, remote keys and simultaneous phone traffic require a board and headset.
+With `IDF_PATH` set, `test_bt_headset_service` runs the worker with SDK callback types and simulated profile, storage and player operations. It covers startup rollback, late shutdown, queue saturation, missing inquiry completion, failed history writes and removals, pause during loading and remote suspension. The host-test sanitizer values are `none`, `address`, and `thread`. Pairing, audio playback, remote keys and simultaneous phone traffic require a board and headset.

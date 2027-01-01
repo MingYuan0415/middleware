@@ -39,8 +39,7 @@ BaseType_t xQueueSend(QueueHandle_t queue, const void *item, TickType_t timeout)
 {
     const music_api_command_t *command = item;
     assert(queue == s_music.api_queue);
-    if (command->type == MUSIC_API_CMD_PAUSE || command->type == MUSIC_API_CMD_RESUME ||
-            command->type == MUSIC_API_CMD_TOGGLE)
+    if (command->type == MUSIC_API_CMD_TOGGLE)
     {
         assert(!s_locked && timeout == pdMS_TO_TICKS(100));
     }
@@ -84,12 +83,13 @@ bool music_stream_set_output(const struct audio_service_output *output, uint32_t
     return hold_generation && s_music.play_valid;
 }
 
-esp_err_t music_stream_pause(bool pause)
+bool music_stream_set_paused(uint32_t generation, bool paused)
 {
-    assert(s_locked);
+    assert(s_locked && generation == s_music.player.play_generation);
     ++s_pause_calls;
-    s_pause = pause;
-    return ESP_OK;
+    s_pause = paused;
+    s_output_hold = paused ? generation : 0;
+    return paused && s_music.play_valid;
 }
 
 void music_stream_release_paused_audio(void)
@@ -187,32 +187,27 @@ int main(void)
     assert(status.state == MUSIC_PLAYBACK_ERROR && status.failure == MUSIC_SERVICE_FAILURE_NETWORK);
     assert(s_music.credential_state == MUSIC_CREDENTIAL_VALIDATED);
     assert(!music_service_is_playing() && s_request.token == interrupted);
+    assert(music_service_set_paused(false) == ESP_ERR_INVALID_STATE);
     assert(music_service_queue_play(0U) == ESP_OK);
     assert(s_request.token != interrupted && _music_service_playback_current(s_request.token));
 
     const uint32_t generation = s_music.player.play_generation;
-    assert(music_service_set_paused(true) == ESP_OK);
-    assert(s_request.type == MUSIC_API_CMD_PAUSE && s_request.token == generation);
-    assert(music_service_set_paused(false) == ESP_OK);
-    assert(s_request.type == MUSIC_API_CMD_RESUME && s_request.token == generation);
     assert(music_service_play_pause() == ESP_OK);
     assert(s_request.type == MUSIC_API_CMD_TOGGLE && s_request.token == generation);
-    _music_service_apply_transport(&s_request);
-    assert(s_pause && s_pause_calls == 1U && s_audio_releases == 1U);
-    assert(!music_service_is_playing());
+    /* A full API queue must not delay a remote pause or allow an older
+     * toggle to undo it when the fetch returns. */
+    s_full = true;
     assert(music_service_set_paused(true) == ESP_OK);
-    _music_service_apply_transport(&s_request);
-    assert(s_pause_calls == 1U);
+    assert(s_pause && s_pause_calls == 1U && s_audio_releases == 1U);
+    assert(!music_service_is_playing() && s_output_hold == generation);
+    assert(_music_service_apply_transport(&s_request, false) == ESP_ERR_INVALID_STATE);
+    assert(music_service_set_paused(true) == ESP_OK);
+    assert(s_pause_calls == 1U && s_audio_releases == 1U);
     assert(music_service_set_paused(false) == ESP_OK);
-    _music_service_apply_transport(&s_request);
     assert(!s_pause && s_pause_calls == 2U && music_service_is_playing());
+    s_full = false;
     assert(music_service_play_pause() == ESP_OK);
     const music_api_command_t stale = s_request;
-    s_full = true;
-    assert(music_service_set_paused(true) == ESP_ERR_TIMEOUT);
-    s_full = false;
-    s_music.play_valid = false;
-    assert(music_service_set_paused(false) == ESP_ERR_INVALID_STATE);
 
     /* A lost sink also holds a request whose URL has not arrived yet. */
     const audio_service_output_t external = {0};
@@ -233,7 +228,7 @@ int main(void)
 
         s_music.play_valid = true;
         music_service_set_output(&external);
-        _music_service_apply_transport(&stale);
+        assert(_music_service_apply_transport(&stale, false) == ESP_ERR_INVALID_STATE);
         assert(s_pause_calls == 2U && !music_service_is_playing());
         const music_song_t song = { .duration_ms = 30000 };
         _music_service_set_queue_player(&song, 0, 1, generation);
@@ -251,10 +246,8 @@ int main(void)
     assert(s_stops == stopped && s_music.queue == &queue);
     assert(music_service_get_player_status(&status) == ESP_OK && status.state == MUSIC_PLAYBACK_PAUSED);
     assert(music_service_set_paused(true) == ESP_OK);
-    _music_service_apply_transport(&s_request);
     assert(s_pause_calls == 2U && s_music.play_generation == generation);
     assert(music_service_set_paused(false) == ESP_OK);
-    _music_service_apply_transport(&s_request);
     assert(s_pause_calls == 2U && s_request.type == MUSIC_API_CMD_QUEUE_PLAY && s_request.token != generation);
     const uint32_t newer = s_request.token;
     music_service_stream_finished(generation);
@@ -269,6 +262,13 @@ int main(void)
     music_service_set_output(&external);
     assert(music_service_play_playlist(&playlist, 0U) == ESP_OK);
     const uint32_t resolving = s_request.token;
+    assert(!s_music.play_valid && music_service_is_playing());
+    assert(music_service_set_paused(true) == ESP_OK);
+    assert(s_output_hold == resolving && !music_service_is_playing());
+    assert(_music_stream_start_state(resolving, queued, s_output_hold) == MUSIC_PLAYBACK_PAUSED);
+    assert(s_request.type == MUSIC_API_CMD_PLAY && s_request.token == resolving);
+    assert(music_service_set_paused(false) == ESP_OK);
+    assert(!s_output_hold && music_service_is_playing());
     music_service_set_output(NULL);
     assert(s_output_hold == resolving && !s_output && !music_service_is_playing());
     assert(_music_stream_start_state(queued, 0, s_output_hold) == MUSIC_PLAYBACK_IDLE);
@@ -278,5 +278,8 @@ int main(void)
     assert(_music_stream_start_state(resolving, resolving, 0) == MUSIC_PLAYBACK_IDLE);
     assert(_music_stream_start_state(UINT32_MAX, 0, 1) == MUSIC_PLAYBACK_IDLE);
     assert(_music_stream_start_state(1, UINT32_MAX, 1) == MUSIC_PLAYBACK_PAUSED);
+    assert(music_service_play_pause() == ESP_OK);
+    assert(_music_service_apply_transport(&s_request, false) == ESP_OK);
+    assert(music_service_is_playing() && !s_output_hold);
     return 0;
 }

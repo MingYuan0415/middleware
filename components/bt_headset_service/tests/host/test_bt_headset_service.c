@@ -31,6 +31,8 @@ static atomic_uint s_starts;
 static atomic_uint s_pauses;
 static atomic_uint s_request;
 static atomic_bool s_routed;
+static atomic_bool s_fail_save = true;
+static atomic_bool s_fail_erase;
 static bool s_no_init_callback;
 static bool s_initialized;
 static bool s_late_stop;
@@ -79,13 +81,13 @@ esp_err_t nv_storage_get_blob(const char *key, void *data, size_t *size)
 esp_err_t nv_storage_set_blob(const char *key, const void *data, size_t size)
 {
     assert(!strcmp(key, "bt.headsets") && data && size);
-    return ESP_FAIL;
+    return s_fail_save ? ESP_FAIL : ESP_OK;
 }
 
 esp_err_t nv_storage_erase_key(const char *key)
 {
     assert(key);
-    return ESP_OK;
+    return s_fail_erase ? ESP_FAIL : ESP_OK;
 }
 
 esp_err_t esp_bt_gap_register_callback(esp_bt_gap_cb_t callback)
@@ -324,7 +326,8 @@ void music_service_set_output(const struct audio_service_output *output)
 esp_err_t music_service_set_paused(bool paused)
 {
     assert(paused);
-    return ++s_pauses == 1 ? ESP_ERR_TIMEOUT : ESP_OK;
+    ++s_pauses;
+    return ESP_OK;
 }
 
 esp_err_t music_service_next(void)
@@ -438,6 +441,7 @@ static void test_discovery_recovery(void)
     _advance(500);
     WAIT_FOR(!bt_headset_is_busy());
     assert(!_status().scanning && _status().last_error == ESP_ERR_TIMEOUT);
+    assert(_status().failed_operation == BT_HEADSET_OP_SCAN);
 
     assert(bt_headset_scan(true) == ESP_OK);
     WAIT_FOR(_status().scanning);
@@ -459,11 +463,24 @@ static void test_discovery_recovery(void)
     _scan_event(ESP_BT_GAP_DISCOVERY_STOPPED);
     WAIT_FOR(!_status().scanning);
     assert(s_routed && !_status().nearby_count && !_status().saved_count);
+    assert(_status().last_error == ESP_FAIL && _status().failed_operation == BT_HEADSET_OP_SAVE);
     assert(!memcmp(_status().target.address.bytes, s_peer.bytes, sizeof(s_peer.bytes)));
 }
 
 static void test_remote_pause(void)
 {
+    /* AVRCP can pause a pending playlist before there is any PCM lease. */
+    esp_avrc_tg_cb_param_t link = { .conn_stat.connected = true };
+    memcpy(link.conn_stat.remote_bda, s_peer.bytes, sizeof(s_peer.bytes));
+    s_target(ESP_AVRC_TG_CONNECTION_STATE_EVT, &link);
+    WAIT_FOR(_status().avrcp);
+    esp_avrc_tg_cb_param_t key =
+    {
+        .psth_cmd = {.key_code = ESP_AVRC_PT_CMD_PAUSE, .key_state = ESP_AVRC_PT_CMD_STATE_PRESSED}
+    };
+    s_target(ESP_AVRC_TG_PASSTHROUGH_CMD_EVT, &key);
+    WAIT_FOR(s_pauses == 1);
+    assert(!s_request && !s_starts);
     s_request = 1;
     bt_headset_media_changed();
     WAIT_FOR(s_starts == 1);
@@ -473,8 +490,6 @@ static void test_remote_pause(void)
     s_source(ESP_A2D_AUDIO_STATE_EVT, &event);
     event.audio_stat.state = ESP_A2D_AUDIO_STATE_SUSPEND;
     s_source(ESP_A2D_AUDIO_STATE_EVT, &event);
-    WAIT_FOR(s_pauses == 1);
-    _advance(500);
     WAIT_FOR(s_pauses == 2);
     _advance(60000);
     assert(host_freertos_wait_queues_empty(1000));
@@ -508,6 +523,32 @@ static void test_queue_pressure(void)
     assert(!s_routed && !_status().scanning && _status().state == BT_HEADSET_IDLE);
 }
 
+static void test_forget_failure(void)
+{
+    s_request = 0;
+    s_fail_save = false;
+    assert(bt_headset_scan(true) == ESP_OK);
+    WAIT_FOR(_status().scanning);
+    _scan_event(ESP_BT_GAP_DISCOVERY_STARTED);
+    _find_peer();
+    _scan_event(ESP_BT_GAP_DISCOVERY_STOPPED);
+    WAIT_FOR(!_status().scanning && _status().nearby_count);
+    assert(bt_headset_connect(&s_peer) == ESP_OK);
+    WAIT_FOR(s_opens == 2);
+    _connection(ESP_A2D_CONNECTION_STATE_CONNECTED);
+    WAIT_FOR(_status().saved_count == 1);
+    _connection(ESP_A2D_CONNECTION_STATE_DISCONNECTED);
+    WAIT_FOR(_status().state == BT_HEADSET_IDLE);
+    s_fail_erase = true;
+    assert(bt_headset_forget(&s_peer) == ESP_OK);
+    WAIT_FOR(_status().failed_operation == BT_HEADSET_OP_FORGET);
+    assert(_status().last_error == ESP_FAIL && _status().saved_count == 1);
+    s_fail_erase = false;
+    assert(bt_headset_forget(&s_peer) == ESP_OK);
+    WAIT_FOR(!_status().saved_count);
+    assert(_status().last_error == ESP_OK && _status().failed_operation == BT_HEADSET_OP_NONE);
+}
+
 int main(void)
 {
     test_profile_rollback();
@@ -515,6 +556,7 @@ int main(void)
     test_discovery_recovery();
     test_remote_pause();
     test_queue_pressure();
+    test_forget_failure();
     assert(bt_headset_host_stop() == ESP_OK && !s_initialized);
     vTaskDelete(&s_worker);
     return 0;

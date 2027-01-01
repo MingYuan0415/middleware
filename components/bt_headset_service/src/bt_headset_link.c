@@ -32,7 +32,7 @@ bool bt_headset_link_select(bt_headset_link_t *link, const bt_headset_address_t 
     }
     status->state = BT_HEADSET_CONNECTING;
     status->attempt = 0;
-    status->last_error = ESP_OK;
+    bt_headset_set_result(status, BT_HEADSET_OP_CONNECT, ESP_OK);
     link->deadline = now;
     return true;
 }
@@ -41,7 +41,7 @@ bool bt_headset_link_cancel(bt_headset_link_t *link, uint32_t now)
 {
     bt_headset_status_t *status = &link->status;
     status->attempt = 0;
-    status->last_error = ESP_OK;
+    bt_headset_set_result(status, BT_HEADSET_OP_CONNECT, ESP_OK);
     status->avrcp = false;
     if (status->state == BT_HEADSET_DISCONNECTING)
     {
@@ -66,7 +66,7 @@ bool bt_headset_link_connected(bt_headset_link_t *link, const bt_headset_address
     link->opening = false;
     link->status.state = BT_HEADSET_CONNECTED;
     link->status.attempt = 0;
-    link->status.last_error = ESP_OK;
+    bt_headset_set_result(&link->status, BT_HEADSET_OP_CONNECT, ESP_OK);
     return true;
 }
 
@@ -83,12 +83,16 @@ void bt_headset_link_lost(bt_headset_link_t *link, bool abnormal, uint32_t now)
     {
         link->deadline = now + delays[status->attempt++];
         status->state = BT_HEADSET_RECONNECTING;
-        status->last_error = ESP_OK;
+        bt_headset_set_result(status, BT_HEADSET_OP_CONNECT, ESP_OK);
         return;
+    }
+    if (status->state == BT_HEADSET_CONNECTED)
+    {
+        bt_headset_set_result(status, BT_HEADSET_OP_CONNECT, ESP_OK);
     }
     if (status->state == BT_HEADSET_CONNECTING || retry)
     {
-        status->last_error = ESP_FAIL;
+        bt_headset_set_result(status, BT_HEADSET_OP_CONNECT, ESP_FAIL);
     }
     status->attempt = 0;
     status->state = BT_HEADSET_IDLE;
@@ -109,7 +113,7 @@ bt_headset_action_t bt_headset_link_poll(bt_headset_link_t *link, uint32_t now)
     {
         if (link->opening)
         {
-            status->last_error = ESP_ERR_TIMEOUT;
+            bt_headset_set_result(status, BT_HEADSET_OP_CONNECT, ESP_ERR_TIMEOUT);
         }
         link->opening = false;
         status->state = BT_HEADSET_DISCONNECTING;
@@ -126,7 +130,7 @@ bt_headset_action_t bt_headset_link_poll(bt_headset_link_t *link, uint32_t now)
     {
         return BT_HEADSET_WAIT;
     }
-    status->last_error = ESP_ERR_TIMEOUT;
+    bt_headset_set_result(status, BT_HEADSET_OP_CONNECT, ESP_ERR_TIMEOUT);
     status->attempt = 0;
     status->state = BT_HEADSET_IDLE;
     status->avrcp = false;

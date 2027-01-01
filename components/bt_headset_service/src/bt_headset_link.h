@@ -23,6 +23,13 @@ typedef enum
     BT_HEADSET_EXPIRED,
 } bt_headset_action_t;
 
+static inline void bt_headset_set_result(bt_headset_status_t *status, bt_headset_operation_t operation,
+        esp_err_t result)
+{
+    status->last_error = result;
+    status->failed_operation = result == ESP_OK ? BT_HEADSET_OP_NONE : operation;
+}
+
 /** @brief Select a saved or nearby device from idle. The worker cancels inquiry. */
 bool bt_headset_link_select(bt_headset_link_t *link, const bt_headset_address_t *address, uint32_t now);
 
