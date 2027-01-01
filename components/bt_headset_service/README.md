@@ -22,6 +22,8 @@ One selected audio sink is managed at a time, with manual selection after boot. 
 
 Five MRU addresses persist through `nv_storage`. A2DP Source and AVRCP Target support play/pause, next/previous, volume, and mute for music. Unexpected connection loss retries immediately, after 1 s, and after 3 s. Disconnect, forget, and stop cancel pending retries.
 
+After cancellation, the worker keeps the selected address until A2DP confirms disconnection. It closes a late successful open before accepting another selection. The saved list identifies which classic keys to retain. If removing a key fails, `bond_cleanup_pending` blocks unsaved devices until cleanup succeeds. The worker retries every three seconds while idle and on a new connection request.
+
 External playback uses a lease with the shared gain and mute, resamples PCM to the negotiated SBC rate and channel count (mono or stereo, signed 16-bit), buffers output, and routes only music. Losing the headset pauses playback until the user resumes it.
 
 ## Test Boundary

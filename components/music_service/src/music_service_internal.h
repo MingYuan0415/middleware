@@ -130,6 +130,20 @@ typedef struct music_stream_status
     uint32_t generation;
 } music_stream_status_t;
 
+/* A route can disappear after the player has selected another song but
+ * before its URL is ready. Older queued commands must not clear that hold.
+ * Generation zero is reserved for diagnostics. */
+static inline music_playback_state_t _music_stream_start_state(uint32_t generation,
+        uint32_t cancelled, uint32_t hold)
+{
+    if (generation && ((cancelled && (int32_t)(generation - cancelled) <= 0) ||
+                       (hold && (int32_t)(generation - hold) < 0)))
+    {
+        return MUSIC_PLAYBACK_IDLE;
+    }
+    return generation && generation == hold ? MUSIC_PLAYBACK_PAUSED : MUSIC_PLAYBACK_BUFFERING;
+}
+
 typedef struct music_http_result
 {
     int status;

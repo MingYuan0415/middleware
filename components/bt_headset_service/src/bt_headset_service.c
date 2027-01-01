@@ -30,6 +30,7 @@
 #define QUEUE_DEPTH 24U
 #define QUEUE_RESERVED 6U
 #define PROFILE_TIMEOUT_MS 5000U
+#define BOND_RETRY_MS 3000U
 #define INQUIRY_LENGTH 8U /* 1.28 second units. */
 #define TARGET_READY BIT0
 #define SOURCE_READY BIT1
@@ -76,6 +77,7 @@ typedef struct headset_worker
     bt_headset_link_t link;
     bool route_active;
     bool forget;
+    uint32_t bond_retry_at;
     bt_headset_media_t media;
     bool volume_subscribed;
     uint8_t remote_volume;
@@ -294,11 +296,13 @@ static void _gap(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
         esp_bt_gap_ssp_passkey_reply(param->key_req.bda, false, 0);
         break;
     case ESP_BT_GAP_REMOVE_BOND_DEV_COMPLETE_EVT:
+        xSemaphoreTake(s_lock, portMAX_DELAY);
         if (!memcmp(param->remove_bond_dev_cmpl.bda, s_removing.bytes, ESP_BD_ADDR_LEN))
         {
             s_removed_status = param->remove_bond_dev_cmpl.status;
             xEventGroupSetBits(s_events, BOND_REMOVED);
         }
+        xSemaphoreGive(s_lock);
         break;
     default:
         break;
@@ -428,16 +432,20 @@ static esp_err_t _wait(EventBits_t bit)
 
 static esp_err_t _remove_bond(const bt_headset_address_t *address)
 {
+    xSemaphoreTake(s_lock, portMAX_DELAY);
     s_removing = *address;
     xEventGroupClearBits(s_events, BOND_REMOVED);
+    xSemaphoreGive(s_lock);
     esp_err_t result = esp_bt_gap_remove_bond_device(s_removing.bytes);
     if (result == ESP_OK)
     {
         result = _wait(BOND_REMOVED);
+        xSemaphoreTake(s_lock, portMAX_DELAY);
         if (result == ESP_OK && s_removed_status != ESP_BT_STATUS_SUCCESS)
         {
             result = ESP_FAIL;
         }
+        xSemaphoreGive(s_lock);
     }
     return result;
 }
@@ -484,6 +492,19 @@ static esp_err_t _sync_bonds(bool recover)
     return ESP_OK;
 }
 
+/* The committed MRU is the durable list of keys to keep. Until the
+ * sweep succeeds, a rediscovered peer could still reuse its retired key. */
+static esp_err_t _prune_bonds(void)
+{
+    const esp_err_t result = _sync_bonds(false);
+    s_worker.link.status.bond_cleanup_pending = result != ESP_OK;
+    if (result != ESP_OK)
+    {
+        s_worker.bond_retry_at = _now() + BOND_RETRY_MS;
+    }
+    return result;
+}
+
 static esp_err_t _load_history(void)
 {
     bt_headset_status_t *status = &s_worker.link.status;
@@ -508,7 +529,8 @@ static esp_err_t _load_history(void)
         return result;
     }
     /* A power loss after saving the list may leave a retired link key. */
-    return _sync_bonds(false);
+    status->last_error = _prune_bonds();
+    return ESP_OK;
 }
 
 static esp_err_t _save_history(bool prune)
@@ -537,7 +559,7 @@ static esp_err_t _save_history(bool prune)
         memcpy(status->nearby, s_public.nearby, sizeof(status->nearby));
         return result;
     }
-    return prune ? _sync_bonds(false) : ESP_OK;
+    return prune ? _prune_bonds() : ESP_OK;
 }
 
 static esp_err_t _reset_history(void)
@@ -658,7 +680,7 @@ static void _idle(void)
              bt_headset_find(status->saved, status->saved_count, &status->target.address) < 0)
     {
         /* SSP can complete even if the subsequent A2DP open fails. */
-        const esp_err_t result = _sync_bonds(false);
+        const esp_err_t result = _prune_bonds();
         if (result != ESP_OK)
         {
             status->last_error = result;
@@ -776,6 +798,10 @@ static void _handle(const headset_event_t *event)
         }
         break;
     case REQUEST_CONNECT:
+        if (status->state == BT_HEADSET_IDLE && status->bond_cleanup_pending)
+        {
+            status->last_error = _prune_bonds();
+        }
         if (bt_headset_link_select(&s_worker.link, &event->peer.address, _now()))
         {
             _cancel_discovery();
@@ -888,7 +914,8 @@ static void _task(void *arg)
     uint32_t stop_deadline = 0;
     for (;;)
     {
-        const bool idle = status->enabled && status->state == BT_HEADSET_IDLE;
+        const bool idle = status->enabled && status->state == BT_HEADSET_IDLE &&
+                          !status->bond_cleanup_pending;
         if (xQueueReceive(s_queue, &event, idle ? portMAX_DELAY : pdMS_TO_TICKS(100)) == pdTRUE)
         {
             if (event.kind == REQUEST_STOP)
@@ -913,6 +940,15 @@ static void _task(void *arg)
             continue;
         }
         _connection_poll();
+        if (status->state == BT_HEADSET_IDLE && status->bond_cleanup_pending &&
+                _due(s_worker.bond_retry_at))
+        {
+            status->last_error = _prune_bonds();
+            if (status->last_error == ESP_OK)
+            {
+                _publish();
+            }
+        }
         if (status->state == BT_HEADSET_CONNECTED &&
                 bt_headset_media_poll(&s_worker.media, bt_headset_audio_requested(), _now()))
         {

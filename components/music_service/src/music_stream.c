@@ -256,11 +256,17 @@ static void _stream_play_url(const char *url, uint32_t duration_ms,
     bool convert_24_to_16 = false;
 
     xSemaphoreTake(s_stream.io.lock, portMAX_DELAY);
-    const bool held = generation && generation == atomic_load(&s_hold_generation);
-    atomic_store(&s_stream.pause, held);
+    const music_playback_state_t state = _music_stream_start_state(generation,
+        atomic_load(&s_stream.cancel_generation), atomic_load(&s_hold_generation));
+    if (state == MUSIC_PLAYBACK_IDLE)
+    {
+        xSemaphoreGive(s_stream.io.lock);
+        return;
+    }
+    atomic_store(&s_stream.pause, state == MUSIC_PLAYBACK_PAUSED);
     s_stream.status = (music_stream_status_t)
     {
-        .state = held ? MUSIC_PLAYBACK_PAUSED : MUSIC_PLAYBACK_BUFFERING,
+        .state = state,
         .duration_ms = duration_ms,
         .generation = generation,
     };
@@ -745,10 +751,6 @@ static void _stream_task(void *argument)
         if (atomic_load(&s_stream.shutdown))
         {
             break;
-        }
-        if (command.generation <= atomic_load(&s_stream.cancel_generation))
-        {
-            continue;
         }
         _stream_play_url(command.url, command.duration_ms, command.generation);
         if (atomic_load_explicit(&s_stream.shutdown, memory_order_acquire))

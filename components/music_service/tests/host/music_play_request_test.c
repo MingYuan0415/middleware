@@ -263,5 +263,20 @@ int main(void)
     music_service_stream_finished(newer);
     assert(s_request.token != newer && s_request.type == MUSIC_API_CMD_QUEUE_PLAY);
     assert(s_music.play_skip_count == 0 && s_music.player.state == MUSIC_PLAYBACK_BUFFERING);
+
+    /* Leave A in the decoder queue until B is resolving and the sink is lost. */
+    const uint32_t queued = s_request.token;
+    music_service_set_output(&external);
+    assert(music_service_play_playlist(&playlist, 0U) == ESP_OK);
+    const uint32_t resolving = s_request.token;
+    music_service_set_output(NULL);
+    assert(s_output_hold == resolving && !s_output && !music_service_is_playing());
+    assert(_music_stream_start_state(queued, 0, s_output_hold) == MUSIC_PLAYBACK_IDLE);
+    assert(_music_stream_start_state(resolving, queued, s_output_hold) == MUSIC_PLAYBACK_PAUSED);
+    assert(_music_stream_start_state(resolving, queued, 0) == MUSIC_PLAYBACK_BUFFERING);
+    assert(_music_stream_start_state(resolving + 1U, resolving, s_output_hold) == MUSIC_PLAYBACK_BUFFERING);
+    assert(_music_stream_start_state(resolving, resolving, 0) == MUSIC_PLAYBACK_IDLE);
+    assert(_music_stream_start_state(UINT32_MAX, 0, 1) == MUSIC_PLAYBACK_IDLE);
+    assert(_music_stream_start_state(1, UINT32_MAX, 1) == MUSIC_PLAYBACK_PAUSED);
     return 0;
 }

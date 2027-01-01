@@ -19,6 +19,10 @@ bool bt_headset_link_select(bt_headset_link_t *link, const bt_headset_address_t 
     }
     else
     {
+        if (status->bond_cleanup_pending)
+        {
+            return false;
+        }
         index = bt_headset_find(status->nearby, status->nearby_count, address);
         if (index < 0)
         {
@@ -43,9 +47,12 @@ bool bt_headset_link_cancel(bt_headset_link_t *link, uint32_t now)
     {
         return false;
     }
-    const bool close = link->opening || status->state == BT_HEADSET_CONNECTED;
+    /* A source open takes a second trip through the BTC profile queue.
+     * An immediate disconnect can overtake it and report an idle peer.
+     * Drain the open first, closing any late success in the callback path. */
+    const bool close = status->state == BT_HEADSET_CONNECTED;
+    status->state = link->opening || close ? BT_HEADSET_DISCONNECTING : BT_HEADSET_IDLE;
     link->opening = false;
-    status->state = close ? BT_HEADSET_DISCONNECTING : BT_HEADSET_IDLE;
     link->deadline = now + DISCONNECT_TIMEOUT_MS;
     return close;
 }
@@ -95,26 +102,29 @@ bt_headset_action_t bt_headset_link_poll(bt_headset_link_t *link, uint32_t now)
     {
         return BT_HEADSET_WAIT;
     }
-    if (link->opening)
+    /* Bluedroid can ignore disconnect while OPENING and drops another
+     * source open until the first one completes. Only a disconnect event
+     * releases the selected peer, including after a late successful open. */
+    if (link->opening || status->state == BT_HEADSET_DISCONNECTING)
     {
+        if (link->opening)
+        {
+            status->last_error = ESP_ERR_TIMEOUT;
+        }
         link->opening = false;
         status->state = BT_HEADSET_DISCONNECTING;
-        status->last_error = ESP_ERR_TIMEOUT;
         link->deadline = now + DISCONNECT_TIMEOUT_MS;
         return BT_HEADSET_CLOSE;
     }
-    if (status->state != BT_HEADSET_DISCONNECTING)
+    if (!status->scanning)
     {
-        if (!status->scanning)
-        {
-            link->opening = true;
-            link->deadline = now + CONNECT_TIMEOUT_MS;
-            return BT_HEADSET_OPEN;
-        }
-        if ((uint32_t)elapsed < INQUIRY_CANCEL_MS)
-        {
-            return BT_HEADSET_WAIT;
-        }
+        link->opening = true;
+        link->deadline = now + CONNECT_TIMEOUT_MS;
+        return BT_HEADSET_OPEN;
+    }
+    if ((uint32_t)elapsed < INQUIRY_CANCEL_MS)
+    {
+        return BT_HEADSET_WAIT;
     }
     status->last_error = ESP_ERR_TIMEOUT;
     status->attempt = 0;

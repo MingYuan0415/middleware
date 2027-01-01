@@ -48,6 +48,7 @@ typedef struct bt_headset_status
     bool enabled;
     bool scanning;
     bool avrcp;
+    bool bond_cleanup_pending; /**< An unsaved device may still have a classic link key. */
     bt_headset_state_t state;
     bt_headset_device_t target;
     uint8_t attempt;
