@@ -35,7 +35,13 @@ static struct
     bool fail_auto_credit;
     bool fail_disconnect;
     bool fail_accept;
+    bool fail_l2cap_accept;
 } s_host;
+
+bool ble_bd_link_current(uint16_t conn)
+{
+    return conn == 1;
+}
 
 void ble_bd_lock(void)
 {
@@ -94,9 +100,9 @@ esp_err_t esp_ble_l2cap_delete_server(uint16_t psm)
 
 esp_err_t esp_ble_l2cap_accept(uint16_t conn, uint8_t id, uint16_t cid, bool accept, uint16_t mtu)
 {
-    assert(s_host.locked && conn == 1 && id == 2 && cid && mtu == BLE_STREAM_MTU);
+    assert(s_host.locked && (conn == 1 || conn == 7) && id == 2 && cid && mtu == BLE_STREAM_MTU);
     s_host.accepted = accept;
-    return ESP_OK;
+    return s_host.fail_l2cap_accept ? ESP_FAIL : ESP_OK;
 }
 
 esp_err_t esp_ble_l2cap_set_auto_credit(uint16_t cid, bool enable)
@@ -128,8 +134,8 @@ esp_err_t esp_ble_l2cap_send(uint16_t cid, uint8_t *data, uint16_t len)
 
 uint32_t ble_stream_authorized_generation(uint16_t handle, bool verify_store)
 {
-    assert(handle == 1 && verify_store);
-    return s_host.generation;
+    assert(verify_store);
+    return handle == 1 ? s_host.generation : 0;
 }
 
 esp_err_t ble_stream_accept(void *channel, uint16_t handle, uint32_t generation, size_t tx_limit,
@@ -339,6 +345,42 @@ static void _test_close_escalation(void)
     assert(s_host.closed == closed);
 }
 
+static void _test_accept_post_failure(void)
+{
+    const unsigned closed = s_host.closed;
+    unsigned wakes = s_host.wakes;
+    s_host.fail_accept = false;
+    s_host.generation = 1;
+    s_host.fail_l2cap_accept = true;
+    _accept(FIRST, BLE_STREAM_PSM, true);
+    assert(s_host.wakes == wakes + 1 && _poll(0) == 0);
+    ble_bd_stream_detach();
+    assert(_poll(0) == UINT64_MAX && s_host.closed == closed);
+
+    s_host.fail_l2cap_accept = false;
+    _accept(FIRST, BLE_STREAM_PSM, true);
+    assert(_connect(FIRST, 400, 200));
+
+    s_host.fail_l2cap_accept = true;
+    wakes = s_host.wakes;
+    _accept(SECOND, BLE_STREAM_PSM + 1, false);
+    assert(s_host.wakes == wakes + 1 && _poll(0) == 0);
+    ble_bd_stream_detach();
+    assert(_poll(0) == UINT64_MAX && s_host.closed == closed + 1);
+
+    esp_ble_l2cap_cb_param_t param =
+    {
+        .coc_accept = { .conn_id = 7, .chan_handle = FIRST, .l2cap_id = 2, .psm = BLE_STREAM_PSM }
+    };
+    s_host.accepted = true;
+    wakes = s_host.wakes;
+    s_host.cb(ESP_BLE_L2CAP_COC_ACCEPT_EVT, &param);
+    assert(!s_host.accepted && s_host.wakes == wakes);
+    assert(_poll(0) == UINT64_MAX);
+    ble_bd_stream_detach();
+    s_host.fail_l2cap_accept = false;
+}
+
 int main(void)
 {
     assert(ble_stream_start() == ESP_OK && s_host.online && s_host.cb);
@@ -354,6 +396,7 @@ int main(void)
     _test_receive(first, second);
     _test_reject_retry();
     _test_close_escalation();
+    _test_accept_post_failure();
     ble_stream_release();
     assert(!s_host.online && !s_host.locked);
     return 0;

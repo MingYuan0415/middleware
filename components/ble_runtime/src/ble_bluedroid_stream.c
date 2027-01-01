@@ -58,6 +58,15 @@ void ble_bd_stream_detach(void)
     }
 }
 
+static void _orphaned(uint16_t conn)
+{
+    if (ble_bd_link_current(conn))
+    {
+        s_orphaned = true;
+        ble_bd_wake();
+    }
+}
+
 static void _accept(const esp_ble_l2cap_cb_param_t *param)
 {
     const uint16_t conn = param->coc_accept.conn_id;
@@ -66,7 +75,13 @@ static void _accept(const esp_ble_l2cap_cb_param_t *param)
     coc_channel_t *slot = _channel(0);
     const bool accept = slot && generation && cid && !_channel(cid) && param->coc_accept.psm == BLE_STREAM_PSM;
     esp_err_t result = esp_ble_l2cap_accept(conn, param->coc_accept.l2cap_id, cid, accept, BLE_STREAM_MTU);
-    if (accept && result == ESP_OK)
+    if (result != ESP_OK)
+    {
+        /* BTU never received our decision. A pending incoming CID has no
+         * response timer or DISCONNECTED callback. Retire its ACL. */
+        _orphaned(conn);
+    }
+    else if (accept)
     {
         slot->cid = cid;
         slot->conn = conn;
@@ -164,11 +179,9 @@ static void _connected(const esp_ble_l2cap_cb_param_t *param)
     if (!slot || slot->conn != param->coc_connected.conn_id)
     {
         /* Without a reservation there is no safe CID to retry after reuse. */
-        if (esp_ble_l2cap_disconnect(cid) != ESP_OK &&
-                ble_stream_authorized_generation(param->coc_connected.conn_id, true))
+        if (esp_ble_l2cap_disconnect(cid) != ESP_OK)
         {
-            s_orphaned = true;
-            ble_bd_wake();
+            _orphaned(param->coc_connected.conn_id);
         }
         return;
     }

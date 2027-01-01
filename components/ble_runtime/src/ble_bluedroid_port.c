@@ -153,6 +153,11 @@ static esp_err_t _disconnect(void)
     return ESP_OK;
 }
 
+bool ble_bd_link_current(uint16_t conn)
+{
+    return s_link.generation && s_link.conn == conn && !s_link.closing;
+}
+
 uint32_t ble_stream_authorized_generation(uint16_t handle, bool verify_store)
 {
     /* The verified session is installed only after validating the exact

@@ -15,6 +15,8 @@ extern "C" {
 void ble_bd_lock(void);
 void ble_bd_unlock(void);
 void ble_bd_wake(void);
+/* Under the link lock, including before authentication completes. */
+bool ble_bd_link_current(uint16_t conn);
 void ble_bd_gatt_ready(esp_err_t result);
 void ble_bd_connected(const struct gatts_connect_evt_param *connection);
 void ble_bd_disconnected(const struct gatts_disconnect_evt_param *connection);
