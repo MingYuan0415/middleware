@@ -381,6 +381,39 @@ static void _test_accept_post_failure(void)
     s_host.fail_l2cap_accept = false;
 }
 
+static void test_normal_close(void)
+{
+    const unsigned closed = s_host.closed;
+    const unsigned calls = s_host.disconnect_calls;
+    const unsigned wakes = s_host.wakes;
+    s_host.now = 1000;
+    _accept(FIRST, BLE_STREAM_PSM, true);
+    void *channel = _connect(FIRST, 400, 200);
+    assert(channel);
+
+    /* No stream_io worker is available to retry a failed first post. */
+    s_host.fail_disconnect = true;
+    assert(ble_stream_disconnect(channel));
+    assert(s_host.wakes > wakes && s_host.disconnect_calls == calls + 1);
+    s_host.fail_disconnect = false;
+    assert(_poll(50999) == 1);
+    uint64_t wait = _poll(51000);
+    assert(wait > 0 && wait != UINT64_MAX && s_host.disconnect_calls == calls + 2);
+    const int64_t deadline = s_host.now + (int64_t)wait;
+    assert(_poll(deadline - 1) == 1);
+    assert(_poll(deadline) == 0 && s_host.closed == closed);
+    _disconnected(FIRST);
+    assert(s_host.closed == closed + 1 && _poll(deadline + 1) == UINT64_MAX);
+
+    /* Normal completion cancels the deadline before the CID is reused. */
+    _accept(FIRST, BLE_STREAM_PSM, true);
+    channel = _connect(FIRST, 400, 200);
+    assert(channel && ble_stream_disconnect(channel));
+    assert(_poll(deadline + 1) == wait);
+    _disconnected(FIRST);
+    assert(s_host.closed == closed + 2 && _poll(deadline + 1) == UINT64_MAX);
+}
+
 int main(void)
 {
     assert(ble_stream_start() == ESP_OK && s_host.online && s_host.cb);
@@ -397,6 +430,7 @@ int main(void)
     _test_reject_retry();
     _test_close_escalation();
     _test_accept_post_failure();
+    test_normal_close();
     ble_stream_release();
     assert(!s_host.online && !s_host.locked);
     return 0;

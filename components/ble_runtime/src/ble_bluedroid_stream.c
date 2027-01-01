@@ -9,9 +9,11 @@
 
 #include <string.h>
 
-#define REJECT_RETRY_US 50000
+#define CLOSE_RETRY_US 50000
 #define REJECT_TIMEOUT_US 2000000
-#define REJECT_ATTEMPTS 3U
+/* Give an established channel time for the IDF 10 s disconnect RTX. */
+#define CLOSE_TIMEOUT_US 12000000
+#define CLOSE_ATTEMPTS 3U
 
 typedef struct coc_channel
 {
@@ -89,19 +91,19 @@ static void _accept(const esp_ble_l2cap_cb_param_t *param)
     }
 }
 
-/* Rejected channels never enter the stream pump. Keep their CIDs reserved
- * until DISCONNECTED, even after the BTU queue accepts a close request. */
-static void _reject(coc_channel_t *slot, int64_t now)
+/* The port owns the close even if stream_io could not start. A successful
+ * post reserves the CID until DISCONNECTED or ACL teardown. */
+static void _close_channel(coc_channel_t *slot, int64_t now)
 {
     if (esp_ble_l2cap_disconnect(slot->cid) == ESP_OK)
     {
-        slot->close_attempts = REJECT_ATTEMPTS;
-        slot->close_deadline = now + REJECT_TIMEOUT_US;
+        slot->close_attempts = CLOSE_ATTEMPTS;
+        slot->close_deadline = now + (slot->connected ? CLOSE_TIMEOUT_US : REJECT_TIMEOUT_US);
     }
     else
     {
         ++slot->close_attempts;
-        slot->close_deadline = now + REJECT_RETRY_US;
+        slot->close_deadline = now + CLOSE_RETRY_US;
     }
 }
 
@@ -121,11 +123,11 @@ uint64_t ble_bd_stream_poll(int64_t now)
         }
         if (now >= slot->close_deadline)
         {
-            if (slot->close_attempts == REJECT_ATTEMPTS)
+            if (slot->close_attempts == CLOSE_ATTEMPTS)
             {
                 return 0;
             }
-            _reject(slot, now);
+            _close_channel(slot, now);
         }
         const uint64_t remaining = slot->close_deadline - now;
         if (remaining < wait)
@@ -189,8 +191,7 @@ static void _connected(const esp_ble_l2cap_cb_param_t *param)
             !limit || esp_ble_l2cap_set_auto_credit(cid, false) != ESP_OK ||
             ble_stream_accept(slot, slot->conn, slot->generation, limit, ble_stream_binding_id()) != ESP_OK)
     {
-        _reject(slot, esp_timer_get_time());
-        ble_bd_wake();
+        ble_stream_disconnect(slot);
         return;
     }
     slot->connected = true;
@@ -312,7 +313,13 @@ esp_err_t ble_stream_grant(void *channel, unsigned credits)
 
 bool ble_stream_disconnect(void *channel)
 {
-    return esp_ble_l2cap_disconnect(((coc_channel_t *)channel)->cid) == ESP_OK;
+    coc_channel_t *slot = channel;
+    if (!slot->close_attempts)
+    {
+        _close_channel(slot, esp_timer_get_time());
+        ble_bd_wake();
+    }
+    return true;
 }
 
 ble_stream_send_result_t ble_stream_send(void *channel, const uint8_t *bytes, size_t size)

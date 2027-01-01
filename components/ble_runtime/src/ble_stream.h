@@ -92,6 +92,7 @@ void ble_stream_schedule(void);
 bool ble_stream_arm(void *channel);
 unsigned ble_stream_rx_credits(void *channel);
 esp_err_t ble_stream_grant(void *channel, unsigned credits);
+/* True transfers close ownership to the port, including any retries. */
 bool ble_stream_disconnect(void *channel);
 ble_stream_send_result_t ble_stream_send(void *channel, const uint8_t *bytes, size_t size);
 

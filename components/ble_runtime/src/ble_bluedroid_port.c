@@ -618,7 +618,7 @@ static uint32_t _link_poll(uint32_t wait)
         const uint64_t remaining = ble_bd_stream_poll(now);
         if (!remaining)
         {
-            LOG_W("CoC rejection timed out, closing link");
+            LOG_W("CoC close timed out, closing link");
             _close();
         }
         else

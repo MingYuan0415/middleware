@@ -30,6 +30,8 @@ NimBLE 的 `ble_link_timer` 任务负责 indication 截止时间、保留 peer �
 
 ESP32-S31 的 `bt_link` 任务处理广播命令、CoC 收发、indication 超时、连接恢复和待处理的
 绑定清理。它在链路锁外等待绑定删除，以便 BTC 投递完成事件。
+即使流 I/O 任务创建失败，端口也会接管 CoC 关闭。投递失败时每隔 50 毫秒重试，最多投递三次。
+投递成功后等待断开回调，已接纳通道等待 12 秒，被拒绝通道等待 2 秒。超时或重试耗尽后关闭当前 ACL。
 
 ## 连接身份
 
@@ -332,7 +334,7 @@ MPS 为 23 时的 OPEN、Stream Consumed 授权及校验、窗口耗尽和恢复
 覆盖信用归还重试与双通道背压。流测试还检查 OPEN 延迟、间隔更新和超时回退。
 `test_ble_bluedroid_adv` 覆盖迟到的 START 回调，并验证恢复广播前会重试失败的 STOP。
 `test_ble_bluedroid_stream` 以模拟 SDK 回调驱动 Bluedroid CoC 适配层，
-覆盖接纳、ATT 容量预留、信用计数、关闭重试，以及被拒绝的通道无法关闭时请求断开 ACL。
+覆盖接纳、ATT 容量预留、信用计数、关闭重试，以及已接纳和被拒绝的通道无法关闭时请求断开 ACL。
 `test_ble_bluedroid_store` 覆盖迁移、中断后继续清理、
 密钥和身份匹配、重新配对提示及订阅持久化。main 的宿主测试覆盖 BTU 派发与分片接收信用。
 SDK 回调时序、断电后的持久化、射频行为和 Android 互操作性需要在硬件上验证。

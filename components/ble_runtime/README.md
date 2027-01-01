@@ -37,6 +37,10 @@ drains all retained obligations, then crosses a second barrier before exit.
 On ESP32-S31 the `bt_link` worker handles advertising commands, the CoC pump,
 indication timeouts, connection recovery and pending peer cleanup. It waits
 for bond removal outside the link lock so BTC can deliver completion.
+The port owns CoC closure even when the stream I/O task fails to start.
+It retries failed posts at 50 ms intervals for up to three attempts. After a
+successful post it waits for disconnection for 12 s on accepted channels and
+2 s on rejected channels. Timeout or retry exhaustion retires the current ACL.
 
 ## Connection Identity
 
@@ -419,7 +423,7 @@ The stream tests cover OPEN deferral, interval updates and timeout fallback.
 STOP is retried before advertising resumes. `test_ble_bluedroid_stream` runs
 the Bluedroid CoC adapter against fake SDK callbacks to check admission, ATT
 capacity, credit accounting, close retries and escalation to ACL teardown
-when a rejected channel fails to close.
+when an accepted or rejected channel fails to close.
 `test_ble_bluedroid_store` checks migration, interrupted cleanup, key and identity
 matching, repair prompts and subscription persistence. The main host suite
 checks BTU dispatch and fragmented receive credits. SDK callback timing,
