@@ -29,9 +29,13 @@
 #define SAVED_KEY "bt.headsets"
 #define QUEUE_DEPTH 24U
 #define QUEUE_RESERVED 6U
+#define TERMINAL_SLOTS 2U
 #define PROFILE_TIMEOUT_MS 5000U
 #define BOND_RETRY_MS 3000U
 #define INQUIRY_LENGTH 8U /* 1.28 second units. */
+#define INQUIRY_TIMEOUT_MS (INQUIRY_LENGTH * 1280U + 5000U)
+#define CANCEL_RETRY_MS 500U
+#define CANCEL_ATTEMPTS 3U
 #define TARGET_READY BIT0
 #define SOURCE_READY BIT1
 #define TARGET_STOPPED BIT2
@@ -44,6 +48,14 @@ EVENT_BUS_DEFINE_ID(BT_HEADSET_MSG);
 
 typedef enum
 {
+    PROFILE_OFF,
+    PROFILE_STARTING,
+    PROFILE_READY,
+    PROFILE_STOPPING,
+} profile_state_t;
+
+typedef enum
+{
     REQUEST_SCAN,
     REQUEST_CONNECT,
     REQUEST_DISCONNECT,
@@ -51,6 +63,7 @@ typedef enum
     REQUEST_RESET,
     REQUEST_STOP,
     DEVICE_FOUND,
+    INQUIRY_STARTED,
     INQUIRY_ENDED,
     SOURCE_CONNECTED,
     SOURCE_DISCONNECTED,
@@ -78,7 +91,13 @@ typedef struct headset_worker
     bool route_active;
     bool forget;
     uint32_t bond_retry_at;
+    uint32_t inquiry_deadline;
+    uint32_t cancel_due;
+    uint8_t cancel_attempts;
+    bool await_start;
     bt_headset_media_t media;
+    bool pause_pending;
+    uint32_t pause_retry_at;
     bool volume_subscribed;
     uint8_t remote_volume;
     uint8_t channels;
@@ -97,9 +116,14 @@ static SemaphoreHandle_t s_lock;
 static atomic_bool s_enabled;
 static atomic_bool s_busy;
 static bool s_pairing;
-static bool s_task;
-static bool s_source;
-static bool s_target;
+static profile_state_t s_task;
+static profile_state_t s_source;
+static profile_state_t s_target;
+/* Only one inquiry and one source peer can be active. Keep their final
+ * states if the worker is blocked and the callback queue fills. */
+static bool s_inquiry_ended;
+static bool s_link_pending;
+static headset_event_t s_link_event;
 static esp_err_t s_reset_result;
 static bt_headset_address_t s_removing;
 static esp_bt_status_t s_removed_status;
@@ -155,9 +179,8 @@ static esp_err_t _submit(event_kind_t kind, const bt_headset_address_t *address,
         return ESP_ERR_INVALID_STATE;
     }
     /* A page exit and a manual disconnect must get through during inquiry. */
-    if (uxQueueSpacesAvailable(s_queue) <= QUEUE_RESERVED &&
-            ((kind == REQUEST_SCAN && value) || kind == REQUEST_CONNECT ||
-             kind == MEDIA_CHANGED || kind == REQUEST_FORGET))
+    const bool urgent = (kind == REQUEST_SCAN && !value) || kind == REQUEST_DISCONNECT;
+    if (uxQueueSpacesAvailable(s_queue) <= (urgent ? TERMINAL_SLOTS : QUEUE_RESERVED))
     {
         return ESP_ERR_TIMEOUT;
     }
@@ -196,12 +219,31 @@ void bt_headset_media_changed(void)
 
 static void _post(const headset_event_t *event)
 {
-    if (!atomic_load(&s_enabled) && event->kind != SOURCE_DISCONNECTED &&
-            event->kind != SOURCE_CONNECTED && event->kind != INQUIRY_ENDED)
+    const bool link = event->kind == SOURCE_CONNECTED || event->kind == SOURCE_DISCONNECTED;
+    if (link || event->kind == INQUIRY_ENDED)
+    {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        if ((link ? s_link_pending : s_inquiry_ended) || xQueueSend(s_queue, event, 0) != pdTRUE)
+        {
+            if (link)
+            {
+                s_link_event = *event;
+                s_link_pending = true;
+            }
+            else
+            {
+                s_inquiry_ended = true;
+            }
+        }
+        xSemaphoreGive(s_lock);
+        return;
+    }
+    if (!atomic_load(&s_enabled))
     {
         return;
     }
-    if ((event->kind == TARGET_BUTTON || event->kind == TARGET_VOLUME) &&
+    if ((event->kind == TARGET_BUTTON || event->kind == TARGET_VOLUME ||
+            event->kind == TARGET_SUBSCRIBE) &&
             uxQueueSpacesAvailable(s_queue) <= QUEUE_RESERVED)
     {
         return;
@@ -210,6 +252,22 @@ static void _post(const headset_event_t *event)
     {
         LOG_W("profile event queue full kind=%d", event->kind);
     }
+}
+
+static void _restore_events(void)
+{
+    /* Append after the older callbacks as soon as a receive frees a slot. */
+    static const headset_event_t ended = { .kind = INQUIRY_ENDED };
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_link_pending && xQueueSend(s_queue, &s_link_event, 0) == pdTRUE)
+    {
+        s_link_pending = false;
+    }
+    if (s_inquiry_ended && xQueueSend(s_queue, &ended, 0) == pdTRUE)
+    {
+        s_inquiry_ended = false;
+    }
+    xSemaphoreGive(s_lock);
 }
 
 static void _found(const struct disc_res_param *result)
@@ -224,7 +282,11 @@ static void _found(const struct disc_res_param *result)
     for (int i = 0; i < result->num_prop; ++i)
     {
         const esp_bt_gap_dev_prop_t *property = &result->prop[i];
-        if (property->type == ESP_BT_GAP_DEV_PROP_COD && property->len >= sizeof(cod))
+        if (!property->val || property->len <= 0)
+        {
+            continue;
+        }
+        if (property->type == ESP_BT_GAP_DEV_PROP_COD && property->len >= (int)sizeof(cod))
         {
             memcpy(&cod, property->val, sizeof(cod));
         }
@@ -275,13 +337,11 @@ static void _gap(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
         _found(&param->disc_res);
         break;
     case ESP_BT_GAP_DISC_STATE_CHANGED_EVT:
-        if (param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STOPPED)
+        _post(&(headset_event_t)
         {
-            _post(&(headset_event_t)
-            {
-                .kind = INQUIRY_ENDED
-            });
-        }
+            .kind = param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STOPPED ?
+                    INQUIRY_ENDED : INQUIRY_STARTED
+        });
         break;
     case ESP_BT_GAP_CFM_REQ_EVT:
         esp_bt_gap_ssp_confirm_reply(param->cfm_req.bda, _selected(param->cfm_req.bda));
@@ -586,6 +646,16 @@ static void _set_volume(uint8_t volume)
     audio_service_set_mute(false);
 }
 
+static void _pause_player(void)
+{
+    const esp_err_t result = music_service_set_paused(true);
+    s_worker.pause_pending = result != ESP_OK && s_worker.media.paused_request;
+    if (s_worker.pause_pending)
+    {
+        s_worker.pause_retry_at = _now() + 250U;
+    }
+}
+
 static void _button(uint8_t key)
 {
     uint8_t volume;
@@ -593,11 +663,16 @@ static void _button(uint8_t key)
     switch (key)
     {
     case ESP_AVRC_PT_CMD_PLAY:
-        music_service_set_paused(false);
+        if (music_service_set_paused(false) == ESP_OK)
+        {
+            s_worker.media.paused_request = 0;
+            s_worker.pause_pending = false;
+        }
         break;
     case ESP_AVRC_PT_CMD_STOP:
     case ESP_AVRC_PT_CMD_PAUSE:
-        music_service_set_paused(true);
+        s_worker.media.paused_request = bt_headset_audio_request_id();
+        _pause_player();
         break;
     case ESP_AVRC_PT_CMD_FORWARD:
         music_service_next();
@@ -658,14 +733,46 @@ static void _release_route(void)
         0
     };
     s_worker.volume_subscribed = false;
+    s_worker.pause_pending = false;
 }
 
 static void _cancel_discovery(void)
 {
-    if (s_worker.link.status.scanning)
+    if (!s_worker.link.status.scanning || s_worker.cancel_attempts >= CANCEL_ATTEMPTS ||
+            (s_worker.cancel_attempts && !_due(s_worker.cancel_due)))
     {
-        esp_bt_gap_cancel_discovery();
+        return;
     }
+    ++s_worker.cancel_attempts;
+    const esp_err_t result = esp_bt_gap_cancel_discovery();
+    s_worker.cancel_due = _now() + (result == ESP_OK ? CANCEL_RETRY_MS : 100U);
+}
+
+static void _discovery_poll(void)
+{
+    bt_headset_status_t *status = &s_worker.link.status;
+    if (!status->scanning || !_due(s_worker.cancel_attempts ? s_worker.cancel_due : s_worker.inquiry_deadline))
+    {
+        return;
+    }
+    if (s_worker.cancel_attempts < CANCEL_ATTEMPTS)
+    {
+        _cancel_discovery();
+        return;
+    }
+    /* GAP marks inquiry stopped before remote name resolution completes.
+     * Give cancellation its own grace period before consulting that flag. */
+    esp_bt_gap_profile_status_t gap;
+    if (!_due(s_worker.inquiry_deadline) &&
+            (esp_bt_gap_get_profile_status(&gap) != ESP_OK || gap.disc_stat != ESP_BT_GAP_DISCOVERY_STOPPED))
+    {
+        s_worker.cancel_due = s_worker.inquiry_deadline;
+        return;
+    }
+    status->scanning = false;
+    status->last_error = ESP_ERR_TIMEOUT;
+    s_worker.await_start = true;
+    _publish();
 }
 
 static void _idle(void)
@@ -782,12 +889,25 @@ static void _handle(const headset_event_t *event)
             status->nearby_count = 0;
             status->last_error = esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, INQUIRY_LENGTH, 0);
             status->scanning = status->last_error == ESP_OK;
+            s_worker.inquiry_deadline = _now() + INQUIRY_TIMEOUT_MS;
+            s_worker.cancel_attempts = 0;
             _publish();
         }
         break;
+    case INQUIRY_STARTED:
+        if (status->scanning)
+        {
+            s_worker.await_start = false;
+        }
+        break;
     case INQUIRY_ENDED:
-        status->scanning = false;
-        _publish();
+        /* A timed-out inquiry can still report STOPPED before the next STARTED. */
+        if (status->scanning && !s_worker.await_start)
+        {
+            status->scanning = false;
+            s_worker.await_start = s_worker.cancel_attempts > 1;
+            _publish();
+        }
         break;
     case DEVICE_FOUND:
         if (status->scanning && (event->value ||
@@ -860,14 +980,14 @@ static void _handle(const headset_event_t *event)
         break;
     case MEDIA_ACK:
         bt_headset_media_ack(&s_worker.media, event->value, event->detail,
-                             bt_headset_audio_requested(), _now());
+                             bt_headset_audio_request_id(), _now());
         break;
     case MEDIA_STATE:
         if (selected && status->state == BT_HEADSET_CONNECTED &&
-                bt_headset_media_state(&s_worker.media, event->value, _now()) &&
-                bt_headset_audio_requested())
+                bt_headset_media_state(&s_worker.media, event->value, bt_headset_audio_request_id()) &&
+                s_worker.media.paused_request)
         {
-            music_service_set_paused(true);
+            _pause_player();
         }
         break;
     case MEDIA_CHANGED:
@@ -906,6 +1026,26 @@ static void _handle(const headset_event_t *event)
     }
 }
 
+static void _media_poll(void)
+{
+    const uint32_t request = bt_headset_audio_request_id();
+    if (bt_headset_media_poll(&s_worker.media, request, _now()))
+    {
+        s_worker.media.paused_request = request;
+        _pause_player();
+        s_worker.link.status.last_error = ESP_ERR_TIMEOUT;
+        _publish();
+    }
+    else if (!s_worker.media.paused_request)
+    {
+        s_worker.pause_pending = false;
+    }
+    else if (s_worker.pause_pending && _due(s_worker.pause_retry_at))
+    {
+        _pause_player();
+    }
+}
+
 static void _task(void *arg)
 {
     (void)arg;
@@ -914,9 +1054,11 @@ static void _task(void *arg)
     uint32_t stop_deadline = 0;
     for (;;)
     {
-        const bool idle = status->enabled && status->state == BT_HEADSET_IDLE &&
+        const bool idle = status->enabled && status->state == BT_HEADSET_IDLE && !status->scanning &&
                           !status->bond_cleanup_pending;
-        if (xQueueReceive(s_queue, &event, idle ? portMAX_DELAY : pdMS_TO_TICKS(100)) == pdTRUE)
+        const bool received = xQueueReceive(s_queue, &event, idle ? portMAX_DELAY : pdMS_TO_TICKS(100)) == pdTRUE;
+        _restore_events();
+        if (received)
         {
             if (event.kind == REQUEST_STOP)
             {
@@ -931,6 +1073,7 @@ static void _task(void *arg)
                 _handle(&event);
             }
         }
+        _discovery_poll();
         if (!status->enabled)
         {
             if ((!status->scanning && status->state == BT_HEADSET_IDLE) || _due(stop_deadline))
@@ -949,12 +1092,9 @@ static void _task(void *arg)
                 _publish();
             }
         }
-        if (status->state == BT_HEADSET_CONNECTED &&
-                bt_headset_media_poll(&s_worker.media, bt_headset_audio_requested(), _now()))
+        if (status->state == BT_HEADSET_CONNECTED)
         {
-            music_service_set_paused(true);
-            status->last_error = ESP_ERR_TIMEOUT;
-            _publish();
+            _media_poll();
         }
         _volume(false);
     }
@@ -970,8 +1110,9 @@ static esp_err_t _target_start(void)
 {
     ESP_RETURN_ON_ERROR(esp_avrc_tg_register_callback(_target), DBG_TAG, "AVRCP TG register");
     ESP_RETURN_ON_ERROR(esp_avrc_tg_init(), DBG_TAG, "AVRCP TG init");
-    s_target = true;
+    s_target = PROFILE_STARTING;
     ESP_RETURN_ON_ERROR(_wait(TARGET_READY), DBG_TAG, "AVRCP TG ready");
+    s_target = PROFILE_READY;
     static const esp_avrc_pt_cmd_t keys[] =
     {
         ESP_AVRC_PT_CMD_PLAY, ESP_AVRC_PT_CMD_PAUSE, ESP_AVRC_PT_CMD_STOP,
@@ -998,7 +1139,11 @@ esp_err_t bt_headset_host_start(void)
         s_events = xEventGroupCreateStatic(&s_event_buffer);
         s_queue = xQueueCreateStatic(QUEUE_DEPTH, sizeof(headset_event_t), s_storage, &s_queue_buffer);
     }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
     xQueueReset(s_queue);
+    s_link_pending = false;
+    s_inquiry_ended = false;
+    xSemaphoreGive(s_lock);
     xEventGroupClearBits(s_events, TARGET_READY | SOURCE_READY | TARGET_STOPPED | SOURCE_STOPPED |
                          WORKER_STOPPED | RESET_DONE | BOND_REMOVED);
     memset(&s_worker, 0, sizeof(s_worker));
@@ -1013,8 +1158,9 @@ esp_err_t bt_headset_host_start(void)
     ESP_RETURN_ON_ERROR(_target_start(), DBG_TAG, "AVRCP TG start");
     ESP_RETURN_ON_ERROR(esp_a2d_register_callback(_source), DBG_TAG, "A2DP register");
     ESP_RETURN_ON_ERROR(esp_a2d_source_init(), DBG_TAG, "A2DP source init");
-    s_source = true;
+    s_source = PROFILE_STARTING;
     ESP_RETURN_ON_ERROR(_wait(SOURCE_READY), DBG_TAG, "A2DP source ready");
+    s_source = PROFILE_READY;
     ESP_RETURN_ON_ERROR(esp_a2d_source_register_data_callback(bt_headset_audio_read), DBG_TAG, "PCM callback");
     ESP_RETURN_ON_ERROR(_load_history(), DBG_TAG, "headset history");
     s_worker.link.status.enabled = true;
@@ -1023,7 +1169,7 @@ esp_err_t bt_headset_host_start(void)
     {
         return ESP_ERR_NO_MEM;
     }
-    s_task = true;
+    s_task = PROFILE_READY;
     _publish();
     atomic_store(&s_enabled, true);
     return ESP_OK;
@@ -1032,27 +1178,47 @@ esp_err_t bt_headset_host_start(void)
 esp_err_t bt_headset_host_stop(void)
 {
     atomic_store(&s_enabled, false);
-    if (s_task)
+    if (s_task == PROFILE_READY)
     {
         const headset_event_t stop = { .kind = REQUEST_STOP };
         if (xQueueSendToFront(s_queue, &stop, pdMS_TO_TICKS(500)) != pdTRUE)
         {
             return ESP_ERR_TIMEOUT;
         }
-        ESP_RETURN_ON_ERROR(_wait(WORKER_STOPPED), DBG_TAG, "headset worker");
-        s_task = false;
+        s_task = PROFILE_STOPPING;
     }
-    if (s_target)
+    if (s_task == PROFILE_STOPPING)
+    {
+        ESP_RETURN_ON_ERROR(_wait(WORKER_STOPPED), DBG_TAG, "headset worker");
+        s_task = PROFILE_OFF;
+    }
+    if (s_target == PROFILE_STARTING || s_target == PROFILE_READY)
     {
         ESP_RETURN_ON_ERROR(esp_avrc_tg_deinit(), DBG_TAG, "AVRCP TG deinit");
-        ESP_RETURN_ON_ERROR(_wait(TARGET_STOPPED), DBG_TAG, "AVRCP TG stop");
-        s_target = false;
+        s_target = PROFILE_STOPPING;
     }
-    if (s_source)
+    if (s_target == PROFILE_STOPPING)
+    {
+        ESP_RETURN_ON_ERROR(_wait(TARGET_STOPPED), DBG_TAG, "AVRCP TG stop");
+        s_target = PROFILE_OFF;
+    }
+    if (s_source == PROFILE_STARTING)
+    {
+        /* The AVRCP stop completion fences the earlier BTC init request.
+         * A failed media startup leaves no source to deinitialize. */
+        esp_a2d_profile_status_t profile;
+        ESP_RETURN_ON_ERROR(esp_a2d_get_profile_status(&profile), DBG_TAG, "A2DP source status");
+        s_source = profile.a2d_src_inited ? PROFILE_READY : PROFILE_OFF;
+    }
+    if (s_source == PROFILE_READY)
     {
         ESP_RETURN_ON_ERROR(esp_a2d_source_deinit(), DBG_TAG, "A2DP source deinit");
+        s_source = PROFILE_STOPPING;
+    }
+    if (s_source == PROFILE_STOPPING)
+    {
         ESP_RETURN_ON_ERROR(_wait(SOURCE_STOPPED), DBG_TAG, "A2DP source stop");
-        s_source = false;
+        s_source = PROFILE_OFF;
     }
     return ESP_OK;
 }

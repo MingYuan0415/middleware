@@ -56,7 +56,10 @@ static void _begin(void)
     s_media_changed = 0;
     bt_headset_audio_configure(44100, 2);
     assert(bt_headset_output.start(&s_config) == ESP_OK);
-    assert(bt_headset_audio_requested());
+    static uint32_t previous;
+    const uint32_t request = bt_headset_audio_request_id();
+    assert(request && request != previous);
+    previous = request;
     assert(!bt_headset_output.buffered());
     assert(s_media_changed == 1);
     bt_headset_output.set_gain(100, false);
@@ -66,7 +69,7 @@ static void _end(void)
 {
     const unsigned changed = s_media_changed;
     bt_headset_output.stop();
-    assert(!bt_headset_audio_requested());
+    assert(!bt_headset_audio_request_id());
     assert(!bt_headset_output.buffered());
     assert(s_media_changed == changed + 1);
     s_media_changed = 0;
@@ -77,7 +80,7 @@ static void test_rate_converter_failure(void)
     s_media_changed = 0;
     bt_headset_audio_configure(48000, 2);
     assert(bt_headset_output.start(&s_config) == ESP_ERR_NOT_SUPPORTED);
-    assert(!bt_headset_audio_requested());
+    assert(!bt_headset_audio_request_id());
     assert(!bt_headset_output.buffered());
     assert(s_media_changed == 0);
     _end();

@@ -35,7 +35,8 @@ static uint32_t s_rate;
 static uint8_t s_channels;
 static atomic_bool s_flush;
 static atomic_uchar s_gain;
-static atomic_bool s_requested;
+static atomic_uint s_request_id;
+static uint32_t s_next_request;
 
 void bt_headset_audio_configure(uint32_t rate, uint8_t channels)
 {
@@ -95,7 +96,11 @@ static esp_err_t _start_locked(const audio_service_config_t *config)
         return ESP_ERR_NO_MEM;
     }
     atomic_store(&s_flush, false);
-    atomic_store(&s_requested, true);
+    if (++s_next_request == 0)
+    {
+        ++s_next_request;
+    }
+    atomic_store(&s_request_id, s_next_request);
     LOG_I("music PCM %lu/%u/%u -> %lu/16/%u", (unsigned long)config->sample_rate_hz,
           config->bits_per_sample, config->channels, (unsigned long)rate, s_audio.channels);
     return ESP_OK;
@@ -115,7 +120,7 @@ static esp_err_t _start(const audio_service_config_t *config)
 
 static void _stop(void)
 {
-    atomic_store(&s_requested, false);
+    atomic_store(&s_request_id, 0);
     bt_headset_media_changed();
     xSemaphoreTake(s_lock, portMAX_DELAY);
     if (s_audio.converter)
@@ -222,9 +227,9 @@ static void _set_gain(uint8_t percent, bool muted)
     bt_headset_media_changed();
 }
 
-bool bt_headset_audio_requested(void)
+uint32_t bt_headset_audio_request_id(void)
 {
-    return atomic_load(&s_requested);
+    return atomic_load(&s_request_id);
 }
 
 int32_t bt_headset_audio_read(uint8_t *data, int32_t length)
@@ -243,10 +248,10 @@ int32_t bt_headset_audio_read(uint8_t *data, int32_t length)
         return 0;
     }
     size_t copied = 0;
-    if (atomic_load(&s_requested) && xSemaphoreTake(s_lock, 0) == pdTRUE)
+    if (atomic_load(&s_request_id) && xSemaphoreTake(s_lock, 0) == pdTRUE)
     {
         _flush_locked();
-        if (atomic_load(&s_requested) && s_audio.used)
+        if (atomic_load(&s_request_id) && s_audio.used)
         {
             copied = s_audio.used < (size_t)length ? s_audio.used : (size_t)length;
             size_t first = PCM_RING_BYTES - s_audio.head;

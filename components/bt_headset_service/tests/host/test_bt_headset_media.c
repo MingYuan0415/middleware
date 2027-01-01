@@ -92,7 +92,7 @@ static void _test_suspend_orders(void)
         assert(!bt_headset_media_poll(&media, true, now + 20));
         if (order == 0)
         {
-            assert(!bt_headset_media_state(&media, false, now + 30));
+            assert(!bt_headset_media_state(&media, false, 1));
             bt_headset_media_ack(&media, ESP_A2D_MEDIA_CTRL_SUSPEND,
                                  ESP_A2D_MEDIA_CTRL_ACK_SUCCESS, true, now + 30);
         }
@@ -100,7 +100,7 @@ static void _test_suspend_orders(void)
         {
             bt_headset_media_ack(&media, ESP_A2D_MEDIA_CTRL_SUSPEND,
                                  ESP_A2D_MEDIA_CTRL_ACK_SUCCESS, true, now + 30);
-            assert(!bt_headset_media_state(&media, false, now + 30));
+            assert(!bt_headset_media_state(&media, false, 1));
         }
         assert(!bt_headset_media_poll(&media, true, now + 40));
         assert(s_calls > 1);
@@ -112,14 +112,25 @@ static void _test_remote_suspend_latch(void)
     bt_headset_media_t media = {0};
     _to_streaming(&media, 1000);
 
-    assert(bt_headset_media_state(&media, false, 1100));
-    assert(!bt_headset_media_state(&media, false, 1100));
+    assert(bt_headset_media_state(&media, false, 1));
+    assert(!bt_headset_media_state(&media, false, 1));
     const unsigned count = s_calls;
-    assert(!bt_headset_media_poll(&media, true, 1200));
+    assert(!bt_headset_media_poll(&media, 1, 1200));
+    assert(!bt_headset_media_poll(&media, 1, 61100));
     assert(s_calls == count);
-    (void)bt_headset_media_poll(&media, false, 1300);
-    assert(!bt_headset_media_poll(&media, true, 1400));
-    assert(s_calls > count);
+    assert(!bt_headset_media_poll(&media, 2, 61200));
+    assert(s_calls == count + 1 && s_last == ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
+
+    media = (bt_headset_media_t)
+    {
+        0
+    };
+    _to_streaming(&media, 62000);
+    assert(bt_headset_media_state(&media, false, 2));
+    assert(!bt_headset_media_poll(&media, 0, 62100));
+    assert(!media.paused_request && !s_calls);
+    assert(!bt_headset_media_poll(&media, 3, 62200));
+    assert(s_calls == 1 && s_last == ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY);
 }
 
 int main(void)

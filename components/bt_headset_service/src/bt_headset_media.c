@@ -18,8 +18,13 @@ static void _command(bt_headset_media_t *media, esp_a2d_media_ctrl_t command, ui
     }
 }
 
-bool bt_headset_media_poll(bt_headset_media_t *media, bool requested, uint32_t now)
+bool bt_headset_media_poll(bt_headset_media_t *media, uint32_t request, uint32_t now)
 {
+    if (request != media->paused_request)
+    {
+        media->paused_request = 0;
+    }
+    const bool requested = request && !media->paused_request;
     if (!media->pending && requested == media->streaming)
     {
         media->failures = 0;
@@ -50,7 +55,7 @@ bool bt_headset_media_poll(bt_headset_media_t *media, bool requested, uint32_t n
 }
 
 void bt_headset_media_ack(bt_headset_media_t *media, esp_a2d_media_ctrl_t command,
-                          esp_a2d_media_ctrl_ack_t status, bool requested, uint32_t now)
+                          esp_a2d_media_ctrl_ack_t status, uint32_t request, uint32_t now)
 {
     if (command != media->pending || command == ESP_A2D_MEDIA_CTRL_NONE)
     {
@@ -65,7 +70,7 @@ void bt_headset_media_ack(bt_headset_media_t *media, esp_a2d_media_ctrl_t comman
     }
     else if (command == ESP_A2D_MEDIA_CTRL_CHECK_SRC_RDY)
     {
-        if (requested && !media->streaming)
+        if (request && request != media->paused_request && !media->streaming)
         {
             _command(media, ESP_A2D_MEDIA_CTRL_START, now);
         }
@@ -77,7 +82,7 @@ void bt_headset_media_ack(bt_headset_media_t *media, esp_a2d_media_ctrl_t comman
     }
 }
 
-bool bt_headset_media_state(bt_headset_media_t *media, bool streaming, uint32_t now)
+bool bt_headset_media_state(bt_headset_media_t *media, bool streaming, uint32_t request)
 {
     /* A local suspend can complete after the user already requested resume.
      * Its state and ACK arrive on different SDK tasks, in either order. */
@@ -85,8 +90,11 @@ bool bt_headset_media_state(bt_headset_media_t *media, bool streaming, uint32_t 
     media->streaming = streaming;
     if (remote)
     {
-        /* Give the player worker time to consume the asynchronous pause. */
-        media->deadline = now + MEDIA_ACK_MS;
+        /* Keep the old lease paused even if the player queue is blocked.
+         * A rapid release and reacquire can occur between worker polls. */
+        media->paused_request = request;
+        media->pending = ESP_A2D_MEDIA_CTRL_NONE;
+        media->deadline = 0;
     }
     return remote;
 }
