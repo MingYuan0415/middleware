@@ -22,16 +22,9 @@
     #define STREAM_EXTERNAL_STACK 0
 #endif
 
-#if CONFIG_BT_BLE_L2CAP_COC_ENABLED
-    /* Bluedroid returns the entire window with one recv_ready call. */
-    #define STREAM_RX_LOW_WATER 0U
-    #define STREAM_RX_BATCH BLE_STREAM_RX_SLOTS
-    #define STREAM_RX_EMPTY_BATCH BLE_STREAM_RX_SLOTS
-#else
-    #define STREAM_RX_LOW_WATER (BLE_STREAM_RX_SLOTS / 2U)
-    #define STREAM_RX_BATCH (BLE_STREAM_RX_SLOTS / 4U)
-    #define STREAM_RX_EMPTY_BATCH 1U
-#endif
+#define STREAM_RX_LOW_WATER (BLE_STREAM_RX_SLOTS / 2U)
+#define STREAM_RX_BATCH ((BLE_STREAM_RX_SLOTS + 3U) / 4U)
+#define STREAM_RX_EMPTY_BATCH 1U
 #define STREAM_HANDSHAKE_MS 20000U
 #define STREAM_PEER_CLOSE_MS 750U
 #define STREAM_CONSUMED_STEP 65536U
@@ -153,14 +146,11 @@ static device_stream_t *s_channels[BLE_STREAM_CHANNELS];
 static unsigned s_channel_count;
 static unsigned s_first_channel;
 static uint16_t s_last_stream_id;
-static uint32_t s_deferred_generation;
-static TickType_t s_open_delay;
 static uint8_t s_claimed_purposes;
 static bool s_network_worker;
 static bool s_online;
 static bool s_stopping;
 static bool s_io_running;
-static atomic_bool s_timer_wake;
 static device_stream_file_handler_t s_handler;
 static void *s_context;
 static const device_stream_network_t *s_network;
@@ -170,12 +160,25 @@ static TickType_t s_notify_delay;
 static TickType_t s_notify_at;
 static atomic_bool s_dirty;
 static SemaphoreHandle_t s_lock;
-static SemaphoreHandle_t s_wake;
-static SemaphoreHandle_t s_pumped;
+#if !CONFIG_BT_BLUEDROID_ENABLED
+    static atomic_bool s_timer_wake;
+    static SemaphoreHandle_t s_wake;
+    static SemaphoreHandle_t s_pumped;
+#endif
 
 static void _stream_detach(unsigned index, stream_report_t *report);
 static void _stream_report(const stream_report_t *report);
 static void _stream_worker(void *arg);
+
+static void _stream_wake(void)
+{
+#if CONFIG_BT_BLUEDROID_ENABLED
+    /* Atomic request and binary wake only. Safe even under the provider lock. */
+    ble_stream_schedule();
+#else
+    xSemaphoreGive(s_wake);
+#endif
+}
 
 static device_stream_t *_stream_find(void *channel)
 {
@@ -328,7 +331,7 @@ static void _stream_abort(device_stream_t *stream)
         stream->progress = xTaskGetTickCount();
         _stream_signal(stream, stream->readable);
         _stream_signal(stream, stream->writable);
-        xSemaphoreGive(s_wake);
+        _stream_wake();
     }
 }
 
@@ -354,15 +357,11 @@ void ble_stream_abort(uint32_t generation)
         return;
     }
     _stream_lock();
-    if (!generation || s_deferred_generation == generation)
-    {
-        s_deferred_generation = 0;
-    }
     if (!generation || s_sub_generation == generation)
     {
         _stream_network_activity_locked(s_sub_generation, 0U);
         s_sub_generation = 0;
-        xSemaphoreGive(s_wake);
+        _stream_wake();
     }
     if (s_network)
     {
@@ -391,21 +390,22 @@ void device_stream_close(device_stream_t *stream)
 void ble_stream_host_online(bool online)
 {
     static StaticSemaphore_t lock_storage;
-    static StaticSemaphore_t wake_storage;
-    static StaticSemaphore_t pumped_storage;
     stream_report_t reports[BLE_STREAM_CHANNELS];
     unsigned count = 0U;
 
     if (s_lock == NULL)
     {
         s_lock = xSemaphoreCreateMutexStatic(&lock_storage);
+#if !CONFIG_BT_BLUEDROID_ENABLED
+        static StaticSemaphore_t wake_storage;
+        static StaticSemaphore_t pumped_storage;
         s_wake = xSemaphoreCreateBinaryStatic(&wake_storage);
         s_pumped = xSemaphoreCreateBinaryStatic(&pumped_storage);
+#endif
     }
     _stream_lock();
     if (!online)
     {
-        s_deferred_generation = 0;
         _stream_network_activity_locked(s_sub_generation, 0U);
         s_sub_generation = 0;
         atomic_store(&s_dirty, false);
@@ -478,7 +478,7 @@ void device_stream_network_changed(void)
     /* Binary wake is permanent after registration. Never acquire the Stream
      * mutex from the provider lock (abort takes them in the other order). */
     atomic_store(&s_dirty, true);
-    xSemaphoreGive(s_wake);
+    _stream_wake();
 }
 
 static bool _stream_subscribed(uint16_t handle, uint32_t generation)
@@ -496,30 +496,6 @@ void ble_stream_link_changed(uint32_t generation)
     if (s_sub_generation == generation && !s_stopping)
     {
         device_stream_network_changed();
-    }
-    _stream_unlock();
-}
-
-void ble_stream_set_open_delay(uint32_t generation, uint32_t delay_ms)
-{
-    _stream_lock();
-    if (delay_ms)
-    {
-        s_deferred_generation = generation;
-        s_open_delay = pdMS_TO_TICKS(delay_ms);
-    }
-    else if (s_deferred_generation == generation)
-    {
-        s_deferred_generation = 0;
-        for (unsigned i = 0; i < s_channel_count; ++i)
-        {
-            device_stream_t *stream = s_channels[i];
-            if (stream->generation == generation && stream->opening && stream->purpose && stream->tx_retry.step)
-            {
-                _stream_retry_clear(stream, &stream->tx_retry);
-                xSemaphoreGive(s_wake);
-            }
-        }
     }
     _stream_unlock();
 }
@@ -604,7 +580,7 @@ esp_err_t device_stream_read(device_stream_t *stream, void *buffer, size_t capac
                 --stream->count;
                 if (BLE_STREAM_RX_SLOTS - stream->count == stream->refill_at)
                 {
-                    xSemaphoreGive(s_wake);
+                    _stream_wake();
                 }
             }
             _stream_unlock();
@@ -623,7 +599,11 @@ static size_t _stream_queue(device_stream_t *stream, const uint8_t *bytes, size_
     const size_t n = size < stream->tx_limit ? size : stream->tx_limit;
     memcpy(stream->tx, bytes, n);
     stream->tx_size = n;
-    xSemaphoreGive(s_wake);
+    /* Whichever of the producer and TX_UNSTALLED arrives second owns the wake. */
+    if (!stream->stalled)
+    {
+        _stream_wake();
+    }
     return n;
 }
 
@@ -778,13 +758,6 @@ static size_t _stream_open(device_stream_t *stream, const uint8_t *bytes, size_t
         uint8_t response[20] = {_stream_admit(stream), 1};
         if (!response[0])
         {
-            /* Only an accepted OPEN lets the peer start a transfer. Reuse
-             * the I/O deadline so an unchanged link proceeds without polling. */
-            if (stream->generation == s_deferred_generation)
-            {
-                _stream_retry_arm(&stream->tx_retry, BLE_STREAM_BUSY);
-                stream->tx_retry.delay = s_open_delay;
-            }
             memcpy(response + 2, stream->binding, sizeof(stream->binding));
             response[18] = (uint8_t)stream->stream_id;
             response[19] = (uint8_t)(stream->stream_id >> 8);
@@ -959,6 +932,13 @@ static TickType_t _stream_next_wait(void)
     return wait;
 }
 
+#if CONFIG_BT_BLUEDROID_ENABLED
+static bool _stream_start_io(void)
+{
+    /* bt_link is already running when the controller accepts connections. */
+    return true;
+}
+#else
 /* Keep blocking NPL queue submission off the host and outside the stream
  * lock. Only one event can be outstanding, including during host shutdown. */
 static void _stream_io(void *arg)
@@ -991,13 +971,20 @@ static bool _stream_start_io(void)
     }
     return s_io_running;
 }
+#endif
 
-void ble_stream_network_subscribe(uint16_t handle, uint32_t generation, bool notify)
+esp_err_t ble_stream_network_subscribe(uint16_t handle, uint32_t generation, bool notify)
 {
+    esp_err_t result = ESP_ERR_INVALID_STATE;
     _stream_lock();
     if (s_network && s_online && !s_stopping && generation)
     {
-        if (notify && _stream_start_io())
+        result = ESP_OK;
+        if (notify && !_stream_start_io())
+        {
+            result = ESP_ERR_NO_MEM;
+        }
+        else if (notify)
         {
             s_sub_handle = handle;
             s_sub_generation = generation;
@@ -1009,7 +996,20 @@ void ble_stream_network_subscribe(uint16_t handle, uint32_t generation, bool not
             s_sub_generation = 0;
             s_network->lost(generation);
         }
-        xSemaphoreGive(s_wake);
+        _stream_wake();
+    }
+    _stream_unlock();
+    return result;
+}
+
+void ble_stream_network_retry(uint16_t handle, uint32_t generation, uint32_t delay_ms)
+{
+    _stream_lock();
+    if (_stream_subscribed(handle, generation))
+    {
+        s_notify_at = xTaskGetTickCount();
+        s_notify_delay = pdMS_TO_TICKS(delay_ms);
+        _stream_wake();
     }
     _stream_unlock();
 }
@@ -1032,7 +1032,7 @@ esp_err_t ble_stream_stop(void)
     {
         _stream_abort(s_channels[i]);
     }
-    xSemaphoreGive(s_wake);
+    _stream_wake();
     const TickType_t start = xTaskGetTickCount();
     while (s_io_running || s_network_worker)
     {
@@ -1113,7 +1113,7 @@ void ble_stream_connected(void *channel)
         {
             /* Restart the opening deadline even when a quiet subscription
              * was waiting indefinitely for new activity. */
-            xSemaphoreGive(s_wake);
+            _stream_wake();
         }
     }
     _stream_unlock();
@@ -1149,7 +1149,7 @@ static void _stream_detach(unsigned index, stream_report_t *report)
     s_channels[s_channel_count] = NULL;
     s_first_channel = 0;
     stream->channel = NULL;
-    xSemaphoreGive(s_wake);
+    _stream_wake();
     if (!stream->worker)
     {
         _stream_free(stream);
@@ -1269,7 +1269,7 @@ void ble_stream_received(void *channel, const uint8_t *bytes, size_t size)
             _stream_refill(stream);
             if (!armed && stream->rx_retry.step)
             {
-                xSemaphoreGive(s_wake);
+                _stream_wake();
             }
         }
     }
@@ -1304,7 +1304,7 @@ esp_err_t ble_stream_consumed(uint16_t handle, uint32_t generation, uint16_t str
     if (stream->window_blocked)
     {
         _stream_end_block(stream);
-        xSemaphoreGive(s_wake);
+        _stream_wake();
     }
 
 exit:
@@ -1325,10 +1325,14 @@ void ble_stream_unstalled(void *channel, int status)
         }
         else if (_stream_live(stream))
         {
+            const bool opening = stream->opening;
             stream->opening = false;
             stream->progress = xTaskGetTickCount();
             _stream_signal(stream, stream->writable);
-            xSemaphoreGive(s_wake);
+            if (opening || stream->tx_size)
+            {
+                _stream_wake();
+            }
         }
     }
     _stream_unlock();
@@ -1411,10 +1415,8 @@ static void _stream_align_memory_retries(void)
 }
 #endif
 
-void ble_stream_pump(void)
+static void _stream_pump_locked(bool timer)
 {
-    _stream_lock();
-    const bool timer = atomic_load(&s_timer_wake);
     /* One SDU per channel per pass. If MSYS has room for only one, the
      * other channel gets first use of the next available submission. */
     const unsigned first = s_first_channel;
@@ -1477,9 +1479,9 @@ void ble_stream_pump(void)
     const bool notify = generation && (atomic_exchange(&s_dirty, false) ||
                                        (s_notify_delay != portMAX_DELAY &&
                                         xTaskGetTickCount() - s_notify_at >= s_notify_delay));
-    _stream_unlock();
     if (notify)
     {
+        _stream_unlock();
         const uint32_t delay = ble_stream_network_notify(handle, generation);
         _stream_lock();
         if (_stream_subscribed(handle, generation))
@@ -1487,7 +1489,32 @@ void ble_stream_pump(void)
             s_notify_at = xTaskGetTickCount();
             s_notify_delay = delay == UINT32_MAX ? portMAX_DELAY : pdMS_TO_TICKS(delay);
         }
-        _stream_unlock();
     }
+}
+
+#if CONFIG_BT_BLUEDROID_ENABLED
+uint32_t ble_stream_poll(bool scheduled)
+{
+    _stream_lock();
+    TickType_t wait = portMAX_DELAY;
+    if (!s_stopping && (s_channel_count || s_sub_generation))
+    {
+        wait = scheduled ? 0 : _stream_next_wait();
+        if (!wait)
+        {
+            _stream_pump_locked(!scheduled);
+            wait = _stream_next_wait();
+        }
+    }
+    _stream_unlock();
+    return wait == portMAX_DELAY ? UINT32_MAX : wait * portTICK_PERIOD_MS;
+}
+#else
+void ble_stream_pump(void)
+{
+    _stream_lock();
+    _stream_pump_locked(atomic_load(&s_timer_wake));
+    _stream_unlock();
     xSemaphoreGive(s_pumped);
 }
+#endif

@@ -19,12 +19,6 @@ typedef struct subscription
     uint8_t mode;
 } subscription_t;
 
-typedef struct attribute
-{
-    esp_gatts_attr_db_t db[1 + 3 * BLE_GATT_REGISTRY_MAX_CHARACTERISTICS];
-    uint8_t properties[BLE_GATT_REGISTRY_MAX_CHARACTERISTICS];
-} attribute_table_t;
-
 static esp_gatt_if_t s_interface;
 static uint8_t s_service_index;
 static uint8_t s_subscription_count;
@@ -70,35 +64,37 @@ static esp_gatts_attr_db_t _declaration(uint16_t *uuid, const uint8_t *value, ui
     };
 }
 
-/* Register one service at a time. Bluedroid deep-copies the table at submission. */
+/* BTC copies the descriptors, then dereferences their values asynchronously.
+ * START completes one service before the next reuses the property bytes. */
 static void _register_next(void)
 {
+    static uint8_t properties[BLE_GATT_REGISTRY_MAX_CHARACTERISTICS];
     const ble_gatt_registry_service_t *service;
     esp_err_t result = ble_gatt_registry_get_service(s_service_index, &service);
     if (result == ESP_ERR_NOT_FOUND)
     {
         ble_link_gatt_update_handles();
-        ble_bd_gatt_ready(ESP_OK);
+        ble_bd_profile_ready(ESP_OK);
         return;
     }
     if (result != ESP_OK)
     {
-        ble_bd_gatt_ready(result);
+        ble_bd_profile_ready(result);
         return;
     }
-    attribute_table_t *table = calloc(1, sizeof(*table));
+    esp_gatts_attr_db_t *table = calloc(1 + 3 * service->characteristic_count, sizeof(*table));
     if (!table)
     {
-        ble_bd_gatt_ready(ESP_ERR_NO_MEM);
+        ble_bd_profile_ready(ESP_ERR_NO_MEM);
         return;
     }
     uint8_t count = 0;
-    table->db[count++] = _declaration(&s_service_uuid, service->uuid, ESP_UUID_LEN_128);
+    table[count++] = _declaration(&s_service_uuid, service->uuid, ESP_UUID_LEN_128);
     for (size_t i = 0; i < service->characteristic_count; ++i)
     {
         const ble_gatt_registry_characteristic_t *chr = &service->characteristics[i];
-        table->properties[i] = _properties(chr->properties);
-        table->db[count++] = _declaration(&s_declaration_uuid, &table->properties[i], 1);
+        properties[i] = _properties(chr->properties);
+        table[count++] = _declaration(&s_declaration_uuid, &properties[i], 1);
         uint16_t permissions = 0;
         if (chr->properties & BLE_GATT_REGISTRY_PROP_READ)
         {
@@ -110,7 +106,7 @@ static void _register_next(void)
             permissions |= ble_gatt_registry_admission_requires_encryption(chr->write_admission) ?
                            ESP_GATT_PERM_WRITE_ENC_MITM : ESP_GATT_PERM_WRITE;
         }
-        table->db[count++] = (esp_gatts_attr_db_t)
+        table[count++] = (esp_gatts_attr_db_t)
         {
             .attr_control = {ESP_GATT_RSP_BY_APP},
             .att_desc = {ESP_UUID_LEN_128, (uint8_t *)chr->uuid, permissions,
@@ -119,7 +115,7 @@ static void _register_next(void)
         };
         if (chr->properties & (BLE_GATT_REGISTRY_PROP_INDICATE | BLE_GATT_REGISTRY_PROP_NOTIFY))
         {
-            table->db[count++] = (esp_gatts_attr_db_t)
+            table[count++] = (esp_gatts_attr_db_t)
             {
                 .attr_control = {ESP_GATT_RSP_BY_APP},
                 .att_desc = {ESP_UUID_LEN_16, (uint8_t *)&s_cccd_uuid,
@@ -128,11 +124,11 @@ static void _register_next(void)
             };
         }
     }
-    result = esp_ble_gatts_create_attr_tab(table->db, s_interface, count, s_service_index);
+    result = esp_ble_gatts_create_attr_tab(table, s_interface, count, s_service_index);
     free(table);
     if (result != ESP_OK)
     {
-        ble_bd_gatt_ready(result);
+        ble_bd_profile_ready(result);
     }
 }
 
@@ -176,8 +172,34 @@ static esp_err_t _created(const struct gatts_add_attr_tab_evt_param *tab)
     return esp_ble_gatts_start_service(tab->handles[0]);
 }
 
-static void _subscribe(uint16_t conn, uint32_t generation, const subscription_t *sub, bool enabled)
+/* Hold the link lock through activation and persistence so the CoC worker
+ * cannot publish a snapshot before the CCCD write commits. */
+static esp_err_t _gatt_subscribe(uint16_t conn, uint32_t generation, uint8_t index, bool enabled)
 {
+    const subscription_t *sub = &s_subscriptions[index];
+    const bool network = sub->value != ble_link_gatt_server_tx_handle();
+    if (network && enabled)
+    {
+        const esp_err_t result = ble_stream_subscription(conn, sub->value, generation, true);
+        if (result != ESP_OK)
+        {
+            return result;
+        }
+    }
+    const uint32_t flags = ble_bd_store_subscriptions();
+    const uint32_t bit = 1U << index;
+    if (ble_bd_store_subscribe(enabled ? flags | bit : flags & ~bit) != ESP_OK)
+    {
+        if (network && enabled)
+        {
+            ble_stream_subscription(conn, sub->value, generation, false);
+        }
+        return ESP_FAIL;
+    }
+    if (network && !enabled)
+    {
+        ble_stream_subscription(conn, sub->value, generation, false);
+    }
     const ble_gap_manager_event_t event =
     {
         .type = BLE_GAP_MANAGER_EVENT_SUBSCRIBE,
@@ -189,30 +211,23 @@ static void _subscribe(uint16_t conn, uint32_t generation, const subscription_t 
         .indicate = enabled && sub->mode == 2,
     };
     ble_gap_manager_handle_event(&event);
-    if (sub->value == ble_link_gatt_server_tx_handle())
+    if (!network)
     {
         ble_link_service_set_transport_admitted(generation, conn, enabled);
         ble_link_session_set_indications(generation, enabled);
     }
-    else
-    {
-        /* Subscription resets the last notification cached by the CoC
-         * worker. Serialize that reset with ble_stream_network_notify(). */
-        ble_bd_lock();
-        ble_stream_subscription(conn, sub->value, generation, enabled);
-        ble_bd_unlock();
-    }
     ble_link_service_wake_owner();
+    return ESP_OK;
 }
 
 void ble_bd_restore_subscriptions(uint16_t conn, uint32_t generation)
 {
-    uint32_t flags = ble_bd_store_subscriptions();
+    const uint32_t flags = ble_bd_store_subscriptions();
     for (uint8_t i = 0; i < s_subscription_count; ++i)
     {
         if (flags & (1U << i))
         {
-            _subscribe(conn, generation, &s_subscriptions[i], true);
+            _gatt_subscribe(conn, generation, i, true);
         }
     }
 }
@@ -221,11 +236,9 @@ static esp_gatt_status_t _cccd(uint16_t conn, uint32_t generation, uint8_t index
                                ble_gatt_registry_access_context_t *access)
 {
     const subscription_t *sub = &s_subscriptions[index];
-    uint32_t flags = ble_bd_store_subscriptions();
-    const uint32_t bit = 1U << index;
     if (access->op == BLE_GATT_REGISTRY_OP_READ_CHR)
     {
-        access->read_out[0] = (flags & bit) ? sub->mode : 0;
+        access->read_out[0] = ble_gap_manager_is_subscribed(conn, sub->value) ? sub->mode : 0;
         access->read_out[1] = 0;
         *access->read_len = 2;
         return ESP_GATT_OK;
@@ -239,12 +252,11 @@ static esp_gatt_status_t _cccd(uint16_t conn, uint32_t generation, uint8_t index
     {
         return ESP_GATT_CCC_CFG_ERR;
     }
-    if (ble_bd_store_subscribe(value ? flags | bit : flags & ~bit) != ESP_OK)
-    {
-        return ESP_GATT_INSUF_RESOURCE;
-    }
-    _subscribe(conn, generation, sub, value != 0);
-    return ESP_GATT_OK;
+    ble_bd_lock();
+    const esp_err_t result = ble_stream_authorized_generation(conn, true) == generation ?
+                             _gatt_subscribe(conn, generation, index, value != 0) : ESP_ERR_INVALID_STATE;
+    ble_bd_unlock();
+    return result == ESP_OK ? ESP_GATT_OK : ESP_GATT_INSUF_RESOURCE;
 }
 
 static esp_gatt_status_t _access(uint16_t conn, uint16_t handle, ble_gatt_registry_access_context_t *access)
@@ -278,6 +290,14 @@ static esp_gatt_status_t _access(uint16_t conn, uint16_t handle, ble_gatt_regist
     return result < 0 ? ESP_GATT_REQ_NOT_SUPPORTED : (esp_gatt_status_t)result;
 }
 
+static void _gatt_respond(uint16_t conn, uint32_t transaction, esp_gatt_status_t status, esp_gatt_rsp_t *response)
+{
+    if (esp_ble_gatts_send_response(s_interface, conn, transaction, status, response) != ESP_OK)
+    {
+        ble_bd_response_failed(conn);
+    }
+}
+
 static void _read(const struct gatts_read_evt_param *request)
 {
     esp_gatt_rsp_t response = {0};
@@ -291,12 +311,21 @@ static void _read(const struct gatts_read_evt_param *request)
         .offset = request->offset,
     };
     esp_gatt_status_t status = _access(request->conn_id, request->handle, &access);
-    esp_ble_gatts_send_response(s_interface, request->conn_id, request->trans_id, status,
-                                status == ESP_GATT_OK ? &response : NULL);
+    _gatt_respond(request->conn_id, request->trans_id, status, status == ESP_GATT_OK ? &response : NULL);
 }
 
 static void _write(const struct gatts_write_evt_param *request)
 {
+    if (!request->need_rsp)
+    {
+        /* Bluedroid can forward Write Commands even for request-only values. */
+        const ble_gatt_registry_characteristic_t *chr;
+        if (ble_gatt_registry_lookup_by_handle(request->handle, &chr) != ESP_OK ||
+                !(chr->properties & BLE_GATT_REGISTRY_PROP_WRITE_NO_RESPONSE))
+        {
+            return;
+        }
+    }
     ble_gatt_registry_access_context_t access =
     {
         .op = BLE_GATT_REGISTRY_OP_WRITE_CHR,
@@ -308,7 +337,7 @@ static void _write(const struct gatts_write_evt_param *request)
                                _access(request->conn_id, request->handle, &access);
     if (request->need_rsp)
     {
-        esp_ble_gatts_send_response(s_interface, request->conn_id, request->trans_id, status, NULL);
+        _gatt_respond(request->conn_id, request->trans_id, status, NULL);
     }
 }
 
@@ -345,7 +374,7 @@ static void _callback(esp_gatts_cb_event_t event, esp_gatt_if_t interface, esp_b
     case ESP_GATTS_REG_EVT:
         if (param->reg.status != ESP_GATT_OK)
         {
-            ble_bd_gatt_ready(ESP_FAIL);
+            ble_bd_profile_ready(ESP_FAIL);
             break;
         }
         s_interface = interface;
@@ -357,14 +386,14 @@ static void _callback(esp_gatts_cb_event_t event, esp_gatt_if_t interface, esp_b
         if (result != ESP_OK)
         {
             LOG_E("GATT create service=%u status=%d", s_service_index, param->add_attr_tab.status);
-            ble_bd_gatt_ready(result);
+            ble_bd_profile_ready(result);
         }
         break;
     }
     case ESP_GATTS_START_EVT:
         if (param->start.status != ESP_GATT_OK)
         {
-            ble_bd_gatt_ready(ESP_FAIL);
+            ble_bd_profile_ready(ESP_FAIL);
             break;
         }
         ++s_service_index;
@@ -386,8 +415,7 @@ static void _callback(esp_gatts_cb_event_t event, esp_gatt_if_t interface, esp_b
         _write(&param->write);
         break;
     case ESP_GATTS_EXEC_WRITE_EVT:
-        esp_ble_gatts_send_response(s_interface, param->exec_write.conn_id, param->exec_write.trans_id,
-                                    ESP_GATT_REQ_NOT_SUPPORTED, NULL);
+        _gatt_respond(param->exec_write.conn_id, param->exec_write.trans_id, ESP_GATT_REQ_NOT_SUPPORTED, NULL);
         break;
     case ESP_GATTS_CONF_EVT:
         ble_bd_confirmed(&param->conf);
@@ -428,19 +456,7 @@ uint16_t ble_stream_att_mtu(uint16_t handle)
            handle == snapshot.conn_handle ? snapshot.mtu : 0;
 }
 
-bool ble_stream_notify(uint16_t handle, uint16_t attr, const uint8_t *value, size_t length)
+esp_err_t ble_bd_service_changed(esp_bd_addr_t peer)
 {
-    return ble_bd_send(handle, attr, value, length, false) == ESP_OK;
-}
-
-void ble_stream_database_update(bool fresh, bool created)
-{
-    if (!fresh && (created || !ble_stream_database_current()))
-    {
-        esp_ble_gatts_send_service_change_indication(s_interface, NULL);
-    }
-    if (fresh || created || !ble_stream_database_current())
-    {
-        ble_stream_database_mark();
-    }
+    return esp_ble_gatts_send_service_change_indication(s_interface, peer);
 }

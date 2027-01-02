@@ -28,10 +28,15 @@ static struct
     unsigned closed;
     unsigned disconnect_calls;
     unsigned wakes;
+    unsigned configure_calls;
+    unsigned deinit_calls;
+    unsigned online_calls;
     int64_t now;
     void *channel;
     size_t limit;
     esp_err_t result;
+    esp_err_t create_error;
+    esp_err_t configure_error;
     bool fail_auto_credit;
     bool fail_disconnect;
     bool fail_accept;
@@ -83,13 +88,20 @@ esp_err_t esp_ble_l2cap_init(void)
 
 esp_err_t esp_ble_l2cap_deinit(void)
 {
+    ++s_host.deinit_calls;
     return ESP_OK;
 }
 
 esp_err_t esp_ble_l2cap_create_server(uint16_t psm, uint16_t mtu)
 {
     assert(psm == BLE_STREAM_PSM && mtu == BLE_STREAM_MTU);
-    return ESP_OK;
+    return s_host.create_error;
+}
+
+esp_err_t ble_bd_host_configure(void)
+{
+    ++s_host.configure_calls;
+    return s_host.configure_error;
 }
 
 esp_err_t esp_ble_l2cap_delete_server(uint16_t psm)
@@ -118,14 +130,14 @@ esp_err_t esp_ble_l2cap_disconnect(uint16_t cid)
     return s_host.fail_disconnect ? ESP_FAIL : ESP_OK;
 }
 
-esp_err_t esp_ble_l2cap_recv_ready(uint16_t cid)
+esp_err_t ble_bd_coc_grant(uint16_t cid, uint16_t credits)
 {
-    assert(cid == FIRST);
+    assert(cid == FIRST && credits == BLE_STREAM_RX_SLOTS / 2);
     ++s_host.grants;
     return s_host.result;
 }
 
-esp_err_t esp_ble_l2cap_send(uint16_t cid, uint8_t *data, uint16_t len)
+esp_err_t ble_bd_coc_send(uint16_t cid, const uint8_t *data, size_t len)
 {
     assert(data && len == 1);
     s_host.sent = cid;
@@ -185,6 +197,10 @@ void ble_stream_binding_release(void)
 
 void ble_stream_host_online(bool online)
 {
+    if (online)
+    {
+        ++s_host.online_calls;
+    }
     s_host.online = online;
 }
 
@@ -248,14 +264,18 @@ static void _test_receive(void *first, void *second)
     }
     assert(s_host.received == BLE_STREAM_RX_SLOTS);
     assert(ble_stream_rx_credits(first) == 0 && ble_stream_rx_credits(second) == BLE_STREAM_RX_SLOTS);
-    assert(ble_stream_grant(first, BLE_STREAM_RX_SLOTS - 1) == ESP_ERR_INVALID_STATE);
+    const unsigned half = BLE_STREAM_RX_SLOTS / 2;
+    assert(ble_stream_grant(first, BLE_STREAM_RX_SLOTS + 1) == ESP_ERR_INVALID_STATE);
+    assert(ble_stream_grant(first, 0) == ESP_ERR_INVALID_STATE);
     assert(!s_host.grants);
-    s_host.result = ESP_FAIL;
-    assert(ble_stream_grant(first, BLE_STREAM_RX_SLOTS) == ESP_ERR_NO_MEM);
+    s_host.result = ESP_ERR_NO_MEM;
+    assert(ble_stream_grant(first, half) == ESP_ERR_NO_MEM);
     assert(s_host.grants == 1 && ble_stream_rx_credits(first) == 0);
     s_host.result = ESP_OK;
-    assert(ble_stream_grant(first, BLE_STREAM_RX_SLOTS) == ESP_OK);
-    assert(s_host.grants == 2 && ble_stream_rx_credits(first) == BLE_STREAM_RX_SLOTS);
+    assert(ble_stream_grant(first, half) == ESP_OK && ble_stream_rx_credits(first) == half);
+    assert(ble_stream_grant(first, half + 1) == ESP_ERR_INVALID_STATE);
+    assert(ble_stream_grant(first, half) == ESP_OK);
+    assert(s_host.grants == 3 && ble_stream_rx_credits(first) == BLE_STREAM_RX_SLOTS);
     ble_bd_stream_detach();
     assert(s_host.closed == 3);
     s_host.cb(ESP_BLE_L2CAP_COC_DATA_RECEIVED_EVT, &param);
@@ -414,8 +434,42 @@ static void test_normal_close(void)
     assert(s_host.closed == closed + 2 && _poll(deadline + 1) == UINT64_MAX);
 }
 
+static void _test_start_failure(void)
+{
+    const unsigned deinit = s_host.deinit_calls;
+    const unsigned configure = s_host.configure_calls;
+    esp_ble_l2cap_cb_param_t param =
+    {
+        .coc_accept = { .conn_id = 1, .chan_handle = FIRST, .l2cap_id = 2, .psm = BLE_STREAM_PSM }
+    };
+
+    s_host.create_error = ESP_FAIL;
+    assert(ble_stream_start() == ESP_FAIL);
+    assert(s_host.configure_calls == configure && s_host.deinit_calls == deinit + 1);
+    assert(!s_host.online && s_host.online_calls == 0 && s_host.cb);
+    s_host.accepted = true;
+    s_host.cb(ESP_BLE_L2CAP_COC_ACCEPT_EVT, &param);
+    assert(s_host.accepted);
+
+    const esp_err_t errors[] = { ESP_ERR_NOT_FOUND, ESP_ERR_TIMEOUT };
+    for (unsigned i = 0; i < sizeof(errors) / sizeof(errors[0]); ++i)
+    {
+        s_host.create_error = ESP_OK;
+        s_host.configure_error = errors[i];
+        assert(ble_stream_start() == errors[i]);
+        assert(s_host.configure_calls == configure + i + 1);
+        assert(s_host.deinit_calls == deinit + i + 2);
+        assert(!s_host.online && s_host.online_calls == 0 && s_host.cb);
+        s_host.accepted = true;
+        s_host.cb(ESP_BLE_L2CAP_COC_ACCEPT_EVT, &param);
+        assert(s_host.accepted);
+    }
+    s_host.configure_error = ESP_OK;
+}
+
 int main(void)
 {
+    _test_start_failure();
     assert(ble_stream_start() == ESP_OK && s_host.online && s_host.cb);
     _test_admission();
     _accept(FIRST, BLE_STREAM_PSM, true);

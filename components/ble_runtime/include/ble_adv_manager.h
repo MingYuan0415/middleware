@@ -40,7 +40,7 @@ typedef enum
     BLE_ADV_MANAGER_PAUSE_REASON_WINDOW_TRANSITION = 1U << 0,
     /** Factory-reset startup visibility gate owned by Device Link. */
     BLE_ADV_MANAGER_PAUSE_REASON_STARTUP_GATE = 1U << 1,
-    /** Retained peer/provisional cleanup owned by the NimBLE port. */
+    /** Retained peer/provisional cleanup owned by the host port. */
     BLE_ADV_MANAGER_PAUSE_REASON_PEER_CLEANUP = 1U << 2,
     /** Durable revoke journal owned by Device Link until observed cleared. */
     BLE_ADV_MANAGER_PAUSE_REASON_REVOKE = 1U << 3,
@@ -166,6 +166,9 @@ esp_err_t ble_adv_manager_handle_event(const ble_port_event_t *event);
  */
 esp_err_t ble_adv_manager_set_pause_reason(
     ble_adv_manager_pause_reason_t reason, bool active);
+
+/** @brief Release peer cleanup and apply a still eligible reconnect before restarting. */
+esp_err_t ble_adv_manager_resume_after_cleanup(bool fast_reconnect);
 
 /**
  * @brief Report whether one pause reason is currently active.

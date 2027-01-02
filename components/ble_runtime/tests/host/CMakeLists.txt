@@ -93,6 +93,8 @@ foreach(test_target IN ITEMS
              test_ble_nimble_store_reset
              test_ble_bluedroid_store
              test_ble_bluedroid_adv
+             test_ble_bluedroid_port
+             test_ble_bluedroid_host
              test_ble_bluedroid_stream
              test_ble_revoke_journal
              test_ble_nimble_tx_tracker
@@ -131,7 +133,7 @@ foreach(test_target IN ITEMS
                 CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=1 CONFIG_SPIRAM_XIP_FROM_PSRAM=1)
             if(test_target STREQUAL test_device_stream_window)
                 target_compile_definitions(${test_target} PRIVATE
-                    CONFIG_BT_BLE_L2CAP_COC_ENABLED=1 CONFIG_BT_BLE_L2CAP_COC_INIT_CREDITS=12)
+                    CONFIG_BT_BLE_L2CAP_COC_ENABLED=1 CONFIG_BT_BLE_L2CAP_COC_INIT_CREDITS=24)
             endif()
         else()
             target_compile_definitions(${test_target} PRIVATE CONFIG_BT_NIMBLE_L2CAP_COC_MAX_NUM=1)
@@ -179,6 +181,30 @@ foreach(test_target IN ITEMS
         target_include_directories(${test_target} PRIVATE "fakes/bluedroid" "${ESP_ERR}" "fakes/stream")
         target_compile_definitions(${test_target} PRIVATE CONFIG_BT_SMP_MAX_BONDS=7)
         target_link_libraries(${test_target} PRIVATE crypto)
+    elseif(test_target STREQUAL test_ble_bluedroid_port)
+        add_executable(${test_target}
+            ${test_target}.c
+            $<TARGET_OBJECTS:ble_runtime_common>
+            "${COMPONENT}/src/ble_bluedroid_port.c"
+            "${COMPONENT}/src/ble_bluedroid_gatt.c"
+            "${COMPONENT}/src/ble_bluedroid_adv.c"
+            "${COMPONENT}/src/device_stream.c"
+            "${COMPONENT}/src/ble_stream_gatt.c"
+            "${COMPONENT}/src/ble_stream_binding.c"
+            "${COMPONENT}/src/ble_revoke_journal.c"
+            "${HOST_CONNECTIVITY}/host_dynamic_semaphore.c"
+            fakes/esp_random.c fakes/nv_storage.c)
+        target_include_directories(${test_target} PRIVATE
+            fakes/bluedroid fakes/stream fakes/nimble_host
+            "${PROJECT_ROOT}/layers/middleware/components/bt_headset_service/include"
+            "${PROJECT_ROOT}/layers/middleware/components/event_bus/include")
+        target_compile_definitions(${test_target} PRIVATE
+            CONFIG_BT_BLUEDROID_ENABLED=1 CONFIG_BT_BLUEDROID_PINNED_TO_CORE=0
+            CONFIG_BT_BLE_L2CAP_COC_ENABLED=1 CONFIG_BT_BLE_L2CAP_COC_INIT_CREDITS=24
+            CONFIG_BT_BLE_L2CAP_COC_MAX_CHAN=2 CONFIG_BLE_RUNTIME_TX_QUEUE_DEPTH=8
+            CONFIG_BLE_RUNTIME_ADV_FAST_INTERVAL_MS=100
+            CONFIG_BLE_RUNTIME_ADV_SLOW_INTERVAL_MS=700
+            CONFIG_BLE_RUNTIME_ADV_FAST_WINDOW_MS=30000)
     elseif(test_target STREQUAL test_ble_bluedroid_adv)
         add_executable(${test_target}
             ${test_target}.c
@@ -189,10 +215,11 @@ foreach(test_target IN ITEMS
             CONFIG_BLE_RUNTIME_ADV_FAST_INTERVAL_MS=100
             CONFIG_BLE_RUNTIME_ADV_SLOW_INTERVAL_MS=700
             CONFIG_BLE_RUNTIME_ADV_FAST_WINDOW_MS=30000)
-    elseif(test_target STREQUAL test_ble_bluedroid_stream)
+    elseif(test_target STREQUAL test_ble_bluedroid_stream OR test_target STREQUAL test_ble_bluedroid_host)
+        string(REGEX REPLACE "^test_" "" adapter "${test_target}")
         add_executable(${test_target}
             ${test_target}.c
-            "${COMPONENT}/src/ble_bluedroid_stream.c")
+            "${COMPONENT}/src/${adapter}.c")
         target_include_directories(${test_target} PRIVATE "fakes/bluedroid")
         target_compile_definitions(${test_target} PRIVATE
             CONFIG_BT_BLE_L2CAP_COC_ENABLED=1 CONFIG_BT_BLE_L2CAP_COC_INIT_CREDITS=24
@@ -293,6 +320,8 @@ set(BLE_RUNTIME_TESTS
     ble_nimble_store_reset
     ble_bluedroid_store
     ble_bluedroid_adv
+    ble_bluedroid_port
+    ble_bluedroid_host
     ble_bluedroid_stream
     ble_revoke_journal
     ble_nimble_tx_tracker
@@ -316,7 +345,7 @@ foreach(test_name IN LISTS BLE_RUNTIME_TESTS)
     add_test(NAME ${test_name} COMMAND ${test_runner} $<TARGET_FILE:test_${test_name}>)
     set_tests_properties(${test_name} PROPERTIES TIMEOUT 10)
 endforeach()
-add_test(NAME ble_wifi_cold_enable COMMAND test_ble_wifi_recovery disabled)
+add_test(NAME ble_wifi_cold_enable COMMAND ${test_runner} $<TARGET_FILE:test_ble_wifi_recovery> disabled)
 set_tests_properties(ble_wifi_recovery ble_wifi_cold_enable PROPERTIES TIMEOUT 20)
 
 add_test(NAME ble_runtime_idf_assumptions COMMAND

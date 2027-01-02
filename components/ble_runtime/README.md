@@ -37,8 +37,10 @@ drains all retained obligations, then crosses a second barrier before exit.
 On ESP32-S31 the `bt_link` worker handles advertising commands, the CoC pump,
 indication timeouts, connection recovery and pending peer cleanup. It waits
 for bond removal outside the link lock so BTC can deliver completion.
-The port owns CoC closure even when the stream I/O task fails to start.
-It retries failed posts at 50 ms intervals for up to three attempts. After a
+Bluedroid tracks even a rejected ACL through disconnection. To catch a
+missing callback, it checks the local link table every 30 s and every second
+while closing. Only `ESP_ERR_NOT_FOUND` ends the session on this path.
+The port retries failed CoC close posts at 50 ms intervals for up to three attempts. After a
 successful post it waits for disconnection for 12 s on accepted channels and
 2 s on rejected channels. Timeout or retry exhaustion retires the current ACL.
 
@@ -104,11 +106,13 @@ CCCD state, size, and the single outstanding indication before dispatching
 application work. The owner repeats the current connection and `server_tx`
 CCCD check immediately before queued work executes, so disabling indications
 cannot start a Wi-Fi operation whose result has no return path. ATT security
-errors remain visible to the client so it can initiate pairing.
+errors remain visible to the client so it can initiate pairing. On Bluedroid,
+subscription and persistence failures also reach ATT.
 
 The TX scheduler permits one indication in flight. A two-second absolute
 deadline retires the exact operation on timeout. Bluedroid closes the ACL
-before the attribute handle can be reused. NimBLE retains a raw-callback
+before the attribute handle can be reused. Congested indications keep the
+original two-second ACK deadline, and `BUSY` fails. NimBLE retains a raw-callback
 tombstone until a late completion or ACL teardown consumes it. This
 prevents a completion without an application token from confirming a newer
 indication that reused the same handle tuple. Until the tuple is released,
@@ -147,9 +151,8 @@ request leaves both purposes available. A conflicting request receives BUSY
 until the earlier channel detaches and its worker finishes. A worker allocation
 failure also returns BUSY. Each channel has a 20-second handshake deadline
 including response transmission and a 60-second data inactivity timeout.
-On Mosaico a connection interval over 30 ms defers a successful OPEN reply
-until the phone switches to 30 ms or less, with a four-second fallback
-inside the handshake deadline. Refusals are sent immediately.
+A successful OPEN reply is sent as soon as it is ready, regardless of the
+link interval. Refusals are sent immediately.
 Closing one channel leaves its sibling running. ACL loss interrupts both.
 
 The runtime stores a random 16-byte ID per committed bond in
@@ -162,6 +165,9 @@ On the NimBLE port, the database revision in `ble.stream.db` tracks the addition
 of Network Control. On upgrade the runtime copies a stored Service Changed
 subscription to its new handle, requests rediscovery and retains the existing
 Stream binding. Local revoke clears the revision with the binding.
+On Bluedroid, the runtime updates `ble.stream.db` for an existing bond after
+the peer confirms Service Changed. A missing confirmation or failed save
+leaves the revision pending for the next authentication and preserves the binding.
 
 The two-byte OPEN request selects version and purpose. The 20-byte response
 contains status, version, the 16-byte binding ID and a little-endian 16-bit
@@ -194,7 +200,8 @@ before host startup. Info advertises capability 4 while registered. Network
 Control accepts authenticated reads, write requests and notifications. Reads
 and notifications carry the same 27-byte snapshot. A notification requires
 ATT MTU 30 or higher. The host coalesces dirty snapshots and repeats a
-pending request every 750 ms. A failed send retries after 100 ms. A restored
+pending request every 750 ms. A failed send retries after 100 ms. Bluedroid
+also retries if the host omits the send completion for 1 s. A restored
 subscription waits for authorization and sufficient MTU via link events.
 Subscription, authorized ACL generation and sharing must hold at CoC
 admission and NETWORK OPEN. The worker lends the stream to the provider
@@ -229,12 +236,14 @@ OPEN starts a worker with a 10 KiB stack. Session stacks and the shared
 The GATT service and characteristic descriptions, UUIDs and Device Link
 command work slots use external BSS on the reference targets.
 
-The Bluedroid port sizes the PSRAM queue to
-`CONFIG_BT_BLE_L2CAP_COC_INIT_CREDITS` (24 on Mosaico). Each complete SDU uses
-one slot. The receiver returns one full window after all credits are spent and
-the application releases the last slot. This includes OPEN and partial reads.
-On TX, the port waits for that channel's TX_UNSTALLED event after each send
-and reserves two ACL packets for ATT traffic.
+The Bluedroid PSRAM queue has `CONFIG_BT_BLE_L2CAP_COC_INIT_CREDITS` slots
+(24 on Mosaico). Each complete SDU costs one credit, including OPEN. A partial
+read keeps the slot until the last byte is consumed. At half the window or
+below, the receiver returns released slots in batches of at least a quarter
+window. At zero credits, one released slot suffices to resume.
+Before sending, the port checks for more than two sendable ACL packets to
+leave room for ATT traffic. It waits for that channel's TX_UNSTALLED event
+before the next submission.
 
 The local CoC MPS is 247 bytes. The outbound
 SDU payload limit is the minimum of 245 bytes, the peer MTU and the peer MPS
@@ -267,8 +276,12 @@ pairing, cleanup and service state before acting. Authentication cancels
 the watch even if MTU or indications are missing. After the configured grace
 period the host can submit a disconnect up to three times, retrying failures
 after 250 ms and 1 s. Accepted or already pending submissions wait for a
-controller event. A 10 s confirmation timeout records a fault and leaves the
-physical ACL intact. The recovery and fast advertising cooldowns span ACLs.
+controller event. On NimBLE, a 10 s confirmation timeout records a fault and
+leaves the physical ACL intact. Bluedroid closes admission and retries
+disconnect when the attempts run out or confirmation takes longer than 10 s.
+It preserves eligible fast reconnects through peer cleanup and starts the
+cooldown when the controller confirms fast advertising. The recovery and
+fast advertising cooldowns span ACLs.
 
 `CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS` defaults to off. Enabling it for a
 debug build adds echo, upload, download and duplex transfers with a SHA-256
@@ -301,6 +314,8 @@ Binding replacement therefore requires the local revoke flow.
 The manager reduces slow non-bindable and fast bindable leases to one target.
 An eligible supervision timeout, link layer response timeout or confirmed
 local authentication recovery can temporarily accelerate the public lease.
+On Bluedroid, a controller-reported MIC failure also qualifies after the
+peer has authenticated.
 It remains non-bindable and returns to slow advertising after the fast
 window. Connecting, pausing, resetting or withdrawing the lease cancels the
 boost. A pairing window owns its own deadline.
@@ -363,12 +378,20 @@ pairing completes.
 
 For ESP32-S31 the root build includes `main/mosaico_btc_dispatch.h` in the
 IDF `btc_task.c` translation unit. LE CoC requests and HCI completions then
-modify the same Bluedroid 6.1.1 transmit queue on BTU. Application callbacks
-run on BTC. The same build includes `main/mosaico_coc_credit.h` in
-`l2c_main.c` for the Device Link PSM. IDF 6.1.1 returns all accumulated
-manual credits on a single receive-ready call or a mid-SDU stall. The
-adapter recycles continuation credits separately so a fragmented SDU can
-finish while earlier SDUs still occupy their queue slots.
+modify the same Bluedroid 6.1.1 transmit queue on BTU. Before going online,
+the port verifies the Device Link PSM on BTU. BTU transfers ownership of
+received SDUs to BTC and closes the affected CID if delivery or a queued
+write fails. With zero initial peer credits it holds one SDU outside the
+Classic transmit queue until the first credit arrives.
+Application callbacks run on BTC. The same build includes
+`main/mosaico_coc_credit.h` in `l2c_main.c` for the Device Link PSM. IDF 6.1.1
+returns all accumulated manual credits on a single receive-ready call or a
+mid-SDU stall. The adapter recycles continuation credits separately so a
+fragmented SDU can finish while earlier SDUs still occupy their queue slots.
+`main/mosaico_coc_tx.h` closes the affected Device Link channel when
+credit allocation or ACL queue insertion fails.
+`main/mosaico_btc_transfer.c` uses reserved storage on the same BTC FIFO
+if allocation fails for a GATT or CoC connection or disconnection event.
 
 ## Host Tests
 
@@ -418,14 +441,17 @@ SDK credit delivery requires hardware verification.
 
 `test_device_stream_window` exercises the Bluedroid receive policy with
 the same transport fake, including grant retries and dual-channel backpressure.
-The stream tests cover OPEN deferral, interval updates and timeout fallback.
 `test_ble_bluedroid_adv` covers late START completions and confirms that a failed
 STOP is retried before advertising resumes. `test_ble_bluedroid_stream` runs
 the Bluedroid CoC adapter against fake SDK callbacks to check admission, ATT
 capacity, credit accounting, close retries and escalation to ACL teardown
 when an accepted or rejected channel fails to close.
 `test_ble_bluedroid_store` checks migration, interrupted cleanup, key and identity
-matching, repair prompts and subscription persistence. The main host suite
-checks BTU dispatch and fragmented receive credits. SDK callback timing,
+matching, repair prompts and subscription persistence.
+`test_ble_bluedroid_port` exercises the port and GATT handlers.
+`test_ble_bluedroid_host` checks registration, SDU ownership, credit grants
+and Service Changed confirmation against a fake SDK. The main host suite
+checks BTU dispatch, allocation failures and fragmented receive credits.
+SDK callback timing,
 persistent storage across power cycles, radio behavior and Android
 interoperability require hardware checks.

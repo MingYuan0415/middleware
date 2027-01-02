@@ -347,6 +347,60 @@ static void test_public_reconnect(void)
     TEST_ASSERT_EQUAL(700U, s_last_config.interval_ms);
 }
 
+static void _pause_for_cleanup(void)
+{
+    ble_adv_lease_t lease;
+    _reset_harness();
+    _init_manager();
+    TEST_ASSERT_EQUAL(ESP_OK, ble_adv_manager_acquire_lease(
+                          &lease, BLE_ADV_MANAGER_MODE_SLOW, false));
+    _emit_adv_started(0);
+    _emit_connect(0);
+    _emit_adv_stopped(0);
+    TEST_ASSERT_EQUAL(ESP_OK, ble_adv_manager_set_pause_reason(
+                          BLE_ADV_MANAGER_PAUSE_REASON_PEER_CLEANUP, true));
+    const ble_port_event_t loss = {.type = BLE_PORT_EVENT_DISCONNECT, .fast_reconnect = true};
+    TEST_ASSERT_EQUAL(ESP_OK, ble_adv_manager_handle_event(&loss));
+    s_now_ms += 31000U;
+    ble_adv_manager_handle_fast_window_expired();
+    ble_adv_manager_poll();
+    TEST_ASSERT_EQUAL(1U, s_start_calls);
+    TEST_ASSERT_EQUAL(BLE_ADV_MANAGER_STATE_STOPPED, ble_adv_manager_get_state());
+}
+
+static void test_peer_cleanup_delays_fast_reconnect(void)
+{
+    _pause_for_cleanup();
+    TEST_ASSERT_EQUAL(ESP_OK, ble_adv_manager_resume_after_cleanup(true));
+    TEST_ASSERT_EQUAL(2U, s_start_calls);
+    TEST_ASSERT_TRUE(s_last_config.fast_reconnect);
+    TEST_ASSERT_EQUAL(100U, s_last_config.interval_ms);
+    TEST_ASSERT_EQUAL(false, s_last_config.bindable);
+    TEST_ASSERT_EQUAL(30000U, ble_adv_manager_get_fast_window_remaining_ms());
+    _emit_adv_started(0);
+
+    _pause_for_cleanup();
+    TEST_ASSERT_EQUAL(ESP_OK, ble_adv_manager_resume_after_cleanup(false));
+    TEST_ASSERT_EQUAL(2U, s_start_calls);
+    TEST_ASSERT_EQUAL(false, s_last_config.fast_reconnect);
+    TEST_ASSERT_EQUAL(700U, s_last_config.interval_ms);
+    TEST_ASSERT_EQUAL(UINT32_MAX, ble_adv_manager_get_fast_window_remaining_ms());
+    _emit_adv_started(0);
+
+    _pause_for_cleanup();
+    TEST_ASSERT_EQUAL(ESP_OK, ble_adv_manager_set_pause_reason(
+                          BLE_ADV_MANAGER_PAUSE_REASON_REVOKE, true));
+    TEST_ASSERT_EQUAL(ESP_OK, ble_adv_manager_resume_after_cleanup(true));
+    TEST_ASSERT_EQUAL(1U, s_start_calls);
+    TEST_ASSERT_EQUAL(UINT32_MAX, ble_adv_manager_get_fast_window_remaining_ms());
+    TEST_ASSERT_EQUAL(ESP_OK, ble_adv_manager_set_pause_reason(
+                          BLE_ADV_MANAGER_PAUSE_REASON_REVOKE, false));
+    TEST_ASSERT_EQUAL(2U, s_start_calls);
+    TEST_ASSERT_EQUAL(700U, s_last_config.interval_ms);
+    TEST_ASSERT_EQUAL(false, s_last_config.fast_reconnect);
+    _emit_adv_started(0);
+}
+
 static void test_acquire_fast_starts_fast_adv(void)
 {
     ble_adv_lease_t lease;
@@ -1593,6 +1647,7 @@ int main(void)
 {
     test_completion_wakes_after_commit();
     test_public_reconnect();
+    test_peer_cleanup_delays_fast_reconnect();
     test_acquire_fast_starts_fast_adv();
     test_fast_window_expires_falls_back_to_slow();
     test_release_last_lease_stops();

@@ -31,12 +31,6 @@
 #define CONSUMED_STEP 65536U
 #define TX_WINDOW 131072U
 #define TEST_BLOCKS (2U * BLE_STREAM_CHANNELS)
-#if CONFIG_BT_BLE_L2CAP_COC_ENABLED
-    /* OPEN already spent one credit on the file channel and grants are full-window only. */
-    #define TEST_DUAL_FILE_RX_SDUS (BLE_STREAM_RX_SLOTS - 1U)
-#else
-    #define TEST_DUAL_FILE_RX_SDUS BLE_STREAM_RX_SLOTS
-#endif
 
 static struct
 {
@@ -430,12 +424,8 @@ int ble_l2cap_sig_le_credits(uint16_t handle, uint16_t scid, uint16_t credits)
     struct ble_l2cap_chan *chan = scid == s_channel.scid ? &s_channel : &s_second.channel;
     assert(handle == HANDLE && scid == chan->scid && chan->coc_rx.sdus[0]);
     const unsigned balance = chan->coc_rx.credits;
-#if CONFIG_BT_BLE_L2CAP_COC_ENABLED
-    assert(balance == 0 && credits == BLE_STREAM_RX_SLOTS);
-#else
     assert(balance <= BLE_STREAM_RX_SLOTS / 2U);
     assert(credits && credits + balance <= BLE_STREAM_RX_SLOTS);
-#endif
     if (atomic_exchange(&s_fail_grant, false))
     {
         return BLE_HS_ENOMEM;
@@ -839,7 +829,6 @@ static void test_rejected_open(void)
     for (unsigned i = 0; i < 3; ++i)
     {
         _test_open();
-        ble_stream_set_open_delay(s_generation, 4000);
         _test_feed(requests[i], 2);
         _test_response(1);
         assert(!s_disconnecting);
@@ -969,11 +958,7 @@ static void test_credit_shutdown(void)
 {
     _test_open();
     /* Empty SDUs consume a credit but release their slot immediately. */
-#if CONFIG_BT_BLE_L2CAP_COC_ENABLED
-    const unsigned empty = BLE_STREAM_RX_SLOTS;
-#else
     const unsigned empty = BLE_STREAM_RX_SLOTS / 2U;
-#endif
     for (unsigned i = 0; i < empty; ++i)
     {
         _test_feed(NULL, 0);
@@ -1201,11 +1186,6 @@ static void test_residual_credit_and_close(void)
     _test_response(0);
     _test_wait(&s_entered);
     /* The reader released just one slot. The writer still has no TX credit. */
-#if CONFIG_BT_BLE_L2CAP_COC_ENABLED
-    const unsigned residual = 0;
-    assert(!_test_credits() && !s_grants && s_sent == OPEN_SIZE);
-#else
-    const unsigned residual = 1;
     const unsigned before = s_pumps;
     const TickType_t start = xTaskGetTickCount();
     while (!_test_credits() || s_pumps == before)
@@ -1214,19 +1194,15 @@ static void test_residual_credit_and_close(void)
         vTaskDelay(1);
     }
     assert(_test_credits() == 1 && s_sent == OPEN_SIZE);
-#endif
     s_retire = true;
     _test_wait(&s_disconnecting);
     assert(!_test_consume(_test_stream_id(), CONSUMED_STEP));
     assert(!pthread_mutex_lock(&s_host));
     s_channel.coc_tx.credits = 1;
     assert(!pthread_mutex_unlock(&s_host));
-    if (residual)
-    {
-        _test_feed(s_id, 1);
-    }
+    _test_feed(s_id, 1);
     _test_finish();
-    assert(s_sent == OPEN_SIZE && s_grants == residual);
+    assert(s_sent == OPEN_SIZE && s_grants == 1);
     assert(s_file_logs == before_logs + 1);
     assert(device_stream_set_file_handler(NULL, NULL) == ESP_OK);
 }
@@ -1324,36 +1300,6 @@ static void _test_wait_ms(uint32_t duration)
     {
         vTaskDelay(1);
     }
-}
-
-static void test_open_delay(void)
-{
-    _test_open();
-    ble_stream_set_open_delay(s_generation, 4000);
-    _test_feed(s_vectors.diagnostics, 2);
-    _test_wait_ms(40);
-    const unsigned pumps = s_pumps;
-    ble_stream_set_open_delay(s_generation + 1, 0);
-    _test_wait_ms(80);
-    assert(s_pumps == pumps && !s_tx_waiting && !s_sent);
-    ble_stream_set_open_delay(s_generation, 0);
-    _test_response(0);
-    _test_finish();
-
-    /* A peer can keep its original interval. */
-    _test_open();
-    ble_stream_set_open_delay(s_generation, 80);
-    const TickType_t start = xTaskGetTickCount();
-    _test_feed(s_vectors.diagnostics, 2);
-    _test_response(0);
-    assert(xTaskGetTickCount() - start >= pdMS_TO_TICKS(80));
-    _test_finish();
-
-    _test_open();
-    ble_stream_set_open_delay(s_generation, 4000);
-    _test_feed(s_vectors.diagnostics, 2);
-    _test_finish();
-    assert(!s_sent);
 }
 
 static void test_idle_and_retry_wakes(void)
@@ -1496,12 +1442,13 @@ static void _test_notify_wait(unsigned count)
     }
 }
 
-static void _test_subscribe(bool notify)
+static esp_err_t _test_subscribe(bool notify)
 {
     /* Subscription changes and notification submission share the NimBLE host. */
     assert(!pthread_mutex_lock(&s_host));
-    ble_stream_subscription(HANDLE, 19, s_generation, notify);
+    const esp_err_t result = ble_stream_subscription(HANDLE, 19, s_generation, notify);
     assert(!pthread_mutex_unlock(&s_host));
+    return result;
 }
 
 static void test_network_control(void)
@@ -1607,22 +1554,35 @@ static void test_network_control(void)
     assert(ble_stream_network_notify(HANDLE, s_generation) == UINT32_MAX);
     assert(ble_stream_network_notify(HANDLE, s_generation) == UINT32_MAX);
     assert(s_notifications == 3);
-    s_request = 7;
+    /* A late failure for the pending request cannot invalidate its
+     * replacement. The final idle snapshot has no periodic retry. */
+    ble_stream_network_notify_failed(HANDLE, 19, s_generation, snapshot, length);
+    ble_stream_network_notify_failed(HANDLE, 18, s_generation, s_value, sizeof(s_value));
+    ble_stream_network_notify_failed(HANDLE, 19, s_generation - 1U, NULL, 0);
+    assert(ble_stream_network_notify(HANDLE, s_generation) == UINT32_MAX);
+    assert(s_notifications == 3);
+    ble_stream_network_notify_failed(HANDLE, 19, s_generation, s_value, sizeof(s_value));
     assert(!pthread_mutex_unlock(&s_host));
-    device_stream_network_changed();
     _test_notify_wait(4);
+    assert(!pthread_mutex_lock(&s_host));
+    ble_stream_network_notify_failed(HANDLE, 19, s_generation, NULL, 0);
+    assert(!pthread_mutex_unlock(&s_host));
+    _test_notify_wait(5);
+    s_request = 7;
+    device_stream_network_changed();
+    _test_notify_wait(6);
     const unsigned owner_wakes = s_owner_wakes;
     s_network_flags = 3U;
     device_stream_network_changed();
-    _test_notify_wait(5);
+    _test_notify_wait(7);
     _test_activity(BLE_RUNTIME_ACTIVITY_NETWORK | BLE_RUNTIME_ACTIVITY_PLAYBACK);
     s_network_flags = 1U;
     device_stream_network_changed();
-    _test_notify_wait(6);
+    _test_notify_wait(8);
     _test_activity(BLE_RUNTIME_ACTIVITY_NETWORK);
     s_network_flags = 0U;
     device_stream_network_changed();
-    _test_notify_wait(7);
+    _test_notify_wait(9);
     _test_activity(0U);
     assert(s_owner_wakes == owner_wakes + 3U);
 
@@ -1709,9 +1669,11 @@ static void test_dual_io_stack_failure(void)
     s_generation = 0x10203040;
     ble_stream_binding_commit(false);
     s_fail_io = true;
-    _test_subscribe(true);
+    assert(_test_subscribe(true) == ESP_ERR_NO_MEM);
+    assert(!ble_stream_network_subscribed(HANDLE, s_generation));
     assert(!s_fail_io && s_external_stacks == 1);
-    _test_subscribe(true);
+    assert(_test_subscribe(true) == ESP_OK);
+    assert(ble_stream_network_subscribed(HANDLE, s_generation));
     assert(s_external_stacks == 2);
     _test_stop_network();
 }
@@ -1840,7 +1802,7 @@ static void _test_dual_file(device_stream_t *stream, const uint8_t binding[16], 
     assert(!device_stream_write(stream, block, 1, BLE_STREAM_IDLE_MS));
     uint8_t byte;
     size_t n;
-    for (unsigned i = 0; i < TEST_DUAL_FILE_RX_SDUS; ++i)
+    for (unsigned i = 0; i < BLE_STREAM_RX_SLOTS; ++i)
     {
         assert(!device_stream_read(stream, &byte, 1, &n, 2000) && n == 1 && byte == i);
     }
@@ -2075,7 +2037,7 @@ static void test_dual_windows(void)
     assert(s_stalled && s_sent == OPEN_SIZE);
     /* The file reader is blocked behind its window. Exhaust all of its RX
      * credits, then make progress in both network directions. */
-    for (uint8_t i = 0; i < TEST_DUAL_FILE_RX_SDUS; ++i)
+    for (uint8_t i = 0; i < BLE_STREAM_RX_SLOTS; ++i)
     {
         _test_feed_to(&s_second.channel, &i, 1);
     }
@@ -2188,7 +2150,6 @@ int main(void)
     test_residual_credit_and_close();
     test_downstream_window();
     test_no_grant_timeout();
-    test_open_delay();
     test_idle_and_retry_wakes();
     test_deadlines();
     test_generation_and_abort();

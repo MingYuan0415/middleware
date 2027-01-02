@@ -175,4 +175,30 @@ check_contains \
     "$NIMBLE_HOST/store/config/src/ble_store_config.c" \
     "ble_addr_cmp(&rpa_rec->peer_addr, &key->peer_rpa_addr)"
 
+# The Mosaico build intercepts these call sites in specific SDK translation
+# units. A moved call can silently bypass an adapter even when it compiles.
+BLUEDROID="components/bt/host/bluedroid"
+L2CAP="$BLUEDROID/stack/l2cap"
+check_contains "components/bt/common/btc/core/btc_task.c" \
+    "osi_thread_post(btc_thread, btc_thread_handler, msg, 0, timeout)"
+check_contains "$BLUEDROID/btc/profile/std/gatt/btc_gatts.c" \
+    "btc_transfer_context(&msg, p_data, btc_gatts_cb_event_param_len(event)"
+check_contains "$BLUEDROID/btc/profile/std/ble_l2cap/btc_ble_l2cap.c" \
+    "btc_transfer_context(&msg, param, sizeof(esp_ble_l2cap_cb_param_t)"
+check_contains "$BLUEDROID/api/esp_gatts_api.c" \
+    "l2ble_update_att_acl_pkt_num(L2CA_ADD_BTC_NUM, NULL)"
+check_contains "$L2CAP/l2c_api.c" "btsnd_hcic_disconnect (p_lcb->handle, HCI_ERR_PEER_USER)"
+check_contains "$L2CAP/l2c_main.c" "l2c_ble_le_coc_data_ind(p_ccb, p_msg)"
+check_contains "$L2CAP/l2c_ble.c" "l2cu_send_peer_ble_flow_control_credit(p_ccb, credit_value)"
+check_contains "$L2CAP/l2c_link.c" "list_append(p_lcb->link_xmit_data_q, p_buf)"
+
+# The port keeps congested indications pending, observes Service Changed
+# acknowledgements and accounts for one manual credit per received K-frame.
+check_contains "$BLUEDROID/stack/gatt/gatt_api.c" \
+    "cmd_status == GATT_SUCCESS || cmd_status == GATT_CONGESTED"
+check_contains "$BLUEDROID/stack/gatt/gatt_sr.c" \
+    "(*gatt_cb.cb_info.p_srv_chg_callback)(GATTS_SRV_CHG_CMD_UPDATE_CLIENT, &req, NULL)"
+check_contains "$L2CAP/l2c_ble_le_coc.c" "p_ccb->le_coc_rx_manual_owed++"
+check_contains "$L2CAP/l2c_ble_le_coc.c" "p_ccb->le_coc_tx_sdu = (BT_HDR *)fixed_queue_dequeue"
+
 echo "ESP-IDF BLE runtime baseline assumptions verified"

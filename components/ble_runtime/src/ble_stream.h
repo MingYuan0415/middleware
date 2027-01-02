@@ -66,17 +66,18 @@ typedef enum
 
 uint8_t ble_stream_capabilities(void);
 const device_stream_network_t *ble_stream_network_provider(void);
-void ble_stream_subscription(uint16_t handle, uint16_t attr, uint32_t generation, bool notify);
+esp_err_t ble_stream_subscription(uint16_t handle, uint16_t attr, uint32_t generation, bool notify);
 esp_err_t ble_stream_network_control(uint16_t handle, uint32_t generation,
                                      const uint8_t *bytes, size_t length);
-void ble_stream_network_subscribe(uint16_t handle, uint32_t generation, bool notify);
+esp_err_t ble_stream_network_subscribe(uint16_t handle, uint32_t generation, bool notify);
 bool ble_stream_network_subscribed(uint16_t handle, uint32_t generation);
 /* Milliseconds until retry, or UINT32_MAX until the next state change. */
 uint32_t ble_stream_network_notify(uint16_t handle, uint32_t generation);
+bool ble_stream_network_notify_failed(uint16_t handle, uint16_t attr, uint32_t generation,
+                                      const uint8_t *value, size_t length);
+void ble_stream_network_retry(uint16_t handle, uint32_t generation, uint32_t delay_ms);
 /* A restored subscription may become usable after authentication or MTU exchange. */
 void ble_stream_link_changed(uint32_t generation);
-/* Hold successful OPEN replies during a link update. Zero releases them. */
-void ble_stream_set_open_delay(uint32_t generation, uint32_t delay_ms);
 void ble_stream_network_activity(uint32_t generation, uint8_t flags);
 void ble_stream_host_online(bool online);
 esp_err_t ble_stream_accept(void *channel, uint16_t handle, uint32_t generation,
@@ -87,7 +88,12 @@ void ble_stream_received(void *channel, const uint8_t *bytes, size_t size);
 esp_err_t ble_stream_consumed(uint16_t handle, uint32_t generation, uint16_t stream_id,
                               uint64_t consumed);
 void ble_stream_unstalled(void *channel, int status);
+#if CONFIG_BT_BLUEDROID_ENABLED
+/* Run any due stream work on bt_link. Return milliseconds to the next deadline. */
+uint32_t ble_stream_poll(bool scheduled);
+#else
 void ble_stream_pump(void);
+#endif
 void ble_stream_schedule(void);
 bool ble_stream_arm(void *channel);
 unsigned ble_stream_rx_credits(void *channel);

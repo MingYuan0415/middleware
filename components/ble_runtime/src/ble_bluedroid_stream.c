@@ -91,8 +91,7 @@ static void _accept(const esp_ble_l2cap_cb_param_t *param)
     }
 }
 
-/* The port owns the close even if stream_io could not start. A successful
- * post reserves the CID until DISCONNECTED or ACL teardown. */
+/* A successful post reserves the CID until DISCONNECTED or ACL teardown. */
 static void _close_channel(coc_channel_t *slot, int64_t now)
 {
     if (esp_ble_l2cap_disconnect(slot->cid) == ESP_OK)
@@ -199,7 +198,7 @@ static void _connected(const esp_ble_l2cap_cb_param_t *param)
     LOG_I("CoC opened cid=%u mtu=%u mps=%u", cid, info->peer_mtu, info->peer_mps);
 }
 
-static void _callback(esp_ble_l2cap_evt_t event, esp_ble_l2cap_cb_param_t *param)
+void ble_bd_stream_event(esp_ble_l2cap_evt_t event, esp_ble_l2cap_cb_param_t *param)
 {
     ble_bd_lock();
     if (!s_online)
@@ -246,7 +245,7 @@ static void _callback(esp_ble_l2cap_evt_t event, esp_ble_l2cap_cb_param_t *param
 
 esp_err_t ble_stream_start(void)
 {
-    esp_err_t result = esp_ble_l2cap_register_callback(_callback);
+    esp_err_t result = esp_ble_l2cap_register_callback(ble_bd_stream_event);
     if (result == ESP_OK)
     {
         result = esp_ble_l2cap_init();
@@ -256,6 +255,10 @@ esp_err_t ble_stream_start(void)
         return result;
     }
     result = esp_ble_l2cap_create_server(BLE_STREAM_PSM, BLE_STREAM_MTU);
+    if (result == ESP_OK)
+    {
+        result = ble_bd_host_configure();
+    }
     if (result != ESP_OK)
     {
         esp_ble_l2cap_deinit();
@@ -295,20 +298,16 @@ unsigned ble_stream_rx_credits(void *channel)
 esp_err_t ble_stream_grant(void *channel, unsigned credits)
 {
     coc_channel_t *slot = channel;
-    /* IDF 6.1.1 returns the entire accumulated window with one call.
-     * All slots, including the directly handled OPEN, have been consumed. */
-    if (credits != slot->outstanding)
+    if (!credits || credits > slot->outstanding)
     {
         return ESP_ERR_INVALID_STATE;
     }
-    esp_err_t result = esp_ble_l2cap_recv_ready(slot->cid);
-    if (result != ESP_OK)
+    const esp_err_t result = ble_bd_coc_grant(slot->cid, credits);
+    if (result == ESP_OK)
     {
-        /* A rejected BTU queue post leaves the complete window pending. */
-        return result == ESP_FAIL ? ESP_ERR_NO_MEM : result;
+        slot->outstanding -= credits;
     }
-    slot->outstanding = 0;
-    return ESP_OK;
+    return result;
 }
 
 bool ble_stream_disconnect(void *channel)
@@ -325,14 +324,13 @@ bool ble_stream_disconnect(void *channel)
 ble_stream_send_result_t ble_stream_send(void *channel, const uint8_t *bytes, size_t size)
 {
     coc_channel_t *slot = channel;
-    /* TX_UNSTALLED means the host consumed the SDU. The controller can
-     * still be full, starving ATT responses and their confirmations. Keep
-     * two ACL packets for the 498-byte ATT bearer on this shared link. */
+    /* TX_UNSTALLED means the host consumed the SDU. Check for room for two
+     * more ACL packets for the 498-byte ATT bearer on the shared link. */
     if (esp_ble_get_sendable_packets_num() <= 2)
     {
         return BLE_STREAM_BUSY;
     }
-    const esp_err_t result = esp_ble_l2cap_send(slot->cid, (uint8_t *)bytes, size);
+    const esp_err_t result = ble_bd_coc_send(slot->cid, bytes, size);
     if (result == ESP_OK)
     {
         /* Submission copies the SDU into the host queue. Wait for the channel's own

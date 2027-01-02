@@ -199,6 +199,10 @@ static esp_err_t _start(const ble_port_adv_config_t *config)
          * completion can clear it. Timeout leaves the physical state unknown. */
         atomic_store(&s_stop_required, true);
         result = _wait(esp_ble_gap_ext_adv_start(1, &instance));
+        if (result == ESP_OK && config->fast_reconnect)
+        {
+            ble_bd_reconnect_started();
+        }
         if (result != ESP_OK && result != ESP_ERR_TIMEOUT)
         {
             atomic_store(&s_stop_required, false);

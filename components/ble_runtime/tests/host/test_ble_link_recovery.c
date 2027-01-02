@@ -89,6 +89,9 @@ static void _test_confirmation_and_fast_reconnect(void)
     assert(ble_link_recovery_poll(&s_recovery, 7U, 9U, true, now + 10U * SEC_US) == BLE_RECOVERY_UNCONFIRMED);
     uint64_t gate = now + 11U * SEC_US;
     assert(ble_link_recovery_disconnected(&s_recovery, 7U, 9U, true, true, false, gate));
+    assert(!s_recovery.fast_after_us);
+    gate += SEC_US;
+    ble_link_recovery_fast_started(&s_recovery, gate);
     /* Cooldown and the 300s fast gate survive teardown and the next ACL. */
     ble_link_recovery_reset(&s_recovery);
     ble_link_recovery_begin(&s_recovery, 8U, 0U, true, gate + SEC_US);

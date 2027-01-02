@@ -6,7 +6,12 @@
 
 #define BINDING_KEY "ble.stream.id"
 #define DATABASE_KEY "ble.stream.db"
-#define DATABASE_REVISION 2U
+#if CONFIG_BT_BLUEDROID_ENABLED
+    /* Bluedroid revision 2 could be recorded without a peer confirmation. */
+    #define DATABASE_REVISION 3U
+#else
+    #define DATABASE_REVISION 2U
+#endif
 
 bool ble_stream_database_current(void)
 {

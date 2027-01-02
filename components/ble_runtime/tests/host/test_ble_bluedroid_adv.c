@@ -14,6 +14,7 @@
 static int64_t s_time_us;
 static unsigned s_starts;
 static unsigned s_stops;
+static unsigned s_reconnects;
 static bool s_delay_start;
 static bool s_pause_on_start;
 static bool s_fail_stop;
@@ -25,6 +26,11 @@ int64_t esp_timer_get_time(void)
 
 void ble_bd_wake(void)
 {
+}
+
+void ble_bd_reconnect_started(void)
+{
+    ++s_reconnects;
 }
 
 void ble_link_service_wake_owner(void)
@@ -68,7 +74,7 @@ BaseType_t xSemaphoreGive(SemaphoreHandle_t semaphore)
 
 esp_err_t esp_ble_gap_ext_adv_set_params(uint8_t instance, const esp_ble_gap_ext_adv_params_t *params)
 {
-    assert(!instance && params->interval_min == 1120);
+    assert(!instance && (params->interval_min == 1120 || params->interval_min == 160));
     const esp_ble_gap_cb_param_t done = {0};
     ble_bd_adv_event(ESP_GAP_BLE_EXT_ADV_SET_PARAMS_COMPLETE_EVT, &done);
     return ESP_OK;
@@ -112,24 +118,24 @@ esp_err_t esp_ble_gap_ext_adv_stop(uint8_t num_adv, const uint8_t *instances)
     return ESP_OK;
 }
 
-static void _start(bool pause)
+static void _start(bool pause, bool delay)
 {
     static const ble_port_ops_t ops = { .adv_start = ble_bd_adv_start, .adv_stop = ble_bd_adv_stop };
     ble_adv_lease_t lease;
     s_starts = 0;
     s_stops = 0;
     s_pause_on_start = pause;
-    s_delay_start = true;
+    s_delay_start = delay;
     ble_bd_adv_init(&ops);
     assert(ble_adv_manager_acquire_lease(&lease, BLE_ADV_MANAGER_MODE_SLOW, false) == ESP_OK);
     ble_bd_adv_poll();
     assert(s_starts == 1 && !s_stops);
-    assert(ble_adv_manager_get_state() == BLE_ADV_MANAGER_STATE_STOPPING);
+    assert(ble_adv_manager_get_state() == (delay ? BLE_ADV_MANAGER_STATE_STOPPING : BLE_ADV_MANAGER_STATE_SLOW));
 }
 
 static void test_pause_during_start(void)
 {
-    _start(true);
+    _start(true, true);
     _start_complete();
     ble_bd_adv_poll();
     assert(s_stops == 1 && ble_adv_manager_get_state() == BLE_ADV_MANAGER_STATE_STOPPED);
@@ -146,7 +152,7 @@ static void test_pause_during_start(void)
 
 static void test_stop_retry_before_restart(void)
 {
-    _start(false);
+    _start(false, true);
     s_fail_stop = true;
     ble_bd_adv_poll();
     assert(s_stops == 1 && ble_adv_manager_get_state() == BLE_ADV_MANAGER_STATE_FAULTED);
@@ -165,9 +171,29 @@ static void test_stop_retry_before_restart(void)
     ble_adv_manager_deinit();
 }
 
+static void test_reconnect_cooldown_requires_start(void)
+{
+    _start(false, false);
+    const ble_port_event_t connect = { .type = BLE_PORT_EVENT_CONNECT, .accepted = true };
+    const ble_port_event_t loss = { .type = BLE_PORT_EVENT_DISCONNECT, .fast_reconnect = true };
+    ble_bd_adv_connected();
+    assert(ble_adv_manager_handle_event(&connect) == ESP_OK);
+    ble_bd_adv_poll();
+    assert(ble_adv_manager_handle_event(&loss) == ESP_OK);
+    s_delay_start = true;
+    ble_bd_adv_poll();
+    assert(!s_reconnects && ble_adv_manager_get_state() == BLE_ADV_MANAGER_STATE_STOPPING);
+    s_delay_start = false;
+    ble_bd_adv_poll();
+    ble_bd_adv_poll();
+    assert(s_reconnects == 1 && ble_adv_manager_get_state() == BLE_ADV_MANAGER_STATE_FAST);
+    ble_adv_manager_deinit();
+}
+
 int main(void)
 {
     test_pause_during_start();
     test_stop_retry_before_restart();
+    test_reconnect_cooldown_requires_start();
     return 0;
 }

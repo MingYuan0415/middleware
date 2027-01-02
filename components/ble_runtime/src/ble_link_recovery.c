@@ -143,18 +143,19 @@ bool ble_link_recovery_failed(ble_link_recovery_t *state, uint32_t generation, u
 }
 
 bool ble_link_recovery_disconnected(ble_link_recovery_t *state, uint32_t generation, uint16_t handle,
-                                    bool eligible, bool link_timeout, bool local_reason, uint64_t now_us)
+                                    bool eligible, bool link_loss, bool local_reason, uint64_t now_us)
 {
     if (!_recovery_current(state, generation, handle))
     {
         return false;
     }
     const bool fast = eligible && state->policy.reconnect_cooldown_ms &&
-                      (link_timeout || (local_reason && state->local)) && now_us >= state->fast_after_us;
-    if (fast)
-    {
-        state->fast_after_us = now_us + _recovery_us(state->policy.reconnect_cooldown_ms);
-    }
+                      (link_loss || (local_reason && state->local)) && now_us >= state->fast_after_us;
     ble_link_recovery_reset(state);
     return fast;
+}
+
+void ble_link_recovery_fast_started(ble_link_recovery_t *state, uint64_t now_us)
+{
+    state->fast_after_us = now_us + _recovery_us(state->policy.reconnect_cooldown_ms);
 }

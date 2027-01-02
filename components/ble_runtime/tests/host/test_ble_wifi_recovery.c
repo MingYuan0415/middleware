@@ -106,7 +106,7 @@ static atomic_bool s_port_running;
 static bool s_gatt_initialized;
 static uint32_t s_current_generation;
 static pthread_mutex_t s_observation_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t s_frame_changed = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t s_frame_changed;
 static pthread_mutex_t s_scheduler_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void _scheduler_lock(void *arg)
@@ -567,7 +567,7 @@ esp_err_t __wrap_ble_link_service_complete_operation(
 static void _wait_bridge_result(uint32_t operation_id, esp_err_t result)
 {
     struct timespec deadline;
-    (void)clock_gettime(CLOCK_REALTIME, &deadline);
+    (void)clock_gettime(CLOCK_MONOTONIC, &deadline);
     deadline.tv_sec += 3;
     (void)pthread_mutex_lock(&s_observation_lock);
     while (s_completed_operation != operation_id || s_completion_result != result)
@@ -631,7 +631,7 @@ static uint32_t _write_command_response(const uint8_t *value, size_t length,
     TEST_ASSERT_EQUAL(ESP_OK, ble_gatt_registry_lookup_by_handle(
                           RX_HANDLE, &characteristic));
     struct timespec deadline;
-    (void)clock_gettime(CLOCK_REALTIME, &deadline);
+    (void)clock_gettime(CLOCK_MONOTONIC, &deadline);
     deadline.tv_sec += 3;
     uint8_t captured_frame[DEVICE_LINK_V1_MAX_ATT_VALUE_BYTES];
     ble_link_operation_identity_t identity;
@@ -1068,12 +1068,12 @@ static void test_disabled_bluetooth_deadline_and_deinit_retirement(void)
     ble_link_service_wake_owner();
     /* A late backend result must observe the worker's timeout tombstone. */
     struct timespec deadline;
-    (void)clock_gettime(CLOCK_REALTIME, &deadline);
+    (void)clock_gettime(CLOCK_MONOTONIC, &deadline);
     deadline.tv_sec += 3;
     while (ble_link_service_operation_timeout_remaining_ms() != UINT32_MAX)
     {
         struct timespec now;
-        (void)clock_gettime(CLOCK_REALTIME, &now);
+        (void)clock_gettime(CLOCK_MONOTONIC, &now);
         TEST_ASSERT(now.tv_sec < deadline.tv_sec);
         vTaskDelay(1U);
     }
@@ -1236,6 +1236,11 @@ static void test_restart_keeps_terminal_record(void)
 
 int main(int argc, char **argv)
 {
+    pthread_condattr_t attributes;
+    TEST_ASSERT_EQUAL(0, pthread_condattr_init(&attributes));
+    TEST_ASSERT_EQUAL(0, pthread_condattr_setclock(&attributes, CLOCK_MONOTONIC));
+    TEST_ASSERT_EQUAL(0, pthread_cond_init(&s_frame_changed, &attributes));
+    TEST_ASSERT_EQUAL(0, pthread_condattr_destroy(&attributes));
     _init_fixture(argc == 2 && strcmp(argv[1], "disabled") == 0);
     test_initial_snapshot_and_wifi_operations();
     test_late_terminal_keeps_newer_wifi_status();
@@ -1247,6 +1252,7 @@ int main(int argc, char **argv)
     test_restart_offline_replaces_live_status(true);
     test_deinit_limits_callback_drain();
     test_disabled_bluetooth_deadline_and_deinit_retirement();
+    TEST_ASSERT_EQUAL(0, pthread_cond_destroy(&s_frame_changed));
     puts("ble wifi recovery: passed");
     return 0;
 }

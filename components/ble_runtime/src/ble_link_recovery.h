@@ -4,6 +4,10 @@
 #include "ble_runtime.h"
 #include "ble_link_operation.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef enum
 {
     BLE_RECOVERY_IDLE,
@@ -64,6 +68,12 @@ void ble_link_recovery_result(ble_link_recovery_t *state, ble_recovery_result_t 
 bool ble_link_recovery_failed(ble_link_recovery_t *state, uint32_t generation, uint16_t handle, uint64_t now_us);
 /** @brief Retire the exact physical ACL and return whether to start fast public advertising. */
 bool ble_link_recovery_disconnected(ble_link_recovery_t *state, uint32_t generation, uint16_t handle,
-                                    bool eligible, bool link_timeout, bool local_reason, uint64_t now_us);
+                                    bool eligible, bool link_loss, bool local_reason, uint64_t now_us);
+/** @brief Charge the cooldown when the host starts fast public advertising. */
+void ble_link_recovery_fast_started(ble_link_recovery_t *state, uint64_t now_us);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __BLE_LINK_RECOVERY_H__ */

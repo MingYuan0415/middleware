@@ -5192,10 +5192,15 @@ static int _ble_nimble_port_gap_event(
             const bool timeout = port_event.reason == BLE_HS_HCI_ERR(BLE_ERR_CONN_SPVN_TMO) ||
                                  port_event.reason == BLE_HS_HCI_ERR(BLE_ERR_LMP_LL_RSP_TMO);
             const bool local = port_event.reason == BLE_HS_HCI_ERR(BLE_ERR_CONN_TERM_LOCAL);
+            const uint64_t now = esp_timer_get_time();
             port_event.fast_reconnect = ble_link_recovery_disconnected(&s_recovery,
                 port_event.identity.generation, port_event.conn_handle,
                 _ble_nimble_port_allows_recovery(ble_link_session_get_state_flags()),
-                timeout, local, esp_timer_get_time());
+                timeout, local, now);
+            if (port_event.fast_reconnect)
+            {
+                ble_link_recovery_fast_started(&s_recovery, now);
+            }
             xSemaphoreGiveRecursive(s_link_state_lock);
             _ble_nimble_port_wake_timer_owner(NULL);
         }

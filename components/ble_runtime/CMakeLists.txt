@@ -11,6 +11,7 @@ if(_ble_target STREQUAL "esp32s31")
         "src/ble_bluedroid_port.c"
         "src/ble_bluedroid_adv.c"
         "src/ble_bluedroid_gatt.c"
+        "src/ble_bluedroid_host.c"
         "src/ble_bluedroid_stream.c"
         "src/ble_bluedroid_store.c")
     list(APPEND _ble_radio_requires bt_headset_service)
@@ -68,7 +69,12 @@ idf_component_register(
     nv_storage
 )
 
-if(NOT _ble_target STREQUAL "esp32s31")
+if(_ble_target STREQUAL "esp32s31")
+    # Keep access to Bluedroid's BTU queue and registration records local to the adapter.
+    idf_component_get_property(_bt_component bt COMPONENT_LIB)
+    set_property(SOURCE "src/ble_bluedroid_host.c" APPEND PROPERTY INCLUDE_DIRECTORIES
+        "$<TARGET_PROPERTY:${_bt_component},INCLUDE_DIRECTORIES>")
+else()
     # IDF 6.1 exposes the RX credit refill target only on the internal CoC channel.
     target_include_directories(${COMPONENT_LIB} PRIVATE
         "${IDF_PATH}/components/bt/host/nimble/nimble/nimble/host/src")

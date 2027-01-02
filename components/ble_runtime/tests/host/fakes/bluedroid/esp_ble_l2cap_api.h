@@ -69,8 +69,6 @@ esp_err_t esp_ble_l2cap_accept(uint16_t conn_id, uint8_t l2cap_id,
                                uint16_t chan_handle, bool accept, uint16_t mtu);
 esp_err_t esp_ble_l2cap_set_auto_credit(uint16_t cid, bool enable);
 esp_err_t esp_ble_l2cap_disconnect(uint16_t cid);
-esp_err_t esp_ble_l2cap_recv_ready(uint16_t cid);
-esp_err_t esp_ble_l2cap_send(uint16_t cid, uint8_t *data, uint16_t len);
 
 #ifdef __cplusplus
 }

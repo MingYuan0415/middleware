@@ -43,6 +43,7 @@ static const uint8_t s_network_uuid[16] =
 
 #define NETWORK_VALUE_SIZE 27U
 #define NETWORK_RETRY_MS 750U
+#define NETWORK_SEND_RETRY_MS 100U
 
 /* Subscription events, access and notify all run on the host. */
 static bool s_notified;
@@ -120,14 +121,32 @@ static int _stream_network_control(uint16_t handle, uint16_t attr,
     }
 }
 
-void ble_stream_subscription(uint16_t handle, uint16_t attr, uint32_t generation, bool notify)
+esp_err_t ble_stream_subscription(uint16_t handle, uint16_t attr, uint32_t generation, bool notify)
 {
     uint16_t value;
     if (ble_gatt_registry_get_assigned_handle(s_network_uuid, &value) == ESP_OK && value == attr)
     {
         s_notified = false;
-        ble_stream_network_subscribe(handle, generation, notify);
+        return ble_stream_network_subscribe(handle, generation, notify);
     }
+    return ESP_OK;
+}
+
+bool ble_stream_network_notify_failed(uint16_t handle, uint16_t attr, uint32_t generation,
+                                      const uint8_t *value, size_t length)
+{
+    /* An older notification can fail after a new snapshot was queued.
+     * Bluedroid can also report a failure without copying the value. */
+    uint16_t network;
+    if (s_notified && ble_gatt_registry_get_assigned_handle(s_network_uuid, &network) == ESP_OK &&
+            attr == network && ble_stream_network_subscribed(handle, generation) &&
+            (!length || (length == sizeof(s_last_value) && value && !memcmp(value, s_last_value, length))))
+    {
+        s_notified = false;
+        ble_stream_network_retry(handle, generation, NETWORK_SEND_RETRY_MS);
+        return true;
+    }
+    return false;
 }
 
 uint32_t ble_stream_network_notify(uint16_t handle, uint32_t generation)
@@ -163,7 +182,7 @@ uint32_t ble_stream_network_notify(uint16_t handle, uint32_t generation)
     }
     if (!ble_stream_notify(handle, attr, value, sizeof(value)))
     {
-        return 100U;
+        return NETWORK_SEND_RETRY_MS;
     }
     memcpy(s_last_value, value, sizeof(value));
     s_notified = true;

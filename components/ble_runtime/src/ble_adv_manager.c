@@ -206,6 +206,15 @@ static void _ble_adv_manager_reconnect(bool active)
     }
 }
 
+static void _ble_adv_manager_request_reconnect(void)
+{
+    if (s_manager.synced && s_manager.lease_count && !_ble_adv_manager_paused() &&
+            !_ble_adv_manager_has_fast_lease() && !_ble_adv_manager_effective_bindable())
+    {
+        _ble_adv_manager_reconnect(true);
+    }
+}
+
 static ble_adv_manager_mode_t _ble_adv_manager_effective_mode(void)
 {
     if ((s_manager.reconnect_active &&
@@ -251,6 +260,7 @@ static esp_err_t _ble_adv_manager_start(ble_adv_manager_mode_t mode)
     s_manager.adv_config.short_name_len = config->short_name_len;
     s_manager.adv_config.service_uuid = config->service_uuid;
     s_manager.adv_config.bindable = _ble_adv_manager_effective_bindable();
+    s_manager.adv_config.fast_reconnect = s_manager.reconnect_active && mode == BLE_ADV_MANAGER_MODE_FAST;
     LOG_I("start req mode=%d state=%d lease=%u sync=%d pause=%d conn=%d stop=%d gen=%lu",
           (int)mode, (int)s_manager.state,
           (unsigned)s_manager.lease_count, s_manager.synced ? 1 : 0,
@@ -749,11 +759,9 @@ esp_err_t ble_adv_manager_handle_event(const ble_port_event_t *event)
         }
         break;
     case BLE_PORT_EVENT_DISCONNECT:
-        if (s_manager.connected && event->fast_reconnect && s_manager.synced &&
-                s_manager.lease_count && !_ble_adv_manager_paused() &&
-                !_ble_adv_manager_has_fast_lease() && !_ble_adv_manager_effective_bindable())
+        if (s_manager.connected && event->fast_reconnect)
         {
-            _ble_adv_manager_reconnect(true);
+            _ble_adv_manager_request_reconnect();
         }
         s_manager.connected = false;
         result = _ble_adv_manager_converge();
@@ -779,7 +787,7 @@ esp_err_t ble_adv_manager_handle_event(const ble_port_event_t *event)
 }
 
 static esp_err_t _ble_adv_manager_set_pause_reason(
-    uint32_t reason, bool active)
+    uint32_t reason, bool active, bool fast_reconnect)
 {
     _ble_adv_manager_lock();
     if (s_manager.config == NULL)
@@ -793,7 +801,12 @@ static esp_err_t _ble_adv_manager_set_pause_reason(
     }
     else
     {
+        const bool held = (s_manager.pause_reasons & reason) != 0U;
         s_manager.pause_reasons &= ~reason;
+        if (held && fast_reconnect && !s_manager.connected)
+        {
+            _ble_adv_manager_request_reconnect();
+        }
     }
     const esp_err_t result = _ble_adv_manager_converge();
 
@@ -816,16 +829,21 @@ esp_err_t ble_adv_manager_set_pause_reason(
     case BLE_ADV_MANAGER_PAUSE_REASON_REJECTED_ACL:
     case BLE_ADV_MANAGER_PAUSE_REASON_SERVICE_SHUTDOWN:
     case BLE_ADV_MANAGER_PAUSE_REASON_REVOKE_PORT:
-        return _ble_adv_manager_set_pause_reason((uint32_t)reason, active);
+        return _ble_adv_manager_set_pause_reason((uint32_t)reason, active, false);
     default:
         return ESP_ERR_INVALID_ARG;
     }
 }
 
+esp_err_t ble_adv_manager_resume_after_cleanup(bool fast_reconnect)
+{
+    return _ble_adv_manager_set_pause_reason(BLE_ADV_MANAGER_PAUSE_REASON_PEER_CLEANUP, false, fast_reconnect);
+}
+
 esp_err_t ble_adv_manager_set_paused(bool paused)
 {
     return _ble_adv_manager_set_pause_reason(
-               BLE_ADV_MANAGER_PAUSE_REASON_LEGACY, paused);
+               BLE_ADV_MANAGER_PAUSE_REASON_LEGACY, paused, false);
 }
 
 bool ble_adv_manager_pause_reason_active(ble_adv_manager_pause_reason_t reason)

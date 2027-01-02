@@ -75,6 +75,7 @@ typedef struct ble_port_adv_config
     size_t short_name_len;
     const uint8_t *service_uuid; /**< 16-byte 128-bit UUID, wire order. */
     bool bindable; /**< Open the pairing gate for this advertising target. */
+    bool fast_reconnect; /**< This start uses the transient public reconnect window. */
     uint32_t generation; /**< Caller-assigned command identity. */
 } ble_port_adv_config_t;
 
